@@ -1,5 +1,6 @@
 import { Vector2 } from 'three';
 import type { WebGPURenderer } from 'three/webgpu';
+import { hideLoading } from './loadingScreen.js';
 
 interface AdapterInfoLike {
   description?: string;
@@ -47,6 +48,7 @@ export function showError(message: string): void {
   if (overlay) {
     overlay.classList.remove('hidden');
   }
+  hideLoading();
 }
 
 export function setGpuStatus(text: string, ready = false): void {
@@ -56,7 +58,7 @@ export function setGpuStatus(text: string, ready = false): void {
 }
 
 export function hideOverlaysForBenchmark(): void {
-  for (const id of ['hud', 'tool-hotbar', 'controls-hint']) {
+  for (const id of ['hud', 'tool-hotbar', 'controls-hint', 'loading']) {
     const el = document.getElementById(id);
     if (el) el.style.display = 'none';
   }

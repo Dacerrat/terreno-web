@@ -19,6 +19,7 @@ import { SunLighting } from './atmosphere/SunLighting.js';
 import { applyGrassBenchmarkCamera, resolveInitialCamera, WORLD_VIEWS } from './core/cameraViews.js';
 import { createSceneControls, type SceneControls, type WorldViewId } from './core/controls.js';
 import { Hud, hideOverlaysForBenchmark, setGpuStatus, showError } from './core/hud.js';
+import { createAssetLoadingManager, hideLoading, nextPaint, setLoading } from './core/loadingScreen.js';
 import { SculptInteraction } from './core/SculptInteraction.js';
 import { importIntoWorld, loadAutosave, ScenePersistence, showToast } from './core/ScenePersistence.js';
 import { applySettings } from './core/sceneIO.js';
@@ -97,8 +98,15 @@ async function bootstrap(): Promise<void> {
   hud.updateHardware();
 
   setGpuStatus('Cargando texturas y rocas 3D...');
-  const [textures, rockAssets] = await Promise.all([loadTerrainTextures(), loadRockAssets()]);
+  setLoading('Descargando texturas y rocas 3D…', 0.05);
+  const assetManager = createAssetLoadingManager(0.05, 0.7);
+  const [textures, rockAssets] = await Promise.all([
+    loadTerrainTextures(assetManager),
+    loadRockAssets(assetManager),
+  ]);
   setGpuStatus('WebGPU Activo', true);
+  setLoading(savedScene ? 'Restaurando tu última escena…' : 'Generando la costa kárstica…', 0.75);
+  await nextPaint();
 
   const scene = new Scene();
   const camera = new PerspectiveCamera(state.fov, window.innerWidth / window.innerHeight, 0.2, 28000);
@@ -165,6 +173,8 @@ async function bootstrap(): Promise<void> {
     proceduralGrass,
     sunLighting,
   });
+  setLoading('Mallando acantilados, rocas y hierba…', 0.82);
+  await nextPaint();
   sync.rebuildKarstAndSyncWater();
   sync.syncTerrainModeVisibility();
 
@@ -385,6 +395,15 @@ async function bootstrap(): Promise<void> {
     });
   }
 
+  setLoading('Compilando shaders…', 0.92);
+  await nextPaint();
+  try {
+    // Build every render pipeline up front so the first visible frame already has the full scene.
+    await renderer.compileAsync(scene, camera);
+  } catch (err) {
+    console.warn('[TerrenoWeb] compileAsync falló; los shaders se compilarán al vuelo.', err);
+  }
+
   // ---- Frame loop ----
   const startTime = performance.now();
   let lastFrameTime = startTime;
@@ -425,6 +444,9 @@ async function bootstrap(): Promise<void> {
 
     renderer.render(scene, camera);
     renderedFrames++;
+    if (renderedFrames === 2) {
+      hideLoading();
+    }
     if (isBenchmarkMode && renderedFrames === 4) {
       document.body.dataset.renderReady = 'true';
     }

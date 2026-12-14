@@ -1,5 +1,6 @@
 import {
   BufferGeometry,
+  type LoadingManager,
   Mesh,
   MeshStandardMaterial,
   NoColorSpace,
@@ -154,8 +155,8 @@ async function loadSingleRock(loader: GLTFLoader, key: RockAssetKey): Promise<Ro
   };
 }
 
-export async function loadRockAssets(): Promise<RockAssetMap> {
-  const loader = new GLTFLoader();
+export async function loadRockAssets(manager?: LoadingManager): Promise<RockAssetMap> {
+  const loader = new GLTFLoader(manager);
   const [
     cliffSlab,
     cliffBlockA,

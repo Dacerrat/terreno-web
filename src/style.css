@@ -274,3 +274,53 @@ body {
 #toast button:hover {
   background: rgba(255, 255, 255, 0.18);
 }
+
+#loading {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(circle at 50% 40%, #1d3147 0%, #0b131d 70%);
+  color: #e8eef5;
+  font: 14px/1.4 system-ui, sans-serif;
+  transition: opacity 0.5s ease;
+}
+
+#loading.done {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.loading-card {
+  width: min(360px, calc(100vw - 48px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.loading-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+#loading-label {
+  color: #a9b8c8;
+  min-height: 1.4em;
+}
+
+.loading-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+#loading-fill {
+  width: 0%;
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #38bdf8, #a7f3d0);
+  transition: width 0.2s ease;
+}

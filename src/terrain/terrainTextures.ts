@@ -1,4 +1,11 @@
-import { NoColorSpace, RepeatWrapping, SRGBColorSpace, Texture, TextureLoader } from 'three';
+import {
+  type LoadingManager,
+  NoColorSpace,
+  RepeatWrapping,
+  SRGBColorSpace,
+  Texture,
+  TextureLoader,
+} from 'three';
 
 export interface PBRTextureSet {
   diff: Texture;
@@ -34,9 +41,9 @@ async function loadTextureSet(
   prefix: string,
 ): Promise<PBRTextureSet> {
   const [diff, nor, rough] = await Promise.all([
-    loader.loadAsync(`${basePath}/${prefix}_diff_1k.jpg`),
-    loader.loadAsync(`${basePath}/${prefix}_nor_gl_1k.jpg`),
-    loader.loadAsync(`${basePath}/${prefix}_rough_1k.jpg`),
+    loader.loadAsync(`${basePath}/${prefix}_diff_1k.webp`),
+    loader.loadAsync(`${basePath}/${prefix}_nor_gl_1k.webp`),
+    loader.loadAsync(`${basePath}/${prefix}_rough_1k.webp`),
   ]);
 
   configureTexture(diff, true);
@@ -52,10 +59,10 @@ async function loadHeightTextureSet(
   prefix: string,
 ): Promise<PBRHeightTextureSet> {
   const [diff, nor, rough, disp] = await Promise.all([
-    loader.loadAsync(`${basePath}/${prefix}_diff_1k.jpg`),
-    loader.loadAsync(`${basePath}/${prefix}_nor_gl_1k.jpg`),
-    loader.loadAsync(`${basePath}/${prefix}_rough_1k.jpg`),
-    loader.loadAsync(`${basePath}/${prefix}_disp_1k.jpg`),
+    loader.loadAsync(`${basePath}/${prefix}_diff_1k.webp`),
+    loader.loadAsync(`${basePath}/${prefix}_nor_gl_1k.webp`),
+    loader.loadAsync(`${basePath}/${prefix}_rough_1k.webp`),
+    loader.loadAsync(`${basePath}/${prefix}_disp_1k.webp`),
   ]);
 
   configureTexture(diff, true);
@@ -66,8 +73,8 @@ async function loadHeightTextureSet(
   return { diff, nor, rough, disp };
 }
 
-export async function loadTerrainTextures(): Promise<TerrainTextures> {
-  const loader = new TextureLoader();
+export async function loadTerrainTextures(manager?: LoadingManager): Promise<TerrainTextures> {
+  const loader = new TextureLoader(manager);
   const [cliff, cliffPale, cliffSlate, sand, beach, grass] = await Promise.all([
     loadTextureSet(loader, `${import.meta.env.BASE_URL}textures/cliff`, 'cliff_side'),
     loadHeightTextureSet(loader, `${import.meta.env.BASE_URL}textures/cliff_pale`, 'marble_cliff_01'),
