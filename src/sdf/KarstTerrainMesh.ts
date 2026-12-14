@@ -23,6 +23,7 @@ import {
   texture,
   transformNormalToView,
   uniform,
+  normalWorld,
   varying,
   vec2,
   vec3,
@@ -36,6 +37,8 @@ import {
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import {
   applyIntertidalZone,
+  valueNoise2D,
+  valueNoise3D,
   evaluateCliffGeology,
   evaluateCoastalSurfaceBlend,
   rotateUV2D,
@@ -56,6 +59,7 @@ import {
   VOXEL_SIZE,
 } from './SurfaceNetsMesher.js';
 
+import { skyVisibilityVertex, uBounceLight } from '../lighting/skyVisibility.js';
 export interface KarstBuildStats {
   activeChunks: number;
   totalTriangles: number;
@@ -408,12 +412,24 @@ export class KarstTerrainMesh {
     const wCliff = surface.wCliff;
     const grassRough = clamp(grassRoughBase.add(surface.clumpTuft.sub(0.5).mul(0.18)), 0.65, 0.98);
 
+    // Large-scale tonal variation (tens of metres) so 1k textures don't read as tiled wallpaper:
+    // rock gets lighter/darker, warmer/cooler bands; meadows get sun-dried yellow and lush dark patches.
+    const macroA = valueNoise3D(wPos.mul(0.018));
+    const macroB = valueNoise2D(wPos.xz.mul(0.0065).add(vec2(13.0, 7.0)));
+    const rockMacro = mix(vec3(0.84, 0.86, 0.9), vec3(1.14, 1.08, 0.98), macroA.mul(0.65).add(macroB.mul(0.35)));
+    const grassMacro = mix(
+      vec3(0.78, 0.9, 0.82),
+      vec3(1.22, 1.12, 0.7),
+      smoothstep(0.35, 0.8, macroB.mul(0.6).add(macroA.mul(0.4))),
+    );
+
     const baseAlbedo = cliffAlbedo
+      .mul(rockMacro)
       .mul(nearRockGrainContrast)
       .mul(wCliff)
       .add(surface.sandAlbedo.mul(nearSandGrainContrast).mul(wSand))
       .add(surface.rimDirtAlbedo.mul(nearRockGrainContrast).mul(wRimDirt))
-      .add(surface.grassAlbedo.mul(nearGrassGrainContrast).mul(wGrass));
+      .add(surface.grassAlbedo.mul(grassMacro).mul(nearGrassGrainContrast).mul(wGrass));
 
     const baseRough = cliffRough
       .mul(wCliff)
@@ -458,7 +474,9 @@ export class KarstTerrainMesh {
 
     material.colorNode = tidal.albedo;
     material.roughnessNode = tidal.roughness;
-    material.aoNode = tidal.ao;
+    // Large-scale sky visibility (caves, arches, gullies) on top of the short-range SDF AO.
+    const skyVis = skyVisibilityVertex(positionWorld, normalWorld);
+    material.aoNode = tidal.ao.mul(skyVis);
     material.normalNode = transformNormalToView(worldNormal);
 
     // Cloud Shadows projected along sunDir directly modulate directional sunlight (1 cheap 2D fetch!)
@@ -523,13 +541,17 @@ export class KarstTerrainMesh {
           const reflDir = reflect(viewDir, nWorld);
           const safeRefl = normalize(vec3(reflDir.x, max(reflDir.y, 0.02), reflDir.z));
           const skyMirror = skyShader.computeSkyRadiance(safeRefl, false, false);
-          outCol.addAssign(skyMirror.mul(fresnel).mul(wetMask).mul(0.72));
+          outCol.addAssign(skyMirror.mul(fresnel).mul(wetMask).mul(0.22));
         });
       }
 
       return outCol;
     });
-    material.emissiveNode = cursorAndWetMirrorFn(positionWorld, worldNormal, tidal.wetMirrorMask);
+    // Only the live water sheet gets the extra sky mirror; damp sand just darkens.
+    // Plus warm light bounced off sunlit rock and sand into the places the sky can't reach.
+    material.emissiveNode = cursorAndWetMirrorFn(positionWorld, worldNormal, tidal.swashSmoothMask).add(
+      tidal.albedo.mul(uBounceLight).mul(float(1.0).sub(skyVis)),
+    );
 
     return material;
   }

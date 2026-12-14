@@ -18,7 +18,9 @@ Editor de costa kárstica asturiana en tiempo real, en el navegador: esculpe aca
 
 - **Terreno volumétrico (SDF)** de 768 × 768 m mallado con *Surface Nets* por trozos (chunks), que se rehacen mientras esculpes. Permite arcos, cuevas y voladizos de verdad, no solo subir y bajar un mapa de alturas.
 - **Pinceles geológicos**: acantilado con estratos, cala/playa, suavizar, erosión, arco de piedra (2 clics), farallón alineado con la tectónica local y cueva/voladizo 3D.
-- **Océano espectral FFT** con espuma en la orilla, **nubes volumétricas**, cielo físico con iluminación de entorno generada a partir del propio cielo, sombras y **hierba procedural**.
+- **Océano espectral FFT** con olas que crecen al llegar a la playa, líneas de rompiente y **salpicaduras** contra las rocas, **nubes volumétricas**, cielo físico con iluminación de entorno generada a partir del propio cielo y **hierba procedural**.
+- **Luz y atmósfera**: sombras en cascada (nítidas de cerca, sin perder las lejanas), **visibilidad del cielo** calculada sobre el campo de distancias del terreno (cuevas, arcos y calas cerradas reciben menos luz del cielo y un poco de luz rebotada) y sombra del sol sobre el propio color del agua, **ciclo día/noche** opcional con la posición real del sol en Asturias, **niebla marina** baja sobre el agua y postproceso (oclusión ambiental GTAO, bloom, gradación de color y antialiasing SMAA), todo regulable en el panel.
+- **Roca cantábrica**: estratos con escalones y juntas, franja intermareal con algas y percebes, líquenes por encima de la zona de salpicadura y variación de color a gran escala.
 - **Lugares reales como punto de partida**: Puente del Diablo, Playa del Silencio, Poza de Gulpiyuri, Bufones de Pría y la costa de Llanes.
 - **Guardar y compartir**: autoguardado en el navegador, archivos `.terreno` para guardar/cargar escenas (también arrastrándolos a la página) y exportación de la malla a `.glb` para Blender u otros motores.
 
@@ -37,6 +39,10 @@ En el panel de la derecha están el tamaño y la fuerza del pincel, la geología
 
 Puedes abrir directamente un punto de vista con `?view=`: `diablo`, `silencio`, `gulpiyuri`, `bufones` o `pradera`. Por ejemplo: <https://dacerrat.github.io/terreno-web/?view=gulpiyuri>
 
+Con `?hora=` eliges la hora solar (de 0 a 24) con la que arranca la escena, por ejemplo `?view=diablo&hora=7` para un contraluz de mañana. Por defecto empieza a las 16:30, con el sol a unos 28°. El ciclo día/noche arranca apagado; se activa en *Atmósfera & Cielo → Ciclo día/noche*.
+
+Otros parámetros: `?fft=0` (olas Gerstner en vez de FFT), `?spray=0` (sin salpicaduras) y `?cam=x,y,z,tx,ty,tz` (cámara exacta: posición y punto al que mira).
+
 ## Desarrollo
 
 ```bash
@@ -47,7 +53,7 @@ npm run build      # compila a dist/
 
 Scripts de apoyo (Windows, usan Microsoft Edge en modo headless con WebGPU):
 
-- `node scripts/capture-benchmark.mjs <nombre> [puerto] [vista]`: captura un render fijo en `renders/` y mide los FPS.
+- `node scripts/capture-benchmark.mjs <nombre> [puerto] [vista]`: captura un render fijo en `renders/` y mide los FPS. Con la variable `BENCH_QUERY` se añaden parámetros, por ejemplo `BENCH_QUERY="t=2.4&hora=19"` (`t` congela el tiempo de la animación en ese segundo; por defecto 4.2).
 - `node scripts/record-demo.mjs [puerto] [carpeta]`: graba la demo animada (necesita `ffmpeg`).
 
 ### Estructura
@@ -58,8 +64,10 @@ src/
   core/                HUD, cámaras, interacción con pinceles, sincronía del terreno, guardar/cargar
   sdf/                 mundo SDF kárstico, ruido, preset de la costa, arcos y farallones, mallado Surface Nets
   terrain/             modo heightmap clásico (GPU) y texturas del terreno
-  scene/               océano FFT, agua del horizonte, espuma
-  atmosphere/          cielo físico, nubes volumétricas, sol, IBL
+  scene/               océano FFT, agua del horizonte, espuma, salpicaduras
+  render/              postproceso (GTAO, bloom, color, SMAA)
+  lighting/            visibilidad del cielo y sombra del sol a nivel del mar (trazadas sobre el SDF)
+  atmosphere/          cielo físico, nubes volumétricas, niebla marina, sol (sombras en cascada, ciclo día/noche), IBL
   rocks/               rocas de orilla, escollos, arcos del modo heightmap
   vegetation/          hierba procedural
 ```

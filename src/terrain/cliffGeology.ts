@@ -1,6 +1,7 @@
 import { Texture } from 'three';
 import {
   abs,
+  cameraPosition,
   clamp,
   cos,
   dot,
@@ -9,10 +10,13 @@ import {
   Fn,
   fract,
   If,
+  length,
   max,
   mix,
+  normalize,
   pow,
   sin,
+  step,
   smoothstep,
   texture,
   vec2,
@@ -185,6 +189,8 @@ export function heightLerpWeight(
   return wB.div(max(wA.add(wB), 0.0001));
 }
 
+const steepMaskForJoints = (normalY: Node<'float'>): Node<'float'> => smoothstep(0.62, 0.25, normalY);
+
 export interface CliffGeologyResult {
   albedo: Node<'vec3'>;
   roughOffset: Node<'float'>;
@@ -283,7 +289,57 @@ export function evaluateCliffGeology(
   const coolSlateGrey = mix(vec3(0.54, 0.61, 0.72), vec3(0.82, 0.86, 0.92), softStrata);
   const mineralTint = mix(coolSlateGrey, warmIvoryOchre, warmCoolMix);
 
-  const strataBump = vec3(float(0.0), float(0.0), float(0.0));
+  // --- Bedding planes & joints (relief the 1.5 m voxel mesh can't hold) ---
+  // Limestone beds ~3-5 m thick: each bed is a near-flat tread ending in a short steep riser, with a
+  // dark undercut seam where the softer marl between beds has weathered back. Drawn as a normal
+  // perturbation (so ledges catch the sun) plus an albedo seam, both faded with distance (anti-aliasing).
+  const camDistGeo = length(wPos.sub(cameraPosition));
+  const reliefFade = smoothstep(320.0, 70.0, camDistGeo);
+  const seamFade = smoothstep(220.0, 45.0, camDistGeo);
+  // Direction across the beds (strata-plane normal, tilted by the regional fold).
+  const bedAxis = normalize(vec3(sa.mul(foldSwing).mul(-0.78), ca, sa.mul(foldSwing).mul(-0.62)));
+  // Beds stay nearly parallel: only a fraction of the colour-band warp, plus a slow thickness wobble.
+  const bedPhase = wPos.y
+    .mul(ca)
+    .sub(strikePerpXZ.mul(sa).mul(foldSwing))
+    .add(strikeAlongXZ.mul(0.12))
+    .mul(0.19)
+    .add(warp3DLow.mul(0.16))
+    .add(zoneShift.mul(0.2));
+  const bedCoord = bedPhase.mul(1.32);
+  const bedP = fract(bedCoord);
+  const riser = smoothstep(0.8, 0.97, bedP);
+  // d(height)/d(bedCoord): steep at the riser, slightly negative on the tread (beds dip outward).
+  const riserSlope = riser.mul(float(1.0).sub(riser)).mul(4.0).mul(2.6).sub(0.18);
+  const tangentBed = bedAxis.sub(surfaceNormal.mul(dot(bedAxis, surfaceNormal)));
+  const bedBump = tangentBed.mul(riserSlope.mul(-0.4)).mul(wallBeddingMask).mul(reliefFade);
+  const seam = smoothstep(0.94, 0.96, bedP).mul(smoothstep(0.99, 0.975, bedP));
+  // Seams come and go (marl only weathers back in places): never a continuous ring around a stack.
+  // Each seam is cut into ~11 m stretches along strike, ~60 % kept, with soft ends: one cheap hash
+  // instead of a noise lookup on every rock pixel.
+  const bedIdx = floor(bedCoord);
+  const segCoord = strikeAlongXZ.mul(0.09).add(bedIdx.mul(0.37));
+  const segT = fract(segCoord);
+  const segKeep = step(0.4, fract(sin(floor(segCoord).mul(12.9898).add(bedIdx.mul(78.233))).mul(43758.5453)));
+  const seamPresence = segKeep.mul(smoothstep(0.0, 0.15, segT)).mul(smoothstep(1.0, 0.85, segT));
+  const seamDark = seam.mul(seamPresence).mul(wallBeddingMask).mul(steepMaskForJoints(surfaceNormal.y)).mul(seamFade);
+
+  // Vertical joints (diaclasas) ~6-9 m apart along strike, broken up so they don't run forever.
+  const jointWarp = valueNoise3D(wPos.mul(0.06).add(vec3(1.3, 8.2, 4.4))).sub(0.5).mul(1.4);
+  const jointCoord = strikeAlongXZ.mul(0.135).add(jointWarp);
+  const jointP = fract(jointCoord);
+  const jointLine = smoothstep(0.0, 0.025, jointP).mul(smoothstep(0.075, 0.03, jointP));
+  const jointPresence = smoothstep(0.42, 0.62, valueNoise3D(wPos.mul(0.045).add(vec3(7.0, 2.0, 9.0))));
+  const jointMask = jointLine.mul(jointPresence).mul(steepMaskForJoints(surfaceNormal.y)).mul(seamFade);
+  const strikeDir = normalize(vec3(-0.62, 0.0, 0.78));
+  const jointBump = strikeDir
+    .sub(surfaceNormal.mul(dot(strikeDir, surfaceNormal)))
+    .mul(smoothstep(0.0, 0.03, jointP).sub(smoothstep(0.03, 0.075, jointP)).mul(-0.5))
+    .mul(jointPresence)
+    .mul(steepMaskForJoints(surfaceNormal.y))
+    .mul(reliefFade);
+
+  const strataBump = bedBump.add(jointBump);
 
   // World-space vertical rainwater / cyanobacteria runoff streaks (escorrentías oscuras)
   // Strongly stretched along Y, concentrated in recessed fissures & below ledges/overhangs!
@@ -354,6 +410,11 @@ export function evaluateCliffGeology(
     .mul(smoothstep(9.0, 18.0, wPos.y))
     .mul(steepMask);
   rockAlbedo = mix(rockAlbedo, vec3(0.84, 0.8, 0.66), sunLichen.mul(0.2));
+
+  // Undercut bedding seams & open joints read as dark lines.
+  rockAlbedo = rockAlbedo.mul(float(1.0).sub(seamDark.mul(0.28)).sub(jointMask.mul(0.3)));
+  // Tread tops of each bed weather paler than the risers.
+  rockAlbedo = rockAlbedo.mul(mix(float(1.0), float(1.08), smoothstep(0.1, 0.6, bedP).mul(wallBeddingMask).mul(seamFade)));
 
   // Physical limestone roughness: 0.88-0.95 on dry bleached rock/ridges vs 0.55-0.70 on dark damp streaks/slate/crevices
   const dryWashedRough = mix(float(0.66), float(0.92), warmCoolMix);
@@ -748,13 +809,75 @@ export function applyIntertidalZone(
     smoothstep(0.52, 0.86, fineBio).mul(0.58),
   );
 
-  const windwardSplashHeight = mix(float(1.9), float(3.2), windwardRock);
+  const windwardSplashHeight = mix(float(2.6), float(4.2), windwardRock);
   const splashWet = smoothstep(windwardSplashHeight, 0.45, yTide).mul(isRock);
-  const tidalBlack = smoothstep(1.95, 0.15, yTide).mul(isRock);
+  // Cantabrian tides span ~4-5 m: the dark intertidal belt reaches ~2.4-3.4 m, higher on windward faces.
+  const tidalTopY = mix(float(2.4), float(3.4), windwardRock);
+  const tidalBlack = smoothstep(tidalTopY, tidalTopY.sub(1.6), yTide).mul(isRock);
 
-  // Soaked brown-black wet kelp/rock base right along the waterline
+  // Soaked brown-black wet rock base along the waterline, carpeted with seaweed:
+  // brown wrack (Fucus) through the belt, bright green sea lettuce (Ulva) in the lowest metre on gentler
+  // ledges, and a pale grey barnacle fringe just under the top of the belt.
   const kelpCharcoal = mix(vec3(0.014, 0.016, 0.012), vec3(0.036, 0.032, 0.02), fineBio);
+  const algaeN = valueNoise2D(wPos.xz.mul(0.7).add(vec2(wPos.y.mul(1.3), 2.7)));
+  const algaeN2 = valueNoise2D(wPos.xz.mul(2.3).add(vec2(9.1, wPos.y.mul(2.1))));
+  const wrackMask = smoothstep(0.42, 0.7, algaeN.mul(0.7).add(algaeN2.mul(0.3)))
+    .mul(smoothstep(tidalTopY.sub(0.5), 0.6, yTide));
+  const ulvaMask = smoothstep(0.5, 0.78, algaeN2.mul(0.6).add(fineBio.mul(0.4)))
+    .mul(smoothstep(1.3, 0.2, yTide))
+    .mul(smoothstep(0.15, 0.55, nY));
+  const barnacleMask = smoothstep(tidalTopY.sub(1.1), tidalTopY.sub(0.45), yTide)
+    .mul(smoothstep(tidalTopY.add(0.15), tidalTopY.sub(0.3), yTide))
+    .mul(smoothstep(0.35, 0.65, splashBioN));
+  const wrack = mix(vec3(0.03, 0.024, 0.01), vec3(0.055, 0.042, 0.014), algaeN2);
+  const ulva = mix(vec3(0.045, 0.09, 0.018), vec3(0.07, 0.13, 0.03), fineBio);
+  const barnacle = vec3(0.2, 0.2, 0.185);
+  const tidalBelt = mix(
+    mix(mix(kelpCharcoal, wrack, wrackMask.mul(0.85)), ulva, ulvaMask.mul(0.9)),
+    barnacle,
+    barnacleMask.mul(0.6),
+  );
   const rockDampMul = mix(float(1.0), float(0.48), splashWet);
+
+  // Lichens above the spray zone: yellow-orange Xanthoria/Caloplaca rosettes and broad grey crusts.
+  const lichenBase = splashTopY.add(1.2);
+  // Only on bare rock faces: not on meadow (baseAlbedo is already grass-blended here, grass reads green)
+  // nor on flat tops where turf grows.
+  const notGrass = smoothstep(0.03, 0.006, baseAlbedo.g.sub(baseAlbedo.r));
+  const lichenZone = smoothstep(lichenBase, lichenBase.add(2.5), wPos.y)
+    .mul(isRock)
+    .mul(notGrass)
+    .mul(smoothstep(-0.1, 0.35, nY))
+    .mul(smoothstep(0.9, 0.65, nY));
+  // 3D noise so patches stay round on vertical walls too (2D xz noise smears into vertical streaks).
+  // Small rosettes (~10-40 cm) in loose colonies, with ragged edges, not paint blobs.
+  // Three 3D noises per pixel are expensive (this runs for every terrain and rock pixel): only evaluate
+  // them where lichen can actually show, near the camera on bare rock; farther away a flat tint.
+  const lichenNear = smoothstep(70.0, 25.0, length(wPos.sub(cameraPosition)));
+  // Colonies reuse the grey-crust noise (computed anyway): one extra 3D noise per near pixel, not three.
+  const crustN = valueNoise3D(wPos.mul(0.28).add(vec3(5.0, 0.0, 2.0)));
+  const lichenFn = Fn(([p, zone, near, colony]: [Node<'vec3'>, Node<'float'>, Node<'float'>, Node<'float'>]) => {
+    const amount = zone.mul(float(1.0).sub(near)).mul(0.03).toVar();
+    const tone = float(0.5).toVar();
+    If(zone.mul(near).greaterThan(0.002), () => {
+      const nA = valueNoise3D(p.mul(3.1).add(vec3(17.0, 3.0, 0.0)));
+      tone.assign(fract(nA.mul(7.31)));
+      amount.addAssign(
+        smoothstep(0.72, 0.82, nA)
+          .mul(smoothstep(0.3, 0.5, colony))
+          .mul(zone)
+          .mul(near),
+      );
+    });
+    return vec2(amount, tone);
+  });
+  const lichenOut = lichenFn(wPos, lichenZone, lichenNear, crustN);
+  const orangeLichen = lichenOut.x;
+  const lichenN2 = lichenOut.y;
+  const greyLichen = smoothstep(0.55, 0.72, crustN)
+    .mul(lichenZone)
+    .mul(0.55);
+  const lichenOrange = mix(vec3(0.3, 0.22, 0.07), vec3(0.36, 0.3, 0.12), lichenN2);
 
   // Sand darkening by moisture zone: -48% soaked mirror-wet swash, -22% intermediate damp, 0% upper dry
   const sandMoistureDarken = float(1.0)
@@ -763,9 +886,14 @@ export function applyIntertidalZone(
   // Subtle Atlantic shallow-water tint across the continuous thin swash water sheet
   const swashWaterTint = mix(vec3(1.0, 1.0, 1.0), vec3(0.76, 0.89, 0.94), inSwashSheet.mul(0.36));
 
-  const stainedRockBase = mix(baseAlbedo, stainHue, ochreBandMask.mul(0.68));
+  const lichenRock = mix(
+    mix(baseAlbedo, baseAlbedo.mul(vec3(1.25, 1.24, 1.18)).add(0.035), greyLichen),
+    lichenOrange,
+    orangeLichen.mul(0.6),
+  );
+  const stainedRockBase = mix(lichenRock, stainHue, ochreBandMask.mul(0.68));
   const dampAlbedo = stainedRockBase.mul(rockDampMul).mul(sandMoistureDarken).mul(swashWaterTint);
-  const rockAndSandAlbedo = mix(dampAlbedo, kelpCharcoal, tidalBlack.mul(0.92));
+  const rockAndSandAlbedo = mix(dampAlbedo, tidalBelt, tidalBlack.mul(0.92));
   const finalAlbedo = mix(rockAndSandAlbedo, vec3(0.86, 0.89, 0.92), totalSwashFoam);
 
   // Physical roughness by zone:
@@ -784,7 +912,8 @@ export function applyIntertidalZone(
 
   const rockSplashRough = mix(baseRough, mix(float(0.32), float(0.16), verticalRockMask.mul(windwardRock)), splashWet);
   const combinedRough = mix(rockSplashRough, sandTargetRough, wSand);
-  const withTidalRough = mix(combinedRough, float(0.17), tidalBlack);
+  // Wet weed is glossy; barnacles stay matte.
+  const withTidalRough = mix(combinedRough, mix(float(0.17), float(0.7), barnacleMask), tidalBlack);
   const finalRough = clamp(mix(withTidalRough, float(0.84), totalSwashFoam), 0.055, 0.96);
 
   // Tight waterline contact occlusion welds rock pillars seamlessly into the waves

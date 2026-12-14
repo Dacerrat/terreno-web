@@ -16,7 +16,7 @@ export class SkyDome {
     });
 
     const viewDir = normalize(positionWorld.sub(cameraPosition));
-    material.colorNode = skyShader.computeSkyRadiance(viewDir, true);
+    material.colorNode = skyShader.applySeaMistToSky(skyShader.computeSkyRadiance(viewDir, true), viewDir);
 
     this.mesh = new Mesh(geometry, material);
     this.mesh.name = 'SkyDome';

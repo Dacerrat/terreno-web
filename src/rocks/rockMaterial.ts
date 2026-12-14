@@ -32,6 +32,7 @@ import {
 import type { TerrainTextures } from '../terrain/terrainTextures.js';
 import type { RockAsset } from './rockAssets.js';
 
+import { skyVisibilityVertex, uBounceLight } from '../lighting/skyVisibility.js';
 export function createCliffRockMaterial(
   asset: RockAsset,
   terrainTextures: TerrainTextures,
@@ -182,7 +183,9 @@ export function createCliffRockMaterial(
 
   material.colorNode = finalAlbedo;
   material.roughnessNode = tidal.roughness;
-  material.aoNode = tidal.ao;
+  const skyVis = skyVisibilityVertex(positionWorld, normalWorldGeometry);
+  material.aoNode = tidal.ao.mul(skyVis);
+  material.emissiveNode = finalAlbedo.mul(uBounceLight).mul(float(1.0).sub(skyVis));
   material.normalNode = normalMap(texture(asset.normalMap, uvNode), vec2(0.62, 0.62));
 
   return material;

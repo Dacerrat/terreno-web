@@ -23,7 +23,7 @@ import { createAssetLoadingManager, hideLoading, nextPaint, setLoading } from '.
 import { SculptInteraction } from './core/SculptInteraction.js';
 import { importIntoWorld, loadAutosave, ScenePersistence, showToast } from './core/ScenePersistence.js';
 import { applySettings } from './core/sceneIO.js';
-import { createInitialState } from './core/state.js';
+import { advanceDayCycle, applyTimeOfDay, createInitialState } from './core/state.js';
 import { TerrainSync } from './core/TerrainSync.js';
 import { CliffRocksGPU } from './rocks/CliffRocksGPU.js';
 import { IntertidalSkerries } from './rocks/IntertidalSkerries.js';
@@ -36,7 +36,10 @@ import { TerrainGPU } from './terrain/TerrainGPU.js';
 import { TerrainMesh } from './terrain/TerrainMesh.js';
 import { loadTerrainTextures } from './terrain/terrainTextures.js';
 import { ProceduralGrass } from './vegetation/ProceduralGrass.js';
+import { PostFX } from './render/PostFX.js';
+import { SeaSpray } from './scene/SeaSpray.js';
 
+import { SkyVisibilityBaker } from './lighting/skyVisibility.js';
 async function bootstrap(): Promise<void> {
   const container = document.getElementById('app');
   if (!container) {
@@ -63,14 +66,28 @@ async function bootstrap(): Promise<void> {
   const urlParams = new URLSearchParams(window.location.search);
   const benchmarkParam = urlParams.get('benchmark');
   const isBenchmarkMode = Boolean(benchmarkParam);
+  // Benchmark renders freeze time (default 4.2 s); ?t= picks another instant.
+  const benchmarkTime = Number.parseFloat(urlParams.get('t') ?? '') || 4.2;
   if (urlParams.get('fft') === '0') {
     state.water.fftEnabled = false;
+  }
+  if (urlParams.get('spray') === '0') {
+    state.water.spray = false;
+  }
+  if (urlParams.get('postfx') === '0') {
+    state.postfx.enabled = false;
   }
 
   // Restore the last session (settings now, terrain once the SDF world exists). Never in benchmark mode.
   const savedScene = isBenchmarkMode ? null : await loadAutosave();
   if (savedScene) {
     applySettings(state, savedScene.header.settings);
+  }
+  // ?hora=19.5 puts the sun at that solar time (the cycle stays off).
+  const hourParam = Number.parseFloat(urlParams.get('hora') ?? '');
+  if (Number.isFinite(hourParam)) {
+    state.dayCycle.timeOfDay = ((hourParam % 24) + 24) % 24;
+    applyTimeOfDay(state);
   }
 
   const renderer = new WebGPURenderer({
@@ -117,6 +134,12 @@ async function bootstrap(): Promise<void> {
   if (savedScene?.header.camera && !viewParam) {
     startView.pos.fromArray(savedScene.header.camera.pos);
     startView.target.fromArray(savedScene.header.camera.target);
+  }
+  // ?cam=x,y,z,tx,ty,tz: exact camera (position, look-at), handy for checks and shareable shots.
+  const camParam = (urlParams.get('cam') ?? '').split(',').map(Number);
+  if (camParam.length === 6 && camParam.every(Number.isFinite)) {
+    startView.pos.set(camParam[0], camParam[1], camParam[2]);
+    startView.target.set(camParam[3], camParam[4], camParam[5]);
   }
   camera.position.copy(startView.pos);
 
@@ -195,6 +218,14 @@ async function bootstrap(): Promise<void> {
     horizonWater.mesh,
   );
 
+  // Wave-impact spray against rock walls (sites rescanned whenever the terrain changes).
+  const seaSpray = new SeaSpray(karstWorld, uniforms, horizonWater.uWindDir, () => state.terrain.sdfNotchDepth);
+  if (isBenchmarkMode) seaSpray.scanNow();
+  // Sky visibility & sea-level sun shadow traced through the terrain SDF (baked in the background).
+  const skyVisBaker = new SkyVisibilityBaker(karstWorld, () => state.terrain.sdfNotchDepth);
+  if (isBenchmarkMode) skyVisBaker.bakeNow(uniforms.uSunDir.value);
+  scene.add(seaSpray.sprite);
+
   // ---- Interaction ----
   let controls!: SceneControls;
   const interaction = new SculptInteraction({
@@ -215,6 +246,7 @@ async function bootstrap(): Promise<void> {
     if (camera.fov !== state.fov) {
       camera.fov = state.fov;
       camera.updateProjectionMatrix();
+      sunLighting.onCameraProjectionChange();
     }
     renderer.toneMapping = state.toneMapping === 'agx' ? AgXToneMapping : ACESFilmicToneMapping;
     renderer.toneMappingExposure = state.exposure;
@@ -365,6 +397,7 @@ async function bootstrap(): Promise<void> {
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
+    sunLighting.onCameraProjectionChange();
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, state.performance.maxPixelRatio));
     renderer.setSize(window.innerWidth, window.innerHeight);
     hud.updateHardware();
@@ -406,6 +439,8 @@ async function bootstrap(): Promise<void> {
     console.warn('[TerrenoWeb] compileAsync falló; los shaders se compilarán al vuelo.', err);
   }
 
+  const postFX = new PostFX(renderer, scene, camera);
+
   // ---- Frame loop ----
   const startTime = performance.now();
   let lastFrameTime = startTime;
@@ -418,8 +453,9 @@ async function bootstrap(): Promise<void> {
     lastFrameTime = now;
     smoothedMs = smoothedMs * 0.9 + dtMs * 0.1;
 
-    const elapsedSeconds = isBenchmarkMode ? 4.2 : (now - startTime) * 0.001;
+    const elapsedSeconds = isBenchmarkMode ? benchmarkTime : (now - startTime) * 0.001;
     interaction.updateCursor(dtSec);
+    if (!isBenchmarkMode) advanceDayCycle(state, dtSec);
     syncAtmosphereUniforms(uniforms, state, elapsedSeconds);
     horizonWater.update(renderer, elapsedSeconds, state.windSpeed, state.water);
     if (sunLighting.update(state, scene)) {
@@ -444,7 +480,12 @@ async function bootstrap(): Promise<void> {
       interaction.resetSculptAccumulator();
     }
 
-    renderer.render(scene, camera);
+    seaSpray.sprite.visible = state.water.spray;
+    seaSpray.update(sunLighting.sunLight, sunLighting.hemiLight, state.water.waveHeight, now);
+    skyVisBaker.update(now, uniforms.uSunDir.value, sunLighting.sunLight);
+    camera.updateMatrixWorld();
+    sunLighting.updateCascades(camera);
+    postFX.render(state.postfx);
     renderedFrames++;
     if (renderedFrames === 2) {
       hideLoading();

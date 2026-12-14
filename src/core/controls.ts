@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { AtmosphereState, BrushTool, PresetName } from './state.js';
 import {
   applyPresetToState,
+  applyTimeOfDay,
   BRUSH_TOOL_LABELS,
   CAMERA_MODE_LABELS,
   OVERHANG_MODE_LABELS,
@@ -371,9 +372,23 @@ export function createSceneControls(
     .onChange(onCameraOrExposureChange);
   atmoRoot.add(state, 'cloudCoverage', 0.0, 1.0, 0.02).name('Cobertura de nubes');
   atmoRoot.add(state, 'cloudWindSpeed', 0.0, 3.0, 0.05).name('Velocidad viento nubes');
-  atmoRoot.add(state, 'sunElevation', -3, 85, 0.2).name('Elevación solar (°)');
-  atmoRoot.add(state, 'sunAzimuth', 0, 360, 1).name('Azimut solar (°)');
-  atmoRoot.add(state, 'haze', 0.15, 3.5, 0.05).name('Intensidad bruma marina');
+  const cycleFolder = atmoRoot.addFolder('Ciclo día/noche');
+  cycleFolder.add(state.dayCycle, 'enabled').name('Ciclo activo');
+  cycleFolder
+    .add(state.dayCycle, 'timeOfDay', 0, 24, 0.05)
+    .name('Hora del día (solar)')
+    .listen()
+    .onChange(() => {
+      applyTimeOfDay(state);
+      refreshGUI();
+    });
+  cycleFolder.add(state.dayCycle, 'dayLengthMin', 1, 30, 0.5).name('Duración del día (min)');
+
+  atmoRoot.add(state, 'sunElevation', -4, 85, 0.2).name('Elevación solar (°)').listen();
+  atmoRoot.add(state, 'sunAzimuth', 0, 360, 1).name('Azimut solar (°)').listen();
+  atmoRoot.add(state, 'seaMist', 0, 1, 0.01).name('Niebla marina baja');
+  atmoRoot.add(state, 'seaMistHeight', 4, 60, 1).name('Altura niebla (m)');
+  atmoRoot.add(state, 'haze', 0.15, 3.5, 0.05).name('Calima lejana (aerosoles)');
 
   const extraAtmoFolder = atmoRoot.addFolder('Cirros, Ozono & Cámara');
   extraAtmoFolder.add(state, 'cirrusCoverage', 0.0, 1.0, 0.02).name('Cobertura cirros');
@@ -411,7 +426,20 @@ export function createSceneControls(
   waterFolder
     .add(state.water, 'foamIntensity', 0.3, 1.6, 0.05)
     .name('Intensidad espuma');
+  waterFolder.add(state.water, 'spray').name('Salpicaduras en rocas');
   waterFolder.close();
+
+  // 4b. Postproceso (realismo)
+  const postFolder = gui.addFolder('Postproceso (realismo)');
+  postFolder.add(state.postfx, 'enabled').name('Activado');
+  postFolder.add(state.postfx, 'ao').name('Oclusión ambiental (GTAO)');
+  postFolder.add(state.postfx, 'aoIntensity', 0, 1, 0.05).name('Intensidad oclusión');
+  postFolder.add(state.postfx, 'smaa').name('Antialiasing (SMAA)');
+  postFolder.add(state.postfx, 'bloom').name('Bloom');
+  postFolder.add(state.postfx, 'bloomStrength', 0, 0.6, 0.01).name('Intensidad bloom');
+  postFolder.add(state.postfx, 'saturation', 0.5, 1.3, 0.01).name('Saturación');
+  postFolder.add(state.postfx, 'warmth', 0, 1, 0.05).name('Tono cálido/frío');
+  postFolder.close();
 
   // 5. Cámara & Rendimiento
   const perfFolder = gui.addFolder('Cámara y Rendimiento');

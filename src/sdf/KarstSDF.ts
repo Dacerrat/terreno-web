@@ -57,6 +57,16 @@ export { createArchModifierFromEndpoints, createSpireModifier } from './karstMod
  * Mutable 3D Karst Coastal World backing chunked Surface Nets, O(1) 3D Voladizo/Socavar brush,
  * parabolic post-union arches, and fast CPU SDF raymarch picking.
  */
+/**
+ * Asymmetric limestone-bench profile over one 2π period of `phase`: rises linearly over 84 % of the
+ * period (bed tread), then drops back over the last 16 % (riser). Returns 0..1, continuous.
+ */
+function strataStepProfile(phase: number): number {
+  const s = phase / (Math.PI * 2) - Math.floor(phase / (Math.PI * 2));
+  const ramp = Math.min(1.0, s / 0.84);
+  return ramp * (1.0 - smoothstep(0.84, 1.0, s));
+}
+
 export class KarstSDFWorld {
   public readonly hmap = new Float32Array(SDF_HMAP_RES * SDF_HMAP_RES);
   private readonly hmapTemp = new Float32Array(SDF_HMAP_RES * SDF_HMAP_RES);
@@ -1348,7 +1358,9 @@ export class KarstSDFWorld {
 
             // Steeply dipping oblique cleavage & warped strata (zero flat horizontal shelves at fixed Y!)
             const strataPhase = (rx * 0.72 + wy * 0.44 * obliqueDip + rz * 0.18) * 0.18 + (nWarp - 0.5) * 2.35;
-            const obliqueStrata = Math.sin(strataPhase) * 0.62;
+            // Stepped bench profile instead of a sinusoid: long gentle tread, short steep riser.
+            // (Period ~48 m along strike, so the riser spans several 3 m coarse cells and stays seam-free.)
+            const obliqueStrata = (strataStepProfile(strataPhase) - 0.5) * 1.45;
 
             const jointPhaseA = (rx * 0.84 + wy * 0.42 * obliqueDip + rz * 0.28) * 0.135 + (nWarp - 0.5) * 1.45;
             const jointPhaseB = (rz * 0.88 - wy * 0.34 * obliqueDip + rx * 0.22) * 0.12 + (nMid - 0.5) * 1.15;

@@ -21,6 +21,8 @@ export function createAtmosphereUniforms(initialState: AtmosphereState) {
     uSunDir: uniform(sunDir),
     uSunElevationRad: uniform((initialState.sunElevation * Math.PI) / 180),
     uHaze: uniform(initialState.haze),
+    uSeaMist: uniform(initialState.seaMist),
+    uSeaMistHeight: uniform(initialState.seaMistHeight),
     uOzone: uniform(initialState.ozone),
     uCloudCoverage: uniform(initialState.cloudCoverage),
     uCloudWindSpeed: uniform(initialState.cloudWindSpeed),
@@ -44,6 +46,8 @@ export function syncAtmosphereUniforms(
   uniforms.uSunDir.value.copy(_tmpSunDir);
   uniforms.uSunElevationRad.value = (state.sunElevation * Math.PI) / 180;
   uniforms.uHaze.value = state.haze;
+  uniforms.uSeaMist.value = state.seaMist;
+  uniforms.uSeaMistHeight.value = state.seaMistHeight;
   uniforms.uOzone.value = state.ozone;
   uniforms.uCloudCoverage.value = state.cloudCoverage;
   uniforms.uCloudWindSpeed.value = state.cloudWindSpeed;

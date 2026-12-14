@@ -1,4 +1,5 @@
-import { Color, DirectionalLight, HemisphereLight, Scene, Vector3 } from 'three';
+import { type Camera, Color, DirectionalLight, HemisphereLight, Matrix4, Scene, Vector3 } from 'three';
+import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import type { AtmosphereState } from '../core/state.js';
 import { sunDirectionFromAngles } from '../core/state.js';
 import { computeSkyAmbientCPU, computeSunTransmittanceCPU } from './atmosphereParams.js';
@@ -22,6 +23,10 @@ export class SunLighting {
   private lastOzone = Number.NaN;
   private lastCloudCoverage = Number.NaN;
 
+  /** Cascaded shadow maps: sharp near the camera, still covering the far cliffs. */
+  private readonly csm: CSMShadowNode;
+  private readonly lastCameraMatrix = new Matrix4();
+
   constructor(scene: Scene) {
     this.sunLight = new DirectionalLight(0xffffff, 3.2);
     this.sunLight.name = 'SunDirectionalLight';
@@ -29,16 +34,27 @@ export class SunLighting {
     this.sunLight.shadow.autoUpdate = false;
     this.sunLight.shadow.needsUpdate = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
-    this.sunLight.shadow.camera.left = -420;
-    this.sunLight.shadow.camera.right = 420;
-    this.sunLight.shadow.camera.top = 420;
-    this.sunLight.shadow.camera.bottom = -420;
-    this.sunLight.shadow.camera.near = 60;
-    this.sunLight.shadow.camera.far = 1750;
-    this.sunLight.shadow.bias = -0.0004;
-    this.sunLight.shadow.normalBias = 0.14;
+    this.sunLight.shadow.camera.near = 1;
+    this.sunLight.shadow.camera.far = 2400;
+    this.sunLight.shadow.bias = -0.00025;
+    this.sunLight.shadow.normalBias = 0.08;
     scene.add(this.sunLight);
     scene.add(this.sunLight.target);
+
+    // 3 cascades out to 1.3 km: ~4 cm/texel at the cliff foot, ~0.3 m mid-range, ~1 m on the far headlands.
+    this.csm = new CSMShadowNode(this.sunLight, {
+      cascades: 3,
+      maxFar: 1300,
+      mode: 'custom',
+      lightMargin: 600,
+      customSplitsCallback: (n: number, near: number, far: number, breaks: number[]) => {
+        const splits = [70, 320, far];
+        for (let i = 0; i < n; i++) breaks.push(Math.min(splits[i], far) / far);
+        void near;
+      },
+    });
+    this.csm.fade = true;
+    this.sunLight.shadow.shadowNode = this.csm;
 
     // Shadowless atmospheric sky-bounce fill light from opposite azimuth so shadowed cliff faces show strata
     this.skyFillLight = new DirectionalLight(0x9ac4f5, 0.7);
@@ -54,6 +70,25 @@ export class SunLighting {
 
   public markShadowDirty(): void {
     this.sunLight.shadow.needsUpdate = true;
+    for (const l of this.csm.lights) if (l.shadow) l.shadow.needsUpdate = true;
+  }
+
+  /**
+   * Cascades follow the camera, so they re-render only when it moves (or when the sun/terrain
+   * marks them dirty): a still camera costs no shadow passes at all.
+   */
+  public updateCascades(camera: Camera): void {
+    for (const l of this.csm.lights) if (l.shadow) l.shadow.autoUpdate = false;
+    if (!camera.matrixWorld.equals(this.lastCameraMatrix)) {
+      this.lastCameraMatrix.copy(camera.matrixWorld);
+      this.markShadowDirty();
+    }
+  }
+
+  /** Call after changing the camera's fov/aspect/far. */
+  public onCameraProjectionChange(): void {
+    if (this.csm.camera) this.csm.updateFrustums();
+    this.markShadowDirty();
   }
 
   public update(state: AtmosphereState, scene?: Scene): boolean {

@@ -47,6 +47,7 @@ import { TERRAIN_HALF_WORLD, TerrainGPU } from '../terrain/TerrainGPU.js';
 import { createCellularFoamTexture } from './foamTexture.js';
 import { FFT_CASCADE_LENGTHS, SpectralOceanFFT } from './SpectralOceanFFT.js';
 
+import { seaSkyVisibilityAt, seaSunVisibilityAt } from '../lighting/skyVisibility.js';
 const hash21 = Fn(([p]: [Node<'vec2'>]) => {
   const p3 = fract(vec3(p.x, p.y, p.x).mul(0.1031)).toVar();
   p3.addAssign(dot(p3, vec3(p3.y, p3.z, p3.x).add(33.33)));
@@ -170,7 +171,7 @@ export class HorizonWater {
   public readonly foamTex;
 
   constructor(skyShader: SkyShaderNodes, uniforms: AtmosphereUniforms, terrainGPU: TerrainGPU) {
-    const geometry = createNestedOceanGeometry(180);
+    const geometry = createNestedOceanGeometry(320);
     this.spectralFFT = new SpectralOceanFFT();
     this.foamTex = createCellularFoamTexture(512);
 
@@ -253,7 +254,22 @@ export class HorizonWater {
       const gerstnerDisp = vec3(gDispX, gDispY, gDispZ);
       const finalDisp = mix(gerstnerDisp, fftDisp, this.uUseFFT);
 
-      const safeY = clamp(finalDisp.y, -0.8, 0.9);
+      // Shoaling breakers: swell lines that steepen and grow as the seabed rises, then collapse into the
+      // swash. Phase matches the fragment's wavePhase1, so the foam lips ride exactly on these crests.
+      const shoreTimeV = uniforms.uTime.mul(float(0.52).add(uniforms.uWindSpeed.mul(0.42)));
+      const warpV = valueNoise2D(xz.mul(0.11).add(vec2(shoreTimeV.mul(0.07), shoreTimeV.mul(-0.05))))
+        .sub(0.5)
+        .mul(1.35);
+      const phaseV = depthV.mul(2.55).add(shoreTimeV.mul(1.85)).add(warpV.mul(1.4));
+      // max(): rounding can leave the base at -1e-8 when sin = -1, and pow(negative) is NaN (holes in the mesh).
+      const crestV = pow(max(sin(phaseV).mul(0.5).add(0.5), 0.0), 2.6);
+      const shoalV = smoothstep(9.0, 2.0, depthV).mul(smoothstep(0.22, 1.0, depthV)).mul(insideDomain);
+      const swellY = crestV
+        .mul(shoalV)
+        .mul(float(0.38).add(uniforms.uWindSpeed.mul(0.32)))
+        .mul(this.uWaveHeight);
+
+      const safeY = clamp(finalDisp.y, -0.8, 0.9).add(swellY);
       return vec4(basePos.x.add(finalDisp.x), basePos.y.add(safeY), basePos.z.add(finalDisp.z), safeY);
     });
 
@@ -349,7 +365,8 @@ export class HorizonWater {
     const terrainDepthApprox = coastalField.x;
     const insideDomainMask = coastalField.y;
     const terrainHApprox = coastalField.z;
-    const shoreOutDir = normalize(vShoreField.xy);
+    // Safe normalize: on perfectly flat seabed the gradient is (0,0) and normalize() would return NaN (black water).
+    const shoreOutDir = vShoreField.xy.div(max(length(vShoreField.xy), 1e-4));
     const steepShoreRock = clamp(vShoreField.z, 0.0, 1.0);
 
     // Precompute marching beach wave-front phase & leading-lip slope so BOTH water normal (volume!)
@@ -466,10 +483,34 @@ export class HorizonWater {
           const uv2 = vec2(wPos.x.mul(0.53).add(wPos.z.mul(0.848)), wPos.z.mul(0.53).sub(wPos.x.mul(0.848)));
           const p2 = uv2.mul(vec2(4.4, 3.1)).add(vec2(t.mul(-2.85), t.mul(2.15)));
           const n20 = valueNoise2D(p2);
-          const n2x = valueNoise2D(p2.add(vec2(0.18, 0.0))).sub(n20).mul(0.78).mul(fadeCap2);
-          const n2z = valueNoise2D(p2.add(vec2(0.0, 0.18))).sub(n20).mul(0.78).mul(fadeCap2);
+          const n2x = valueNoise2D(p2.add(vec2(0.18, 0.0))).sub(n20).mul(0.45).mul(fadeCap2);
+          const n2z = valueNoise2D(p2.add(vec2(0.0, 0.18))).sub(n20).mul(0.45).mul(fadeCap2);
           capSlopeX.addAssign(n2x.mul(0.53).sub(n2z.mul(0.848)));
           capSlopeZ.addAssign(n2x.mul(0.848).add(n2z.mul(0.53)));
+        });
+
+        // Layer 3: near-camera detail from the real spectrum. The 7.5 m FFT tile repeats on an axis-aligned
+        // grid (reads as a symmetric pattern up close), so resample it rotated and shrunk twice: same
+        // natural wave shapes and speeds, no visible lattice, no blobby value-noise cells.
+        If(this.uUseFFT.greaterThan(0.5), () => {
+          const fadeD1 = smoothstep(45.0, 3.0, dist);
+          const fadeD2 = smoothstep(20.0, 1.5, dist);
+          const rotUV = (ang: number, scale: number) => {
+            const c = Math.cos(ang) * scale * invL2;
+            const sn = Math.sin(ang) * scale * invL2;
+            return vec2(wPos.x.mul(c).sub(wPos.z.mul(sn)), wPos.x.mul(sn).add(wPos.z.mul(c)));
+          };
+          const rotBack = (g: Node<'vec4'>, ang: number, w: Node<'float'>) => {
+            const c = Math.cos(ang);
+            const sn = Math.sin(ang);
+            // Gradient was taken in rotated space: rotate it back to world xz.
+            capSlopeX.addAssign(g.x.mul(c).add(g.y.mul(sn)).mul(w));
+            capSlopeZ.addAssign(g.y.mul(c).sub(g.x.mul(sn)).mul(w));
+          };
+          const A1 = 0.65;
+          const A2 = -1.12;
+          rotBack(texture(this.spectralFFT.gradTextures[2], rotUV(A1, 2.35)), A1, fadeD1.mul(0.34));
+          rotBack(texture(this.spectralFFT.gradTextures[2], rotUV(A2, 4.3)), A2, fadeD2.mul(0.22));
         });
 
         // Add subtle volumetric normal tilt on advancing shore breaker lips (catches sunlight & shades trough!)
@@ -576,16 +617,22 @@ export class HorizonWater {
 
         // (2) Advancing beach wave-front lips: dense irregular organic foam concentrated on the leading edge,
         // leaving a thin nearly-transparent swash film behind as the wave retreats!
-        const leadLip1 = pow(smoothstep(0.42, 0.99, waveSin1), 2.1);
-        const leadLip2 = pow(smoothstep(0.48, 0.99, waveSin2), 2.4).mul(0.76);
-        const beachZone = smoothstep(3.1, 0.14, terrainDepthApprox).mul(insideDomainMask).mul(shoreFadeOut);
+        // Breaking lines: rows of white water on the crests that have steepened over the shoaling zone
+        // (out to ~6 m deep), densest where the swell actually breaks (~1-2.5 m).
+        const leadLip1 = pow(smoothstep(0.5, 0.99, waveSin1), 2.1);
+        const leadLip2 = pow(smoothstep(0.55, 0.99, waveSin2), 2.4).mul(0.7);
+        const beachZone = smoothstep(5.5, 1.4, terrainDepthApprox)
+          .mul(0.38)
+          .add(smoothstep(3.1, 0.14, terrainDepthApprox).mul(0.62))
+          .mul(insideDomainMask)
+          .mul(shoreFadeOut);
         const shallowPeak = smoothstep(1.45, 0.1, terrainDepthApprox);
         const breakerFoam = max(leadLip1, leadLip2)
           .mul(beachZone)
-          .mul(mix(0.42, 1.0, shallowPeak))
-          .mul(mix(0.55, 1.0, macroCoastPatch))
-          .mul(smoothstep(0.18, 0.68, frothTex.mul(0.62).add(laceWisp.mul(0.38))))
-          .mul(1.22);
+          .mul(mix(0.6, 1.0, shallowPeak))
+          .mul(mix(0.7, 1.0, macroCoastPatch))
+          .mul(smoothstep(0.08, 0.55, frothTex.mul(0.62).add(laceWisp.mul(0.38))))
+          .mul(1.55);
 
         // (3) Sparse delicate wisps left behind in receding swash (kept very light so sand shows through!)
         const recedeWisps = smoothstep(1.9, 0.18, terrainDepthApprox)
@@ -641,6 +688,13 @@ export class HorizonWater {
 
     // Cloud Shadows gliding over the ocean (1 cheap 2D lookup shared with terrain!)
     const cloudShadowWater = skyShader.computeCloudShadow(positionWorld);
+    // Terrain occlusion of the water: how much sky it sees (caves, under arches, narrow inlets) and
+    // whether the sun reaches it (cliff shadows). The light *inside* the water comes from those, so
+    // shaded water loses its glow, caustics and backlit crests instead of looking evenly lit.
+    // Per vertex (the water fragment stage is full of textures); the water mesh is dense near the camera.
+    const seaSkyVis = varying(seaSkyVisibilityAt(positionWorld));
+    const seaSunVis = varying(seaSunVisibilityAt(positionWorld));
+    const seaSunLight = seaSunVis.mul(cloudShadowWater);
 
     // Subtle animated sunlight caustics over sunlit submerged sand & rocks (opticalDepth in [0.08, 2.8 m])
     const computeCaustics = Fn(([wPos, optDepth, foam]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
@@ -661,10 +715,12 @@ export class HorizonWater {
       });
       return caustics;
     });
-    const causticsMask = computeCaustics(positionWorld, effectiveOpticalDepth, foamMask).mul(cloudShadowWater);
+    const causticsMask = computeCaustics(positionWorld, effectiveOpticalDepth, foamMask).mul(seaSunLight);
 
     // --- 6. PLANAR REFLECTOR UV PERTURBATION ---
-    const reflDistort = mix(float(0.048), float(0.012), smoothstep(30.0, 380.0, camDistFrag));
+    const reflDistort = mix(float(0.07), float(0.022), smoothstep(30.0, 380.0, camDistFrag)).mul(
+      float(0.6).add(this.uWaveHeight.mul(0.5)),
+    );
     const perturbedReflUV = clamp(
       screenUV.flipX().add(vec2(waterNormal.x.mul(reflDistort), waterNormal.z.mul(reflDistort.mul(0.78)))),
       vec2(0.003, 0.003),
@@ -696,7 +752,9 @@ export class HorizonWater {
       realShallowOnly.mul(exp(effectiveOpticalDepth.negate().mul(0.35))),
     )
       .mul(waveLipShade)
-      .mul(mix(float(0.62), float(1.0), cloudShadowWater));
+      .mul(mix(float(0.62), float(1.0), cloudShadowWater))
+      // In-scatter is mostly sunlight entering the water, the rest is skylight.
+      .mul(mix(float(0.28), float(1.0), seaSunVis).mul(mix(float(0.3), float(1.0), seaSkyVis)));
 
     const waterAlbedoFn = Fn(([foam]: [Node<'float'>]) => {
       const foamAlbedo = vec3(0.94, 0.96, 0.98);
@@ -721,7 +779,8 @@ export class HorizonWater {
         const reflDir = reflect(viewDir, nWorld);
         const safeReflDir = normalize(vec3(reflDir.x, max(reflDir.y, 0.015), reflDir.z));
         // Direct linear HDR sky + analytic cloud reflection matching planarReflection seamlessly under AgX!
-        const skyRefl = skyShader.computeSkyRadiance(safeReflDir, false, false).mul(0.88);
+        // Fallback sky reflection (outside the planar view): a cave roof hides most of that sky.
+        const skyRefl = skyShader.computeSkyRadiance(safeReflDir, false, false).mul(0.88).mul(mix(float(0.12), float(1.0), seaSkyVis));
 
         const uvEdgeDist = min(
           min(perturbedReflUV.x, float(1.0).sub(perturbedReflUV.x)),
@@ -730,7 +789,11 @@ export class HorizonWater {
         const planarValid = smoothstep(0.005, 0.055, uvEdgeDist)
           .mul(smoothstep(1800.0, 380.0, dist))
           .mul(this.uPlanarReflEnabled);
-        const combinedRefl = mix(skyRefl, planarReflection.xyz.mul(0.92), planarValid);
+        // Cap the reflected sun disc: wave-distorted lookups would otherwise fetch it from beyond a rock's
+        // silhouette and paint round sun blobs on water the rock is shading. Sun glints come from the
+        // lit specular, which the shadow map does occlude.
+        const planarCapped = min(planarReflection.xyz, vec3(3.5));
+        const combinedRefl = mix(skyRefl, planarCapped.mul(0.92), planarValid);
 
         const notFoam = float(1.0).sub(foam.mul(0.94));
         const transColor = refractedUnderWater.add(inScatterBody.mul(scatterWeight).mul(0.68));
@@ -746,11 +809,11 @@ export class HorizonWater {
           .mul(backLight)
           .mul(grazingOnly)
           .mul(sunUp)
-          .mul(cloudShadowWater)
+          .mul(seaSunLight)
           .mul(smoothstep(0.5, 2.4, terrainDepthApprox))
           .mul(0.85);
 
-        const waterSurface = mix(transColor.add(sssGlow), combinedRefl, clamp(fresnel.mul(0.9), 0.02, 0.88));
+        const waterSurface = mix(transColor.add(sssGlow), combinedRefl, clamp(fresnel.mul(0.86), 0.02, 0.8));
         return waterSurface.mul(notFoam);
       },
     );
@@ -760,8 +823,8 @@ export class HorizonWater {
     const subpixelVariance = smoothstep(22.0, 360.0, camDistFrag).mul(0.024).add(
       smoothstep(360.0, 2200.0, camDistFrag).mul(0.018),
     );
-    const baseRough = mix(float(0.046), float(0.088), clamp(slopeEnergy.mul(1.4), 0.0, 1.0));
-    const toksvigRough = clamp(sqrt(baseRough.mul(baseRough).add(subpixelVariance)), 0.046, 0.22);
+    const baseRough = mix(float(0.055), float(0.095), clamp(slopeEnergy.mul(1.4), 0.0, 1.0));
+    const toksvigRough = clamp(sqrt(baseRough.mul(baseRough).add(subpixelVariance)), 0.055, 0.22);
     const waterRoughness = mix(toksvigRough, float(0.86), foamMask);
 
     // Soft shoreline fade (opticalDepth < 0.25 m) merges cleanly into terrain swash run-up (ZERO clipping!)
@@ -774,6 +837,7 @@ export class HorizonWater {
     material.colorNode = waterAlbedoFn(foamMask);
     material.roughnessNode = waterRoughness;
     material.normalNode = transformNormalToView(waterNormal);
+    material.aoNode = seaSkyVis;
     material.emissiveNode = waterEmissiveFn(positionWorld, cameraPosition, waterNormal, vWaveCrest, foamMask);
     material.opacityNode = waterOpacityFn(effectiveOpticalDepth, foamMask);
     const waterCloudShadowFn = Fn(([shadow]: [Node<'vec3'>]) => shadow.mul(cloudShadowWater));

@@ -24,6 +24,7 @@ import { valueNoise2D } from '../terrain/cliffGeology.js';
 import type { TerrainTextures } from '../terrain/terrainTextures.js';
 import type { RockAssetKey, RockAssetMap } from './rockAssets.js';
 
+import { skyVisibilityVertex } from '../lighting/skyVisibility.js';
 const SKERRY_KEYS: RockAssetKey[] = ['cragRock', 'angularBlock', 'cliffBlockA'];
 
 /**
@@ -81,7 +82,7 @@ export class IntertidalSkerries {
 
     mat.colorNode = albedo;
     mat.roughnessNode = roughness;
-    mat.aoNode = contactAO;
+    mat.aoNode = contactAO.mul(skyVisibilityVertex(positionWorld));
     mat.normalNode = transformNormalToView(normalize(baseN.add(detailN.mul(0.85))));
     if (skyShader) {
       const cloudShadowFn = Fn(([shadow]: [Node<'vec3'>]) =>

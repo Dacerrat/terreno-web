@@ -1,6 +1,9 @@
 import { Vector3 } from 'three';
+import { DEFAULT_POSTFX, type PostFXSettings } from '../render/PostFX.js';
+import { DEFAULT_TIME_OF_DAY, NIGHT_FLOOR_DEG, solarAnglesForHour } from '../atmosphere/solarPosition.js';
 
 export type PresetName =
+  | 'Tarde Cantábrica'
   | 'Costa Cantábrica (Mediodía)'
   | 'Hora Dorada Atlántica'
   | 'Nublado Costero'
@@ -102,6 +105,8 @@ export interface WaterSettingsState {
   choppiness: number;
   windAngleDeg: number;
   foamIntensity: number;
+  /** Wave-impact spray against rock walls. */
+  spray: boolean;
 }
 
 export interface VegetationState {
@@ -111,8 +116,22 @@ export interface VegetationState {
   windStrength: number;
 }
 
+export interface DayCycleState {
+  /** Animate the sun through the day. Always starts off. */
+  enabled: boolean;
+  /** Local solar time, 0-24 h. */
+  timeOfDay: number;
+  /** Real minutes for a full 24 h day (nights pass 6x faster). */
+  dayLengthMin: number;
+}
+
 export interface AtmosphereState extends AtmospherePresetValues {
   preset: PresetName;
+  /** Low sea fog density, 0-1 (thickest at sea level). */
+  seaMist: number;
+  /** Scale height of the sea fog, metres. */
+  seaMistHeight: number;
+  dayCycle: DayCycleState;
   toneMapping: ToneMappingMode;
   cameraMode: CameraControlMode;
   moveSpeed: number;
@@ -120,9 +139,25 @@ export interface AtmosphereState extends AtmospherePresetValues {
   water: WaterSettingsState;
   vegetation: VegetationState;
   performance: PerformanceState;
+  postfx: PostFXSettings;
 }
 
+const AFTERNOON_SUN = solarAnglesForHour(DEFAULT_TIME_OF_DAY);
+
 export const ATMOSPHERE_PRESETS: Record<PresetName, AtmospherePresetValues> = {
+  'Tarde Cantábrica': {
+    sunElevation: Math.round(AFTERNOON_SUN.elevation * 10) / 10,
+    sunAzimuth: Math.round(AFTERNOON_SUN.azimuth),
+    haze: 0.5,
+    ozone: 1.4,
+    cloudCoverage: 0.5,
+    cloudWindSpeed: 1.0,
+    cirrusCoverage: 0.3,
+    cirrusDensity: 0.4,
+    windSpeed: 0.75,
+    fov: 48,
+    exposure: 1.02,
+  },
   'Costa Cantábrica (Mediodía)': {
     sunElevation: 50,
     sunAzimuth: 242,
@@ -180,11 +215,14 @@ export const ATMOSPHERE_PRESETS: Record<PresetName, AtmospherePresetValues> = {
 export const PRESET_NAMES = Object.keys(ATMOSPHERE_PRESETS) as PresetName[];
 
 export function createInitialState(): AtmosphereState {
-  const defaultPreset: PresetName = 'Costa Cantábrica (Mediodía)';
+  const defaultPreset: PresetName = 'Tarde Cantábrica';
   return {
     preset: defaultPreset,
     toneMapping: 'aces',
     ...ATMOSPHERE_PRESETS[defaultPreset],
+    seaMist: 0.35,
+    seaMistHeight: 18,
+    dayCycle: { enabled: false, timeOfDay: DEFAULT_TIME_OF_DAY, dayLengthMin: 6 },
     cameraMode: 'wasd',
     moveSpeed: 95,
     terrain: {
@@ -219,6 +257,7 @@ export function createInitialState(): AtmosphereState {
       choppiness: 1.05,
       windAngleDeg: 28,
       foamIntensity: 1.0,
+      spray: true,
     },
     vegetation: {
       enabled: true,
@@ -230,7 +269,25 @@ export function createInitialState(): AtmosphereState {
       maxPixelRatio: 1.5,
       shadowsEnabled: true,
     },
+    postfx: { ...DEFAULT_POSTFX },
   };
+}
+
+/** Puts the sun where it is at `state.dayCycle.timeOfDay`. */
+export function applyTimeOfDay(state: AtmosphereState): void {
+  const { elevation, azimuth } = solarAnglesForHour(state.dayCycle.timeOfDay);
+  state.sunElevation = Math.max(NIGHT_FLOOR_DEG, elevation);
+  state.sunAzimuth = azimuth;
+}
+
+/** Advances the day/night cycle; nights pass 6x faster. */
+export function advanceDayCycle(state: AtmosphereState, dtSec: number): void {
+  const c = state.dayCycle;
+  if (!c.enabled) return;
+  const hoursPerSec = 24 / (Math.max(0.5, c.dayLengthMin) * 60);
+  const nightBoost = state.sunElevation <= 0 ? 6 : 1;
+  c.timeOfDay = (c.timeOfDay + dtSec * hoursPerSec * nightBoost) % 24;
+  applyTimeOfDay(state);
 }
 
 export function applyPresetToState(state: AtmosphereState, preset: PresetName): void {

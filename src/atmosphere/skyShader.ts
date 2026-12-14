@@ -44,6 +44,8 @@ export interface SkyShaderNodes {
     camPos: Node<'vec3'>,
   ) => Node<'vec3'>;
   createAerialFogNode: () => Node<'vec4'>;
+  /** Blends the low sea fog into a sky colour seen along `viewDir` from the camera. */
+  applySeaMistToSky: (skyColor: Node<'vec3'>, viewDir: Node<'vec3'>) => Node<'vec3'>;
 }
 
 const PI = 3.14159265359;
@@ -55,7 +57,7 @@ const henyeyGreenstein = Fn(([cosTheta, g]: [Node<'float'>, Node<'float'>]) => {
 });
 
 export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
-  const { uSunDir, uHaze, uOzone, uCloudCoverage } = uniforms;
+  const { uSunDir, uHaze, uOzone, uCloudCoverage, uSeaMist, uSeaMistHeight } = uniforms;
 
   // Physical Earth + Atmosphere constants in kilometers (exact IEEE f32 arithmetic)
   const R_EARTH = CLOUD_EARTH_RADIUS_KM;
@@ -317,6 +319,34 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
    *   and dark intertidal rock keep 100% crisp deep blacks (ZERO milky fog wash!).
    * - Beyond ~220 m, wavelength-dependent Rayleigh + sea-level coastal Mie separates distant headlands & horizon.
    */
+  /**
+   * Low sea fog ("bruma marina"): exponential height fog, density rho0 * exp(-h / H) with H a few tens
+   * of metres, integrated analytically along the ray from the camera. Returns (fog colour, transmittance).
+   * The first ~25 m stay clear so close-up rock keeps its contrast.
+   */
+  const computeSeaMist = Fn(
+    ([dir, rayLen, camY]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
+      const H = max(uSeaMistHeight, 1.0);
+      const rho0 = uSeaMist.mul(0.0042);
+      const L = max(rayLen.sub(25.0), 0.0);
+      const dy = dir.y;
+      const k = L.mul(dy).div(H);
+      // ∫0^L exp(-(h0 + t dy)/H) dt  (limit L when the ray is horizontal)
+      const pathIntegral = abs(k)
+        .lessThan(1e-3)
+        .select(L, H.mul(float(1.0).sub(exp(k.negate()))).div(dy));
+      const tau = rho0.mul(exp(max(camY, 0.0).negate().div(H))).mul(pathIntegral);
+      const transmittance = exp(tau.negate());
+
+      // Mist colour: the horizon sky it scatters, brightened toward the sun (forward Mie).
+      const horizon = computeFastHorizonColor(normalize(vec3(dir.x, 0.02, dir.z)));
+      const sunTrans = computeLightTransmittance(float(0.05), uSunDir.y);
+      const forward = henyeyGreenstein(dot(dir, uSunDir), float(0.6)).mul(0.9);
+      const mistColor = horizon.mul(0.92).add(sunTrans.mul(forward).mul(0.35));
+      return vec4(mistColor, transmittance);
+    },
+  );
+
   const computeAerialTransmittanceAndInScatter = (wPos: Node<'vec3'>, cPos: Node<'vec3'>) => {
     const toWorld = wPos.sub(cPos);
     const dist = length(toWorld);
@@ -350,11 +380,17 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       .mul(float(0.22).add(uHaze.mul(0.32)))
       .mul(float(1.0).sub(farFade));
 
-    const inScatter = vec3(1.0, 1.0, 1.0)
+    const aerialInScatter = vec3(1.0, 1.0, 1.0)
       .sub(transmittance)
       .mul(baseInScatterColor.add(sunInScatterBoost));
 
-    return { transmittance, inScatter };
+    // Sea mist sits between the camera and the aerial-perspective haze.
+    const mist = computeSeaMist(dir, dist, cPos.y);
+    const mistT = mist.w;
+    const transmittanceWithMist = transmittance.mul(mistT);
+    const inScatter = aerialInScatter.mul(mistT).add(mist.xyz.mul(float(1.0).sub(mistT)));
+
+    return { transmittance: transmittanceWithMist, inScatter };
   };
 
   const applyAerialPerspectiveImpl = Fn(
@@ -384,7 +420,13 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     return vec4(finalRGB.x, finalRGB.y, finalRGB.z, output.a);
   };
 
+  const applySeaMistToSky = (skyColor: Node<'vec3'>, viewDir: Node<'vec3'>): Node<'vec3'> => {
+    const mist = computeSeaMist(viewDir, float(12000.0), cameraPosition.y);
+    return mix(mist.xyz, skyColor, mist.w);
+  };
+
   return {
+    applySeaMistToSky,
     clouds,
     computeAtmosphereScattering,
     computeCirrusLayer: clouds.computeCirrusLayer,

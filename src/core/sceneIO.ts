@@ -24,6 +24,8 @@ type PersistedSettings = Pick<
   | 'sunElevation'
   | 'sunAzimuth'
   | 'haze'
+  | 'seaMist'
+  | 'seaMistHeight'
   | 'ozone'
   | 'cloudCoverage'
   | 'cloudWindSpeed'
@@ -36,7 +38,11 @@ type PersistedSettings = Pick<
   | 'terrain'
   | 'water'
   | 'vegetation'
->;
+> & {
+  /** Absent in files saved before the day/night cycle existed. */
+  timeOfDay?: number;
+  dayLengthMin?: number;
+};
 
 interface SceneHeader {
   version: number;
@@ -60,6 +66,10 @@ export function pickSettings(state: AtmosphereState): PersistedSettings {
     sunElevation: state.sunElevation,
     sunAzimuth: state.sunAzimuth,
     haze: state.haze,
+    seaMist: state.seaMist,
+    seaMistHeight: state.seaMistHeight,
+    timeOfDay: state.dayCycle.timeOfDay,
+    dayLengthMin: state.dayCycle.dayLengthMin,
     ozone: state.ozone,
     cloudCoverage: state.cloudCoverage,
     cloudWindSpeed: state.cloudWindSpeed,
@@ -77,7 +87,14 @@ export function pickSettings(state: AtmosphereState): PersistedSettings {
 
 /** Copies saved settings into the live state object (nested objects are merged, never replaced). */
 export function applySettings(state: AtmosphereState, s: PersistedSettings): void {
-  const { terrain, water, vegetation, ...top } = s;
+  const { terrain, water, vegetation, timeOfDay, dayLengthMin, ...top } = s;
+  if (timeOfDay === undefined) {
+    // Saved before the lighting rework: keep the user's scene, but start from the new default light.
+    for (const k of ['preset', 'sunElevation', 'sunAzimuth', 'haze', 'exposure'] as const) delete top[k];
+  } else {
+    state.dayCycle.timeOfDay = timeOfDay;
+    if (dayLengthMin !== undefined) state.dayCycle.dayLengthMin = dayLengthMin;
+  }
   Object.assign(state, top);
   Object.assign(state.terrain, terrain, { terrainMode: 'sdf' });
   Object.assign(state.water, water);
