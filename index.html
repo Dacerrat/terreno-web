@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TerrenoWeb — Atmósfera WebGPU</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app"></div>
+
+    <div id="hud" aria-live="polite">
+      <div class="hud-row">
+        <div class="hud-badge">
+          <span id="gpu-dot" class="gpu-dot" aria-hidden="true"></span>
+          <span id="gpu-status">WebGPU Inicializando...</span>
+        </div>
+        <div class="hud-metrics">
+          <span id="fps-value">-- FPS</span>
+          <span class="hud-sep">·</span>
+          <span id="ms-value">-- ms</span>
+        </div>
+      </div>
+      <div id="hud-hw" class="hud-hw">Detectando hardware...</div>
+    </div>
+
+    <div id="tool-hotbar" role="toolbar" aria-label="Herramientas de terreno">
+      <button type="button" class="tool-btn active" data-tool="strata"><kbd>1</kbd> Acantilado</button>
+      <button type="button" class="tool-btn" data-tool="carve"><kbd>2</kbd> Cala/Playa</button>
+      <button type="button" class="tool-btn" data-tool="smooth"><kbd>3</kbd> Suavizar</button>
+      <button type="button" class="tool-btn" data-tool="erode"><kbd>4</kbd> Erosión</button>
+      <button type="button" class="tool-btn" data-tool="arch"><kbd>5</kbd> Arco</button>
+      <button type="button" class="tool-btn" data-tool="spire"><kbd>6</kbd> Farallón</button>
+      <button type="button" class="tool-btn" data-tool="overhang"><kbd>7</kbd> Cueva/Vol.</button>
+    </div>
+
+    <div id="controls-hint">
+      WASD + Q/E: Mover cámara · Clic der: Mirar · Clic izq: Esculpir / Farallón / Arco · Shift: Invertir · 1–7: Pincel
+    </div>
+
+    <div id="error-overlay" class="hidden" role="alert">
+      <div class="error-card">
+        <h1>WebGPU no disponible</h1>
+        <p id="error-message">
+          Tu navegador o dispositivo no soporta WebGPU en este momento. Prueba con Chrome, Edge o Firefox actualizados con aceleración por hardware activada.
+        </p>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

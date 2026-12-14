@@ -1,0 +1,189 @@
+import {
+  abs,
+  clamp,
+  dot,
+  float,
+  Fn,
+  instanceIndex,
+  max,
+  mix,
+  normalMap,
+  normalWorldGeometry,
+  normalize,
+  positionWorld,
+  pow,
+  smoothstep,
+  texture,
+  uv,
+  varying,
+  vec2,
+  vec3,
+  vec4,
+} from 'three/tsl';
+import type Node from 'three/src/nodes/core/Node.js';
+import { MeshStandardNodeMaterial } from 'three/webgpu';
+import {
+  applyIntertidalZone,
+  evaluateCliffGeology,
+  evaluateCoastalSurfaceBlend,
+  hash21,
+  sampleRotatedTriplanar,
+} from '../terrain/cliffGeology.js';
+import type { TerrainTextures } from '../terrain/terrainTextures.js';
+import type { RockAsset } from './rockAssets.js';
+
+export function createCliffRockMaterial(
+  asset: RockAsset,
+  terrainTextures: TerrainTextures,
+  uStrataAngleRad: Node<'float'>,
+  uDebugRed: Node<'float'>,
+  isBeachCobbles = false,
+  bakedTerrainInfoNode?: Node<'vec4'>,
+): MeshStandardNodeMaterial {
+  const material = new MeshStandardNodeMaterial({
+    fog: true,
+  });
+  material.metalnessNode = float(0.0);
+
+  const uvNode = uv();
+  const wPos = positionWorld;
+
+  // ZERO StorageBuffer reads per vertex! Reads pre-baked per-instance (normal.xyz, terrainH) computed ONCE on terrain edit
+  const terrainInfoSource =
+    bakedTerrainInfoNode ?? vec4(float(0.0), float(1.0), float(0.0), positionWorld.y);
+
+  // Per-instance subtle mineral tint & roughness variation so neighboring 3D rocks never look like clones
+  const computeInstVariation = Fn(() => {
+    const fi = float(instanceIndex);
+    const r1 = hash21(vec2(fi.mul(0.73).add(3.1), fi.mul(1.37).add(9.7)));
+    const r2 = hash21(vec2(fi.mul(2.19).add(11.3), fi.mul(0.41).add(5.3)));
+    // Mix between cool pale limestone, warm weathered buff, and slightly darker coastal grey
+    const coolTint = vec3(0.88, 0.91, 0.95);
+    const chalkTint = vec3(1.1, 1.09, 1.05);
+    const warmTint = vec3(1.12, 1.03, 0.91);
+    const baseTint = mix(coolTint, chalkTint, r1);
+    const finalTint = mix(baseTint, warmTint, smoothstep(0.55, 0.95, r2).mul(0.65));
+    const roughShift = r2.sub(0.5).mul(0.14);
+    return vec4(finalTint.x, finalTint.y, finalTint.z, roughShift);
+  });
+
+  const vTerrainInfo = varying(terrainInfoSource, 'vRockTerrainInfo');
+  const vInstVar = varying(computeInstVariation(), 'vRockInstVar');
+  const terrainNormalW = normalize(vec3(vTerrainInfo.x, vTerrainInfo.y, vTerrainInfo.z));
+  const terrainH = vTerrainInfo.w;
+  const instTint = vec3(vInstVar.x, vInstVar.y, vInstVar.z);
+  const instRoughShift = vInstVar.w;
+
+  // Use rock's OWN geometric world normal for triplanar weights (non-cyclic, zero stretching on angled faces)
+  const rockGeomN = normalize(normalWorldGeometry);
+  const absN = abs(rockGeomN);
+  const powN = pow(absN, vec3(4.0, 4.0, 4.0));
+  const triWeights = powN.div(max(powN.x.add(powN.y).add(powN.z), 0.0001));
+
+  // World-aligned dual-limestone cliff albedo matching TerrainMesh.ts 1:1
+  const verticalTexAngle = uStrataAngleRad.sub(Math.PI * 0.5);
+  const cliffPaleRaw = sampleRotatedTriplanar(
+    terrainTextures.cliffPale.diff,
+    wPos,
+    triWeights,
+    0.052,
+    verticalTexAngle,
+  );
+  const cliffSlateRaw = sampleRotatedTriplanar(
+    terrainTextures.cliffSlate.diff,
+    wPos,
+    triWeights,
+    0.084,
+    verticalTexAngle,
+  );
+  const geology = evaluateCliffGeology(
+    cliffPaleRaw,
+    cliffSlateRaw,
+    wPos,
+    terrainNormalW,
+    uStrataAngleRad,
+    float(1.0),
+  );
+  const cliffLuma = geology.cliffLuma;
+  const terrainCliffAlbedo = geology.albedo;
+
+  const sandUV = wPos.xz.mul(0.085);
+  const sandRaw = texture(terrainTextures.sand.diff, sandUV).xyz;
+  const sandHeight = texture(terrainTextures.sand.disp, sandUV).x;
+  const grassUV = wPos.xz.mul(0.11);
+  const grassRaw = texture(terrainTextures.grass.diff, grassUV).xyz;
+  const grassHeight = texture(terrainTextures.grass.disp, grassUV).x;
+
+  const surface = evaluateCoastalSurfaceBlend(
+    grassRaw,
+    sandRaw,
+    wPos,
+    terrainNormalW.y,
+    cliffLuma,
+    sandHeight,
+    grassHeight,
+  );
+
+  const terrainSurfaceAlbedo = terrainCliffAlbedo
+    .mul(surface.wCliff)
+    .add(surface.sandAlbedo.mul(surface.wSand))
+    .add(surface.rimDirtAlbedo.mul(surface.wRimDirt))
+    .add(surface.grassAlbedo.mul(surface.wGrass));
+
+  // Preserve each unique photogrammetry scan's authentic mineral detail & slight chroma + per-instance tint
+  const rawScan = texture(asset.albedoMap, uvNode).xyz;
+  const scanLuma = dot(rawScan, vec3(0.299, 0.587, 0.114));
+  const scanChroma = rawScan.div(max(scanLuma, 0.08));
+  const scanNormalized = mix(vec3(1.0, 1.0, 1.0), clamp(scanChroma, 0.78, 1.22), 0.18).mul(
+    mix(0.84, 1.16, clamp(scanLuma.mul(1.15), 0.0, 1.0)),
+  );
+
+  const harmonizedRock = isBeachCobbles
+    ? mix(
+        surface.sandAlbedo,
+        terrainCliffAlbedo.mul(scanNormalized).mul(instTint),
+        smoothstep(0.94, 0.74, rockGeomN.y),
+      )
+    : terrainCliffAlbedo.mul(scanNormalized).mul(instTint);
+
+  const armSample = asset.armMap ? texture(asset.armMap, uvNode).xyz : vec3(1.0, 0.86, 0.0);
+  const rockAO = clamp(armSample.x, 0.68, 1.0);
+  const rockRough = clamp(armSample.y.add(instRoughShift), 0.55, 0.96);
+
+  // Clumpy scrub cap on flat upper ledges of high protruding rocks & stone arch decks
+  const topMossMask = isBeachCobbles
+    ? float(0.0)
+    : smoothstep(0.68, 0.86, rockGeomN.y).mul(smoothstep(8.5, 14.5, wPos.y));
+  const outerRockAlbedo = mix(harmonizedRock, surface.grassAlbedo, topMossMask.mul(0.76));
+
+  // Symmetric distance from terrain surface ONLY for gentle albedo seam harmonization (zero normal distortion!)
+  const absPerpDist = abs(wPos.y.sub(terrainH)).mul(max(terrainNormalW.y, 0.25));
+  const organicDist = absPerpDist.add(scanLuma.sub(0.5).mul(0.3));
+  const seamAlbedo = smoothstep(0.95, 0.0, organicDist).mul(isBeachCobbles ? 0.72 : 0.45);
+
+  const blendedAlbedo = mix(outerRockAlbedo, terrainSurfaceAlbedo, seamAlbedo);
+  const blendedRough = clamp(
+    mix(rockRough.add(geology.roughOffset.mul(0.5)), float(0.86), seamAlbedo.mul(0.4)),
+    0.34,
+    0.96,
+  );
+
+  const baseAO = mix(rockAO, float(1.0), seamAlbedo.mul(0.5));
+  // Keep boulders submerged or right in surf dark wet intertidal, while dry beach boulders blend naturally with cliff/sand
+  const beachDryEase = surface.wSand.mul(smoothstep(0.85, 1.85, wPos.y)).mul(0.75);
+  const tidal = applyIntertidalZone(
+    blendedAlbedo,
+    blendedRough,
+    baseAO,
+    wPos,
+    isBeachCobbles ? surface.wSand.mul(0.7) : beachDryEase,
+  );
+  const finalAlbedo = mix(tidal.albedo, vec3(0.95, 0.14, 0.14), clamp(uDebugRed, 0.0, 1.0));
+
+  material.colorNode = finalAlbedo;
+  material.roughnessNode = tidal.roughness;
+  material.aoNode = tidal.ao;
+  material.normalNode = normalMap(texture(asset.normalMap, uvNode), vec2(0.62, 0.62));
+
+  return material;
+}

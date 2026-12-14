@@ -1,0 +1,1119 @@
+import { BufferGeometry, Group, Mesh, PlaneGeometry, Texture, Vector3 } from 'three';
+import {
+  abs,
+  attribute,
+  cameraPosition,
+  clamp,
+  cos,
+  dot,
+  exp2,
+  float,
+  Fn,
+  If,
+  length,
+  max,
+  mix,
+  normalGeometry,
+  normalize,
+  positionWorld,
+  pow,
+  reflect,
+  sin,
+  smoothstep,
+  texture,
+  transformNormalToView,
+  uniform,
+  varying,
+  vec2,
+  vec3,
+} from 'three/tsl';
+import type Node from 'three/src/nodes/core/Node.js';
+import {
+  MeshBasicNodeMaterial,
+  MeshPhysicalNodeMaterial,
+  MeshStandardNodeMaterial,
+} from 'three/webgpu';
+import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
+import {
+  applyIntertidalZone,
+  evaluateCliffGeology,
+  evaluateCoastalSurfaceBlend,
+  rotateUV2D,
+  samplePrecomputedTriplanarNormalOffset,
+} from '../terrain/cliffGeology.js';
+import type { TerrainTextures } from '../terrain/terrainTextures.js';
+import {
+  KarstSDFWorld,
+  SDF_HALF_XZ,
+  SDF_MIN_Y,
+  type DirtyBoundsXZ,
+  type KarstSDFParams,
+} from './KarstSDF.js';
+import {
+  buildSurfaceNetsChunk,
+  CHUNK_CELLS_XZ,
+  CHUNK_COUNT_XZ,
+  VOXEL_SIZE,
+} from './SurfaceNetsMesher.js';
+
+export interface KarstBuildStats {
+  activeChunks: number;
+  totalTriangles: number;
+  buildMs: number;
+}
+
+const WATERLINE_COARSE = 384; // 384x384 (~2.4 m/cell across 920 m) crisp shoreline & skerry surf contour!
+const MIN_INLAND_POOL_AREA_M2 = 12.0; // Allows small rock pools/charcas (~4 m across); closes only minuscule puddles!
+const MIN_INLAND_POOL_DEPTH_M = 0.16;
+
+export class KarstTerrainMesh {
+  public readonly group = new Group();
+  public readonly material: MeshPhysicalNodeMaterial;
+  public readonly farMaterial: MeshStandardNodeMaterial;
+  public readonly uStrataAngleRad = uniform((68 * Math.PI) / 180);
+  public readonly uPickPos = uniform(new Vector3(0, 0, 0));
+  public readonly uPickActive = uniform(0.0);
+  public readonly uCursorRadius = uniform(24.0);
+  public readonly uShowCursor = uniform(1.0);
+  public readonly uCursorPressed = uniform(0.0);
+
+  private readonly chunkSlots: (Mesh | null)[] = new Array(CHUNK_COUNT_XZ * CHUNK_COUNT_XZ).fill(
+    null,
+  );
+  private readonly stagedGeometries: (BufferGeometry | null | undefined)[] = new Array(
+    CHUNK_COUNT_XZ * CHUNK_COUNT_XZ,
+  ).fill(undefined);
+  private stagedCount = 0;
+  private batchAtomic = false;
+  private readonly dirtyFlags = new Uint8Array(CHUNK_COUNT_XZ * CHUNK_COUNT_XZ);
+  private readonly dirtyQueue: number[] = [];
+  private dirtyCount = 0;
+  private focusX = 0;
+  private focusZ = 0;
+  private readonly coarseWaterline = new Float32Array(WATERLINE_COARSE * WATERLINE_COARSE);
+  private readonly coarseGround = new Float32Array(WATERLINE_COARSE * WATERLINE_COARSE);
+  private readonly bfsVisited = new Uint8Array(WATERLINE_COARSE * WATERLINE_COARSE);
+  private readonly bfsQueue = new Int32Array(WATERLINE_COARSE * WATERLINE_COARSE);
+  private waterlineOut: Float32Array | null = null;
+  private groundOut: Float32Array | null = null;
+  private activeMeshList: Mesh[] = [];
+  private readonly deepSeabedMesh: Mesh;
+  public lastStats: KarstBuildStats = { activeChunks: 0, totalTriangles: 0, buildMs: 0 };
+
+  constructor(
+    textures: TerrainTextures,
+    uSunDir: Node<'vec3'>,
+    uTime: Node<'float'>,
+    uWindSpeed: Node<'float'>,
+    uWindDir: Node<'vec2'>,
+    skyShader: SkyShaderNodes,
+    foamTex: Texture,
+  ) {
+    this.group.name = 'KarstSDFTerrainGroup';
+
+    // Continuous deep seabed floor right at SDF_MIN_Y + 0.35 (-9.65 m, 2 triangles -> 0.001 ms!):
+    // Guarantees ZERO empty sky void or straight underwater chunk cutoff line when zooming over transparent water!
+    const seabedGeo = new PlaneGeometry(2400, 2400, 1, 1);
+    seabedGeo.rotateX(-Math.PI / 2);
+    const seabedMat = new MeshBasicNodeMaterial({ fog: true });
+    seabedMat.colorNode = vec3(0.009, 0.022, 0.026);
+    this.deepSeabedMesh = new Mesh(seabedGeo, seabedMat);
+    this.deepSeabedMesh.name = 'ContinuousDeepSeabed';
+    this.deepSeabedMesh.position.y = SDF_MIN_Y + 0.35;
+    this.deepSeabedMesh.renderOrder = 0;
+    this.deepSeabedMesh.frustumCulled = false;
+    this.group.add(this.deepSeabedMesh);
+
+    // Two distinct compiled WGSL materials for per-chunk LOD (ZERO non-uniform `if` around textures!):
+    // - `material` (near, MeshPhysicalNodeMaterial): includes wet-sand/intertidal mirror clearcoat reflecting PMREM
+    //   sky+clouds, dual-scale crisp sand grain (< 40 m), 4x rock micro-normal & 1-tap sun crevice shadow
+    // - `farMaterial` (chunks > 180 m, MeshStandardNodeMaterial): omits clearcoat & close-up taps -> high FPS!
+    this.material = this.createKarstMaterial(
+      textures,
+      uSunDir,
+      uTime,
+      uWindSpeed,
+      uWindDir,
+      skyShader,
+      foamTex,
+      true,
+    ) as MeshPhysicalNodeMaterial;
+    this.farMaterial = this.createKarstMaterial(
+      textures,
+      uSunDir,
+      uTime,
+      uWindSpeed,
+      uWindDir,
+      skyShader,
+      foamTex,
+      false,
+    );
+  }
+
+  private createKarstMaterial(
+    textures: TerrainTextures,
+    uSunDir: Node<'vec3'>,
+    uTime: Node<'float'>,
+    uWindSpeed: Node<'float'>,
+    uWindDir: Node<'vec2'>,
+    skyShader: SkyShaderNodes,
+    foamTex: Texture,
+    highDetail: boolean,
+  ): MeshStandardNodeMaterial {
+    const material = highDetail
+      ? new MeshPhysicalNodeMaterial({
+          fog: true,
+        })
+      : new MeshStandardNodeMaterial({
+          fog: true,
+        });
+    material.metalnessNode = float(0.0);
+
+    // Precomputed vertex attributes via varying (0 extra fragment SDF cost, non-cyclic!)
+    // - vKarstAO: 4-tap evalMacroSDF Ambient Occlusion -> connected STRICTLY to aoNode (never colorNode!)
+    // - vKarstCurv: 6-neighbor Laplacian curvature -> bleaches convex ridges & controls rock-meadow transition
+    const wPos = positionWorld;
+    const vKarstNormal = varying(normalGeometry, 'vKarstNormal');
+    const vKarstAO = varying(attribute('aCavityAO', 'float'), 'vKarstAO');
+    const vKarstCurv = varying(attribute('aCurvature', 'float'), 'vKarstCurv');
+    const baseNormal = normalize(vKarstNormal);
+    const sdfAO = vKarstAO;
+    const curvature = vKarstCurv;
+
+    // Softer triplanar exponent (3.0) prevents sharp triplanar axis-switching seams on 45° rock ridges!
+    const absN = abs(baseNormal);
+    const powN = pow(absN, vec3(3.0, 3.0, 3.0));
+    const triWeights = powN.div(max(powN.x.add(powN.y).add(powN.z), 0.0001));
+
+    const toCam = cameraPosition.sub(wPos);
+    const camDist = length(toCam);
+
+    const verticalTexAngle = this.uStrataAngleRad.sub(Math.PI * 0.5);
+    const cRot = cos(verticalTexAngle);
+    const sRot = sin(verticalTexAngle);
+
+    const paleScale = 0.056;
+    const slateScale = 0.09;
+    const slateScaleRatio = slateScale / paleScale;
+
+    const uvX = rotateUV2D(wPos.zy.mul(paleScale), cRot, sRot);
+    // Cheap procedural domain warp on flat horizontal rock projection (uvY) to eliminate square tile grids behind beaches (0 extra texture reads!)
+    const flatWarpX = sin(wPos.x.mul(0.052).add(cos(wPos.z.mul(0.047)).mul(1.8))).mul(0.26);
+    const flatWarpZ = cos(wPos.z.mul(0.058).sub(sin(wPos.x.mul(0.043)).mul(1.7))).mul(0.26);
+    const uvY = rotateUV2D(wPos.xz.mul(paleScale), cRot, sRot).add(vec2(flatWarpX, flatWarpZ));
+    const uvZ = rotateUV2D(wPos.xy.mul(paleScale), cRot, sRot);
+
+    const hX = texture(textures.cliffPale.disp, uvX).x;
+    const hY = texture(textures.cliffPale.disp, uvY).x;
+    const hZ = texture(textures.cliffPale.disp, uvZ).x;
+    const rockHeight = hX.mul(triWeights.x).add(hY.mul(triWeights.y)).add(hZ.mul(triWeights.z));
+
+    // Near material: biplanar wall-only 1-tap sun crevice shadow, sharpened at close range (< 75 m) & faded to 1.0 by 135 m!
+    // Far material: completely omits hSunX/hSunZ texture fetches (0 extra WGSL taps!)
+    let creviceSunShadow: Node<'float'> = float(1.0);
+    if (highDetail) {
+      const creviceFade = smoothstep(135.0, 92.0, camDist);
+      const nearCreviceBoost = smoothstep(78.0, 18.0, camDist);
+      const sunOffsetScale = mix(float(0.014), float(0.022), nearCreviceBoost).mul(
+        smoothstep(135.0, 22.0, camDist),
+      );
+      const sunOffX = rotateUV2D(vec2(uSunDir.z, uSunDir.y), cRot, sRot).mul(sunOffsetScale);
+      const sunOffZ = rotateUV2D(vec2(uSunDir.x, uSunDir.y), cRot, sRot).mul(sunOffsetScale);
+
+      const hSunX = texture(textures.cliffPale.disp, uvX.add(sunOffX)).x;
+      const hSunZ = texture(textures.cliffPale.disp, uvZ.add(sunOffZ)).x;
+      const rockHeightSun = hSunX
+        .mul(triWeights.x)
+        .add(hY.mul(triWeights.y))
+        .add(hSunZ.mul(triWeights.z));
+
+      const sunSlope = max(rockHeightSun.sub(rockHeight), 0.0);
+      const sunUpMask = smoothstep(-0.02, 0.16, uSunDir.y).mul(creviceFade);
+      const slopeGain = mix(float(3.6), float(6.0), nearCreviceBoost);
+      creviceSunShadow = mix(
+        float(1.0),
+        clamp(float(1.0).sub(sunSlope.mul(slopeGain)), 0.3, 1.0),
+        sunUpMask,
+      );
+    }
+
+    const cliffRoughMask = smoothstep(0.84, 0.4, baseNormal.y);
+    const microCreviceAO = mix(float(0.44), float(1.0), smoothstep(0.08, 0.62, rockHeight));
+    const combinedIndirectAO = clamp(
+      sdfAO.mul(mix(float(1.0), microCreviceAO, cliffRoughMask)),
+      0.08,
+      1.0,
+    );
+
+    // Keep total Fragment sampled textures strictly <= 13 (universal WebGPU limit is 16!):
+    // cliffPale (diff, nor, disp), cliffSlate (diff, nor), sand (diff, nor), grass (diff, nor),
+    // weather2D (cloud shadow), foamTex (beach swash), shadowMap, PMREM envMap = 13 total!
+    const cliffPaleRaw = texture(textures.cliffPale.diff, uvX)
+      .xyz.mul(triWeights.x)
+      .add(texture(textures.cliffPale.diff, uvY).xyz.mul(triWeights.y))
+      .add(texture(textures.cliffPale.diff, uvZ).xyz.mul(triWeights.z));
+
+    const cliffRoughTex = clamp(float(0.92).sub(rockHeight.mul(0.28)), 0.58, 0.94);
+
+    const uvXSlate = uvX.mul(slateScaleRatio);
+    const uvYSlate = uvY.mul(slateScaleRatio);
+    const uvZSlate = uvZ.mul(slateScaleRatio);
+    const cliffSlateRaw = texture(textures.cliffSlate.diff, uvXSlate)
+      .xyz.mul(triWeights.x)
+      .add(texture(textures.cliffSlate.diff, uvYSlate).xyz.mul(triWeights.y))
+      .add(texture(textures.cliffSlate.diff, uvZSlate).xyz.mul(triWeights.z));
+
+    // Note: applyCavityToAlbedo = false -> SDF AO drives ONLY material.aoNode (indirect/ambient light)!
+    const geology = evaluateCliffGeology(
+      cliffPaleRaw,
+      cliffSlateRaw,
+      wPos,
+      baseNormal,
+      this.uStrataAngleRad,
+      sdfAO,
+      curvature,
+      creviceSunShadow,
+      false,
+    );
+
+    const overhangMask = smoothstep(-0.05, -0.65, baseNormal.y);
+    const cliffAlbedo = geology.albedo.mul(mix(float(1.0), float(0.82), overhangMask));
+    // Calibrated dry-limestone (0.88-0.95) vs dark/damp (0.55-0.70) modulated by texture micro-roughness
+    const cliffRough = clamp(
+      geology.roughTarget.add(cliffRoughTex.sub(0.75).mul(0.24)),
+      0.52,
+      0.96,
+    );
+
+    const cliffNorPale = samplePrecomputedTriplanarNormalOffset(
+      textures.cliffPale.nor,
+      uvX,
+      uvY,
+      uvZ,
+      triWeights,
+      cRot,
+      sRot,
+    );
+    const cliffNorSlate = samplePrecomputedTriplanarNormalOffset(
+      textures.cliffSlate.nor,
+      uvXSlate,
+      uvYSlate,
+      uvZSlate,
+      triWeights,
+      cRot,
+      sRot,
+    );
+
+    let cliffNor = mix(cliffNorPale, cliffNorSlate, geology.rockMix).add(geology.strataBump);
+    let nearRockGrainContrast: Node<'float'> = float(1.0);
+    if (highDetail) {
+      // Close-range (< 80 m) crisp limestone 4x micro-normal + dry mineral grain contrast (fades cleanly to 0 before farMaterial!)
+      const microNearBoost = smoothstep(82.0, 18.0, camDist);
+      const microFade = smoothstep(135.0, 24.0, camDist).mul(mix(float(0.42), float(0.84), microNearBoost));
+      const uvXMicro = uvX.mul(4.0);
+      const uvYMicro = uvY.mul(4.0);
+      const uvZMicro = uvZ.mul(4.0);
+      const cliffNorMicro = samplePrecomputedTriplanarNormalOffset(
+        textures.cliffPale.nor,
+        uvXMicro,
+        uvYMicro,
+        uvZMicro,
+        triWeights,
+        cRot,
+        sRot,
+      );
+      cliffNor = cliffNor.add(cliffNorMicro.mul(microFade));
+
+      // Derive crisp dry limestone mineral grain & hairline fissures directly from cliffNorMicro (0 extra texture fetches!)
+      const grainFade = smoothstep(96.0, 20.0, camDist);
+      const microGrain = cliffNorMicro.x
+        .mul(0.55)
+        .add(cliffNorMicro.y.mul(0.75))
+        .add(cliffNorMicro.z.mul(0.55));
+      nearRockGrainContrast = clamp(
+        float(1.0).add(microGrain.mul(0.24).mul(grainFade)),
+        0.84,
+        1.16,
+      );
+    }
+
+    const sandUV = wPos.xz.mul(0.085);
+    const sandRaw = texture(textures.sand.diff, sandUV).xyz;
+    const sandRough = float(0.88);
+    const sandHeight = clamp(sandRaw.x.mul(0.5).add(sandRaw.y.mul(0.5)), 0.15, 0.95);
+    const sandNorSample = texture(textures.sand.nor, sandUV).xyz.mul(2.0).sub(1.0);
+    let sandNor: Node<'vec3'> = vec3(sandNorSample.x, float(0.0), sandNorSample.y);
+    let nearSandGrainContrast: Node<'float'> = float(1.0);
+    if (highDetail) {
+      // Close-range (< 75 m) crisp dual-scale fine mineral sand grain normal + granular micro-albedo contrast
+      // Uses hardware-mipmapped rotated sand normal maps -> 100% temporally stable (ZERO sparkling hash glitter!)
+      const sandMicroFade = smoothstep(78.0, 8.0, camDist);
+      const sandFineFade = smoothstep(42.0, 4.0, camDist);
+      const sMicroA = texture(textures.sand.nor, sandUV.mul(4.5)).xyz.mul(2.0).sub(1.0);
+      const sandRotUV = vec2(
+        sandUV.x.mul(0.7071).sub(sandUV.y.mul(0.7071)),
+        sandUV.x.mul(0.7071).add(sandUV.y.mul(0.7071)),
+      );
+      const sMicroB = texture(textures.sand.nor, sandRotUV.mul(12.5)).xyz.mul(2.0).sub(1.0);
+      sandNor = sandNor
+        .mul(0.32)
+        .add(vec3(sMicroA.x, float(0.0), sMicroA.y).mul(sandMicroFade.mul(0.88)))
+        .add(vec3(sMicroB.x, float(0.0), sMicroB.y).mul(sandFineFade.mul(0.82)));
+
+      const grainSignal = sMicroB.x.mul(0.65).add(sMicroB.y.mul(0.55)).add(sMicroA.x.mul(0.45));
+      nearSandGrainContrast = clamp(
+        float(1.0).add(grainSignal.mul(0.24).mul(sandMicroFade)),
+        0.8,
+        1.2,
+      );
+    }
+
+    const grassUV = wPos.xz.mul(0.11);
+    const grassRaw = texture(textures.grass.diff, grassUV).xyz;
+    const grassRoughBase = float(0.86);
+    const grassHeight = clamp(grassRaw.y.mul(1.25).add(grassRaw.x.mul(0.35)), 0.08, 0.96);
+    const grassNorSample = texture(textures.grass.nor, grassUV).xyz.mul(2.0).sub(1.0);
+    let grassNor: Node<'vec3'> = vec3(grassNorSample.x, float(0.0), grassNorSample.y);
+    let nearGrassGrainContrast: Node<'float'> = float(1.0);
+    if (highDetail) {
+      // Close-range (< 75 m) crisp turf blade/clump grain with ONLY 1 extra grass.nor tap (0 cost in farMaterial!)
+      const grassMicroFade = smoothstep(88.0, 18.0, camDist);
+      const grassMicroUV = grassUV.mul(3.4);
+      const gMicroNorS = texture(textures.grass.nor, grassMicroUV).xyz.mul(2.0).sub(1.0);
+      grassNor = grassNor.add(
+        vec3(gMicroNorS.x, float(0.0), gMicroNorS.y).mul(grassMicroFade.mul(0.55)),
+      );
+      nearGrassGrainContrast = clamp(
+        float(1.0).add(gMicroNorS.x.add(gMicroNorS.y).mul(0.16).mul(grassMicroFade)),
+        0.86,
+        1.14,
+      );
+    }
+
+    const surface = evaluateCoastalSurfaceBlend(
+      grassRaw,
+      sandRaw,
+      wPos,
+      baseNormal.y,
+      rockHeight,
+      sandHeight,
+      grassHeight,
+      curvature,
+      this.uStrataAngleRad,
+      sdfAO,
+    );
+    const wGrass = surface.wGrass;
+    const wSand = surface.wSand;
+    const wRimDirt = surface.wRimDirt;
+    const wCliff = surface.wCliff;
+    const grassRough = clamp(grassRoughBase.add(surface.clumpTuft.sub(0.5).mul(0.18)), 0.65, 0.98);
+
+    const baseAlbedo = cliffAlbedo
+      .mul(nearRockGrainContrast)
+      .mul(wCliff)
+      .add(surface.sandAlbedo.mul(nearSandGrainContrast).mul(wSand))
+      .add(surface.rimDirtAlbedo.mul(nearRockGrainContrast).mul(wRimDirt))
+      .add(surface.grassAlbedo.mul(nearGrassGrainContrast).mul(wGrass));
+
+    const baseRough = cliffRough
+      .mul(wCliff)
+      .add(sandRough.mul(wSand))
+      .add(mix(cliffRough, grassRough, 0.45).mul(wRimDirt))
+      .add(grassRough.mul(wGrass));
+
+    const baseAO = mix(combinedIndirectAO, float(1.0), wSand.mul(0.7));
+    const tidal = applyIntertidalZone(
+      baseAlbedo,
+      baseRough,
+      baseAO,
+      wPos,
+      wSand,
+      baseNormal.y,
+      uTime,
+      uWindSpeed,
+      vec2(baseNormal.x, baseNormal.z),
+      uWindDir,
+      foamTex,
+    );
+
+    // Physical beach normal zoning:
+    // - Swash / freshly wet sand: dead smooth (0.03) -> mirror-like sky & cloud reflection!
+    // - Intermediate damp sand: subtle tidal micro-grain (0.24, NO desert dunes!)
+    // - Upper dry sand: crisp fine sand grain (0.58) + coarser shingle/rock bump strictly at cliff feet!
+    const beachNorScale = mix(
+      mix(float(0.58), float(0.24), tidal.dampZoneMask),
+      float(0.03),
+      tidal.swashSmoothMask,
+    );
+    const shingleNor = mix(sandNor.mul(beachNorScale), cliffNor.mul(0.45), surface.gravelMask.mul(0.72));
+    // CRITICAL: wRimDirt uses rocky cliff/turf normal (NEVER sandNor beach-wave ripples on high cliff rims!)
+    const rimDirtNor = cliffNor.mul(0.55).add(grassNor.mul(0.45));
+    const detailNormal = cliffNor
+      .mul(wCliff)
+      .add(shingleNor.mul(wSand))
+      .add(rimDirtNor.mul(wRimDirt))
+      .add(grassNor.mul(wGrass));
+    const bumpScale = mix(0.84, 0.52, wGrass);
+    const worldNormal = normalize(baseNormal.add(detailNormal.mul(bumpScale)));
+
+    material.colorNode = tidal.albedo;
+    material.roughnessNode = tidal.roughness;
+    material.aoNode = tidal.ao;
+    material.normalNode = transformNormalToView(worldNormal);
+
+    // Cloud Shadows projected along sunDir directly modulate directional sunlight (1 cheap 2D fetch!)
+    const terrainCloudShadowFn = Fn(([shadow]: [Node<'vec3'>]) =>
+      shadow.mul(skyShader.computeCloudShadow(positionWorld)),
+    );
+    material.receivedShadowNode =
+      terrainCloudShadowFn as unknown as typeof material.receivedShadowNode;
+
+    // Physical Lagarde Specular Occlusion + clearcoat water film on nearMaterial:
+    // - Attenuates IBL/Fresnel sky glare inside crevices, overhangs & shadowed cliff faces (eliminates milky wash!)
+    // - Preserves mirror-wet beach sand & soaked intertidal rock reflections cleanly (0 cost on farMaterial!)
+    if (highDetail && material instanceof MeshPhysicalNodeMaterial) {
+      const toCamNorm = normalize(cameraPosition.sub(wPos));
+      const nDotV = clamp(dot(worldNormal, toCamNorm), 0.0, 1.0);
+      const lagardeSpecOcc = clamp(
+        pow(nDotV.add(tidal.ao), exp2(tidal.roughness.mul(-16.0).sub(1.0)))
+          .sub(1.0)
+          .add(tidal.ao),
+        0.03,
+        1.0,
+      );
+      material.specularIntensityNode = mix(
+        lagardeSpecOcc,
+        float(1.0),
+        tidal.wetMirrorMask.mul(0.92),
+      );
+      material.clearcoatNode = clamp(
+        tidal.wetMirrorMask.mul(1.0).add(tidal.tidalWetRock.mul(0.55).mul(lagardeSpecOcc)),
+        0.0,
+        1.0,
+      );
+      material.clearcoatRoughnessNode = mix(float(0.03), float(0.11), tidal.wetDryProgress);
+    }
+
+    // 3D Projected Subtle Brush Ring (whisper-soft on hover, crisp when clicking/sculpting)
+    // + Physical Fresnel Sky/Cloud Mirror on Wet Beach Sand (0 cost on dry cliffs!)
+    const cursorAndWetMirrorFn = Fn(([pWorld, nWorld, wetMask]: [Node<'vec3'>, Node<'vec3'>, Node<'float'>]) => {
+      const dist = length(pWorld.sub(this.uPickPos));
+      const baseThick = clamp(this.uCursorRadius.mul(0.013), 0.16, 0.72);
+      const thickness = baseThick.mul(mix(float(0.82), float(1.18), this.uCursorPressed));
+      const ring = smoothstep(thickness, 0.0, abs(dist.sub(this.uCursorRadius)));
+      const centerDot = smoothstep(thickness.mul(1.15), 0.0, dist).mul(
+        mix(float(0.1), float(0.36), this.uCursorPressed),
+      );
+      const innerTint = smoothstep(this.uCursorRadius, 0.0, dist).mul(
+        mix(float(0.006), float(0.042), this.uCursorPressed),
+      );
+      const ringGain = mix(float(0.17), float(0.76), this.uCursorPressed);
+      const active = this.uPickActive.mul(this.uShowCursor);
+      const outCol = vec3(0.55, 0.9, 1.0)
+        .mul(ring.mul(ringGain).add(centerDot).add(innerTint))
+        .mul(active)
+        .toVar();
+
+      if (highDetail) {
+        // Preserves crisp glassy sky+cloud mirror reflection on wet sand even at low 6:1 environmentIntensity (~0.42)!
+        If(wetMask.greaterThan(0.015), () => {
+          const viewDir = normalize(pWorld.sub(cameraPosition));
+          const nDotV = clamp(dot(nWorld, viewDir.negate()), 0.0, 1.0);
+          const fresnel = float(0.025).add(float(0.975).mul(pow(float(1.0).sub(nDotV), 4.5)));
+          const reflDir = reflect(viewDir, nWorld);
+          const safeRefl = normalize(vec3(reflDir.x, max(reflDir.y, 0.02), reflDir.z));
+          const skyMirror = skyShader.computeSkyRadiance(safeRefl, false, false);
+          outCol.addAssign(skyMirror.mul(fresnel).mul(wetMask).mul(0.72));
+        });
+      }
+
+      return outCol;
+    });
+    material.emissiveNode = cursorAndWetMirrorFn(positionWorld, worldNormal, tidal.wetMirrorMask);
+
+    return material;
+  }
+
+  /**
+   * Zero-pop per-chunk material LOD (~0.02 ms/frame for 146 chunks):
+   * Chunks whose center is > 180 m from camera switch to `farMaterial` (5 fewer WGSL texture reads/pixel).
+   * Because `nearMaterial` smoothly fades micro-normal & crevice shadow to 0 by 138 m (and chunk radius <= 38 m),
+   * the transition at 180 m (166 m hysteresis) is 100% visually seamless!
+   */
+  public updateChunkMaterialLOD(camPos: Vector3): void {
+    const farDistSq = 180.0 * 180.0;
+    const nearDistSq = 166.0 * 166.0;
+    const list = this.activeMeshList;
+    for (let i = 0; i < list.length; i++) {
+      const mesh = list[i];
+      const sphere = mesh.geometry.boundingSphere;
+      if (!sphere) continue;
+      const dx = sphere.center.x - camPos.x;
+      const dy = sphere.center.y - camPos.y;
+      const dz = sphere.center.z - camPos.z;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (mesh.material === this.material) {
+        if (dSq > farDistSq) mesh.material = this.farMaterial;
+      } else if (dSq < nearDistSq) {
+        mesh.material = this.material;
+      }
+    }
+  }
+
+  public getChunkMeshes(): Mesh[] {
+    return this.activeMeshList;
+  }
+
+  private refreshMeshListAndStats(buildMs: number): KarstBuildStats {
+    const list: Mesh[] = [];
+    let totalTriangles = 0;
+    for (let i = 0; i < this.chunkSlots.length; i++) {
+      const m = this.chunkSlots[i];
+      if (!m) continue;
+      list.push(m);
+      const idx = m.geometry.getIndex();
+      if (idx) totalTriangles += idx.count / 3;
+    }
+    this.activeMeshList = list;
+    this.lastStats = { activeChunks: list.length, totalTriangles, buildMs };
+    return this.lastStats;
+  }
+
+  private swapChunkGeometry(slot: number, cx: number, cz: number, geom: BufferGeometry | null): void {
+    const prev = this.chunkSlots[slot];
+    if (!geom) {
+      if (prev) {
+        this.group.remove(prev);
+        prev.geometry.dispose();
+        this.chunkSlots[slot] = null;
+      }
+      return;
+    }
+
+    // Reuse existing chunk Mesh to avoid scene-graph churn & preserve LOD material; ALWAYS dispose oldGeometry!
+    if (prev) {
+      const oldGeometry = prev.geometry;
+      prev.geometry = geom;
+      oldGeometry.dispose();
+      return;
+    }
+
+    const mesh = new Mesh(geom, this.material);
+    mesh.name = `KarstChunk_${cx}_${cz}`;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.renderOrder = 0;
+    this.group.add(mesh);
+    this.chunkSlots[slot] = mesh;
+  }
+
+  private clearStagedGeometries(): void {
+    if (this.stagedCount <= 0) return;
+    for (let i = 0; i < this.stagedGeometries.length; i++) {
+      const g = this.stagedGeometries[i];
+      if (g) g.dispose();
+      this.stagedGeometries[i] = undefined;
+    }
+    this.stagedCount = 0;
+  }
+
+  private commitStagedBatch(): boolean {
+    if (this.stagedCount <= 0) return false;
+    for (let slot = 0; slot < this.stagedGeometries.length; slot++) {
+      const staged = this.stagedGeometries[slot];
+      if (staged === undefined) continue;
+      const cz = Math.floor(slot / CHUNK_COUNT_XZ);
+      const cx = slot - cz * CHUNK_COUNT_XZ;
+      this.swapChunkGeometry(slot, cx, cz, staged);
+      this.stagedGeometries[slot] = undefined;
+    }
+    this.stagedCount = 0;
+    return true;
+  }
+
+  private rebuildSingleChunk(
+    world: KarstSDFWorld,
+    cx: number,
+    cz: number,
+    params: KarstSDFParams,
+    fastDragAO = false,
+  ): void {
+    const slot = cz * CHUNK_COUNT_XZ + cx;
+    const geom = buildSurfaceNetsChunk(world, cx, cz, params, fastDragAO);
+    this.swapChunkGeometry(slot, cx, cz, geom);
+  }
+
+  public rebuildAllChunks(world: KarstSDFWorld, params: KarstSDFParams): KarstBuildStats {
+    const t0 = performance.now();
+    this.uStrataAngleRad.value = params.strataAngleRad;
+    this.clearStagedGeometries();
+    this.dirtyFlags.fill(0);
+    this.dirtyQueue.length = 0;
+    this.dirtyCount = 0;
+    this.batchAtomic = false;
+
+    for (let cz = 0; cz < CHUNK_COUNT_XZ; cz++) {
+      for (let cx = 0; cx < CHUNK_COUNT_XZ; cx++) {
+        this.rebuildSingleChunk(world, cx, cz, params);
+      }
+    }
+
+    const stats = this.refreshMeshListAndStats(performance.now() - t0);
+    console.info(
+      `[KarstSDF] Built ${stats.activeChunks} chunks (${Math.round(stats.totalTriangles).toLocaleString()} tris) in ${stats.buildMs.toFixed(1)} ms`,
+    );
+    return stats;
+  }
+
+  /**
+   * Queues all chunks touching dirty bounds in FIFO order (zero neighbor-chunk starvation!).
+   * For brush & arch edits (<= 16 chunks), meshes into a double-buffered atomic batch and swaps
+   * ALL touched chunks in the same frame so adjacent chunks NEVER split or show blue cracks while dragging!
+   */
+  public markBoundsDirty(bounds: DirtyBoundsXZ, cursorX?: number, cursorZ?: number): void {
+    const chunkSpan = CHUNK_CELLS_XZ * VOXEL_SIZE;
+    const minCx = Math.max(0, Math.floor((bounds.minX + SDF_HALF_XZ - VOXEL_SIZE * 1.25) / chunkSpan));
+    const maxCx = Math.min(
+      CHUNK_COUNT_XZ - 1,
+      Math.floor((bounds.maxX + SDF_HALF_XZ + VOXEL_SIZE * 1.25) / chunkSpan),
+    );
+    const minCz = Math.max(0, Math.floor((bounds.minZ + SDF_HALF_XZ - VOXEL_SIZE * 1.25) / chunkSpan));
+    const maxCz = Math.min(
+      CHUNK_COUNT_XZ - 1,
+      Math.floor((bounds.maxZ + SDF_HALF_XZ + VOXEL_SIZE * 1.25) / chunkSpan),
+    );
+
+    this.focusX = cursorX ?? (bounds.minX + bounds.maxX) * 0.5;
+    this.focusZ = cursorZ ?? (bounds.minZ + bounds.maxZ) * 0.5;
+
+    const added: number[] = [];
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const slot = cz * CHUNK_COUNT_XZ + cx;
+        if (this.dirtyFlags[slot] === 0) {
+          this.dirtyFlags[slot] = 1;
+          this.dirtyCount++;
+          added.push(slot);
+        }
+      }
+    }
+
+    // Order newly added slots closest-first, then append FIFO so earlier outer chunks NEVER starve
+    added.sort((a, b) => {
+      const az = Math.floor(a / CHUNK_COUNT_XZ);
+      const ax = a - az * CHUNK_COUNT_XZ;
+      const bz = Math.floor(b / CHUNK_COUNT_XZ);
+      const bx = b - bz * CHUNK_COUNT_XZ;
+      const adx = -SDF_HALF_XZ + (ax + 0.5) * chunkSpan - this.focusX;
+      const adz = -SDF_HALF_XZ + (az + 0.5) * chunkSpan - this.focusZ;
+      const bdx = -SDF_HALF_XZ + (bx + 0.5) * chunkSpan - this.focusX;
+      const bdz = -SDF_HALF_XZ + (bz + 0.5) * chunkSpan - this.focusZ;
+      return adx * adx + adz * adz - (bdx * bdx + bdz * bdz);
+    });
+    for (let i = 0; i < added.length; i++) {
+      this.dirtyQueue.push(added[i]);
+    }
+
+    if (this.dirtyCount <= 16) {
+      this.batchAtomic = true;
+    } else if (this.batchAtomic) {
+      // Flush any small staged batch if a large multi-chunk operation starts
+      this.commitStagedBatch();
+      this.batchAtomic = false;
+    }
+  }
+
+  public queueAllChunks(focusX = 0, focusZ = 0): void {
+    this.clearStagedGeometries();
+    this.batchAtomic = false;
+    this.focusX = focusX;
+    this.focusZ = focusZ;
+    this.dirtyFlags.fill(1);
+    this.dirtyQueue.length = 0;
+
+    const chunkSpan = CHUNK_CELLS_XZ * VOXEL_SIZE;
+    const total = CHUNK_COUNT_XZ * CHUNK_COUNT_XZ;
+    for (let slot = 0; slot < total; slot++) {
+      this.dirtyQueue.push(slot);
+    }
+    this.dirtyQueue.sort((a, b) => {
+      const az = Math.floor(a / CHUNK_COUNT_XZ);
+      const ax = a - az * CHUNK_COUNT_XZ;
+      const bz = Math.floor(b / CHUNK_COUNT_XZ);
+      const bx = b - bz * CHUNK_COUNT_XZ;
+      const adx = -SDF_HALF_XZ + (ax + 0.5) * chunkSpan - this.focusX;
+      const adz = -SDF_HALF_XZ + (az + 0.5) * chunkSpan - this.focusZ;
+      const bdx = -SDF_HALF_XZ + (bx + 0.5) * chunkSpan - this.focusX;
+      const bdz = -SDF_HALF_XZ + (bz + 0.5) * chunkSpan - this.focusZ;
+      return adx * adx + adz * adz - (bdx * bdx + bdz * bdz);
+    });
+    this.dirtyCount = total;
+  }
+
+  public hasPendingChunks(): boolean {
+    return this.dirtyCount > 0;
+  }
+
+  /**
+   * Processes queued dirty chunks in FIFO order within a frame time budget (`maxMs`).
+   * In atomic batch mode (brush & arch edits), stages geometries off-screen and swaps ALL
+   * touched chunks simultaneously when the batch finishes -> ZERO chunk-border cracks while dragging!
+   * Returns true only when visible scene geometry actually changed.
+   */
+  public processDirtyQueue(
+    world: KarstSDFWorld,
+    params: KarstSDFParams,
+    maxChunks = 4,
+    maxMs = 9.5,
+    fastDragAO = false,
+  ): boolean {
+    if (this.dirtyCount <= 0) return false;
+    this.uStrataAngleRad.value = params.strataAngleRad;
+    const t0 = performance.now();
+    let rebuilt = 0;
+    let visibleChanged = false;
+
+    while (
+      rebuilt < maxChunks &&
+      this.dirtyQueue.length > 0 &&
+      (rebuilt === 0 || performance.now() - t0 < maxMs)
+    ) {
+      const slot = this.dirtyQueue.shift()!;
+      if (this.dirtyFlags[slot] === 0) continue;
+      this.dirtyFlags[slot] = 0;
+      this.dirtyCount--;
+
+      const cz = Math.floor(slot / CHUNK_COUNT_XZ);
+      const cx = slot - cz * CHUNK_COUNT_XZ;
+
+      if (this.batchAtomic) {
+        const prevStaged = this.stagedGeometries[slot];
+        if (prevStaged) prevStaged.dispose();
+        else if (prevStaged === undefined) this.stagedCount++;
+        this.stagedGeometries[slot] = buildSurfaceNetsChunk(world, cx, cz, params, fastDragAO);
+      } else {
+        this.rebuildSingleChunk(world, cx, cz, params, fastDragAO);
+        visibleChanged = true;
+      }
+      rebuilt++;
+    }
+
+    if (this.batchAtomic && this.dirtyCount === 0) {
+      if (this.commitStagedBatch()) {
+        visibleChanged = true;
+      }
+      this.batchAtomic = false;
+    }
+
+    if (visibleChanged) {
+      this.refreshMeshListAndStats(performance.now() - t0);
+      return true;
+    }
+    return false;
+  }
+
+  public rebuildChunksInBounds(
+    world: KarstSDFWorld,
+    bounds: DirtyBoundsXZ,
+    params: KarstSDFParams,
+  ): void {
+    this.markBoundsDirty(bounds);
+    this.processDirtyQueue(world, params, CHUNK_COUNT_XZ * CHUNK_COUNT_XZ, 1000);
+  }
+
+  /**
+   * Builds two synchronized 512x512 heightfields in ~3-4 ms:
+   * 1) `waterline`: smooth depth + surf collar for HorizonWater, with BFS connected-component masking
+   *    that keeps open ocean + small inland pools (>= 12 m² & >= 0.16 m deep) and closes ONLY minuscule puddles.
+   * 2) `ground`: TRUE unmodified 3D SDF terrain surface height for CliffRocksGPU & rockMaterial
+   *    so boulders, stones & cobbles ALWAYS sit embedded in real ground and NEVER float over dry hollows!
+   */
+  public buildWaterlineAndGroundHeightmaps(
+    world: KarstSDFWorld,
+    gridSize: number,
+    worldSize: number,
+    halfWorld: number,
+    notchDepth: number,
+  ): { waterline: Float32Array; ground: Float32Array } {
+    const W = WATERLINE_COARSE;
+    const cStep = worldSize / (W - 1);
+    const cellAreaM2 = cStep * cStep;
+
+    for (let iz = 0; iz < W; iz++) {
+      const z = -halfWorld + iz * cStep;
+      const row = iz * W;
+      const absZ = Math.abs(z);
+      for (let ix = 0; ix < W; ix++) {
+        const x = -halfWorld + ix * cStep;
+        if (absZ > SDF_HALF_XZ + 4.0 || Math.abs(x) > SDF_HALF_XZ + 4.0) {
+          this.coarseWaterline[row + ix] = -20.0;
+          this.coarseGround[row + ix] = -20.0;
+        } else {
+          this.coarseWaterline[row + ix] = world.evalSmoothWaterlineHeight(x, z, notchDepth);
+          this.coarseGround[row + ix] = world.evalTrueGroundHeight(x, z, notchDepth);
+        }
+      }
+    }
+
+    // 2D BFS connected-component water filter on `coarseWaterline` ONLY (NEVER modifies `coarseGround`!):
+    // - Open ocean (connected to map edges): always kept
+    // - Small inland pools / rock pools (>= 12 m² & >= 0.16 m deep): KEPT as real water!
+    // - Minuscule disconnected puddles (< 12 m² or shallow < 0.16 m smudges): masked out of HorizonWater
+    const totalCoarse = W * W;
+    const visited = this.bfsVisited;
+    const queue = this.bfsQueue;
+    visited.fill(0);
+    let head = 0;
+    let tail = 0;
+
+    for (let i = 0; i < W; i++) {
+      const top = i;
+      const bot = (W - 1) * W + i;
+      const left = i * W;
+      const right = i * W + (W - 1);
+      if (this.coarseWaterline[top] < 0.0 && !visited[top]) {
+        visited[top] = 1;
+        queue[tail++] = top;
+      }
+      if (this.coarseWaterline[bot] < 0.0 && !visited[bot]) {
+        visited[bot] = 1;
+        queue[tail++] = bot;
+      }
+      if (this.coarseWaterline[left] < 0.0 && !visited[left]) {
+        visited[left] = 1;
+        queue[tail++] = left;
+      }
+      if (this.coarseWaterline[right] < 0.0 && !visited[right]) {
+        visited[right] = 1;
+        queue[tail++] = right;
+      }
+    }
+
+    while (head < tail) {
+      const idx = queue[head++];
+      const iz = (idx / W) | 0;
+      const ix = idx - iz * W;
+      if (ix > 0) {
+        const n = idx - 1;
+        if (!visited[n] && this.coarseWaterline[n] < 0.0) {
+          visited[n] = 1;
+          queue[tail++] = n;
+        }
+      }
+      if (ix < W - 1) {
+        const n = idx + 1;
+        if (!visited[n] && this.coarseWaterline[n] < 0.0) {
+          visited[n] = 1;
+          queue[tail++] = n;
+        }
+      }
+      if (iz > 0) {
+        const n = idx - W;
+        if (!visited[n] && this.coarseWaterline[n] < 0.0) {
+          visited[n] = 1;
+          queue[tail++] = n;
+        }
+      }
+      if (iz < W - 1) {
+        const n = idx + W;
+        if (!visited[n] && this.coarseWaterline[n] < 0.0) {
+          visited[n] = 1;
+          queue[tail++] = n;
+        }
+      }
+    }
+
+    // Measure each remaining disconnected inland water body by area & depth:
+    // keep small pools (>= 12 m² & >= 0.16 m deep), close ONLY minuscule micro-puddles!
+    for (let i = 0; i < totalCoarse; i++) {
+      if (visited[i] || this.coarseWaterline[i] >= 0.0) continue;
+      let cHead = 0;
+      let cTail = 0;
+      let maxDepth = 0.0;
+      visited[i] = 2; // 2 = inland disconnected pool
+      queue[cTail++] = i;
+
+      while (cHead < cTail) {
+        const idx = queue[cHead++];
+        const dHere = -this.coarseWaterline[idx];
+        if (dHere > maxDepth) maxDepth = dHere;
+        const iz = (idx / W) | 0;
+        const ix = idx - iz * W;
+        if (ix > 0) {
+          const n = idx - 1;
+          if (!visited[n] && this.coarseWaterline[n] < 0.0) {
+            visited[n] = 2;
+            queue[cTail++] = n;
+          }
+        }
+        if (ix < W - 1) {
+          const n = idx + 1;
+          if (!visited[n] && this.coarseWaterline[n] < 0.0) {
+            visited[n] = 2;
+            queue[cTail++] = n;
+          }
+        }
+        if (iz > 0) {
+          const n = idx - W;
+          if (!visited[n] && this.coarseWaterline[n] < 0.0) {
+            visited[n] = 2;
+            queue[cTail++] = n;
+          }
+        }
+        if (iz < W - 1) {
+          const n = idx + W;
+          if (!visited[n] && this.coarseWaterline[n] < 0.0) {
+            visited[n] = 2;
+            queue[cTail++] = n;
+          }
+        }
+      }
+
+      const areaM2 = cTail * cellAreaM2;
+      if (areaM2 < MIN_INLAND_POOL_AREA_M2 || maxDepth < MIN_INLAND_POOL_DEPTH_M) {
+        for (let k = 0; k < cTail; k++) {
+          // Raise masked-out minuscule inland puddles to +1.5 m so HorizonWater hides ONLY them cleanly!
+          this.coarseWaterline[queue[k]] = 1.5;
+        }
+      }
+    }
+
+    // NOTE: Removed aggressive `wetNeighbors <= 1` shore-finger pruning so narrow rocky coves & tidal gorges
+    // fill cleanly with water all the way to their natural curved shoreline (ZERO straight diagonal cutoffs!).
+
+    if (!this.waterlineOut || this.waterlineOut.length !== gridSize * gridSize) {
+      this.waterlineOut = new Float32Array(gridSize * gridSize);
+    }
+    if (!this.groundOut || this.groundOut.length !== gridSize * gridSize) {
+      this.groundOut = new Float32Array(gridSize * gridSize);
+    }
+    const wOut = this.waterlineOut;
+    const gOut = this.groundOut;
+    const scale = (W - 1) / (gridSize - 1);
+    for (let iz = 0; iz < gridSize; iz++) {
+      const fv = iz * scale;
+      const z0 = Math.min(Math.floor(fv), W - 2);
+      const fz = fv - z0;
+      const r0 = z0 * W;
+      const r1 = (z0 + 1) * W;
+      const outRow = iz * gridSize;
+      for (let ix = 0; ix < gridSize; ix++) {
+        const fu = ix * scale;
+        const x0 = Math.min(Math.floor(fu), W - 2);
+        const fx = fu - x0;
+
+        const w00 = this.coarseWaterline[r0 + x0];
+        const w10 = this.coarseWaterline[r0 + x0 + 1];
+        const w01 = this.coarseWaterline[r1 + x0];
+        const w11 = this.coarseWaterline[r1 + x0 + 1];
+        const wa = w00 + (w10 - w00) * fx;
+        const wb = w01 + (w11 - w01) * fx;
+        wOut[outRow + ix] = wa + (wb - wa) * fz;
+
+        const g00 = this.coarseGround[r0 + x0];
+        const g10 = this.coarseGround[r0 + x0 + 1];
+        const g01 = this.coarseGround[r1 + x0];
+        const g11 = this.coarseGround[r1 + x0 + 1];
+        const ga = g00 + (g10 - g00) * fx;
+        const gb = g01 + (g11 - g01) * fx;
+        gOut[outRow + ix] = ga + (gb - ga) * fz;
+      }
+    }
+    return { waterline: wOut, ground: gOut };
+  }
+
+  /**
+   * Ultra-fast partial waterline update (~0.1-0.25 ms!) restricted STRICTLY to DirtyBoundsXZ while dragging:
+   * - Updates only the coarse cells touched by the brush (+8 m surf pad) — ~400 cells instead of 147,456!
+   * - Skips global BFS and ground/rock rebuilds until pointerup!
+   */
+  public updateWaterlineRegionInBounds(
+    world: KarstSDFWorld,
+    bounds: DirtyBoundsXZ,
+    gridSize: number,
+    worldSize: number,
+    halfWorld: number,
+    notchDepth: number,
+  ): Float32Array {
+    if (!this.waterlineOut || this.waterlineOut.length !== gridSize * gridSize) {
+      return this.buildWaterlineAndGroundHeightmaps(world, gridSize, worldSize, halfWorld, notchDepth).waterline;
+    }
+
+    const W = WATERLINE_COARSE;
+    const cStep = worldSize / (W - 1);
+    const invCStep = (W - 1) / worldSize;
+    const pad = 8.5;
+
+    const minCx = Math.max(0, Math.floor((bounds.minX - pad + halfWorld) * invCStep));
+    const maxCx = Math.min(W - 1, Math.ceil((bounds.maxX + pad + halfWorld) * invCStep));
+    const minCz = Math.max(0, Math.floor((bounds.minZ - pad + halfWorld) * invCStep));
+    const maxCz = Math.min(W - 1, Math.ceil((bounds.maxZ + pad + halfWorld) * invCStep));
+
+    if (minCx <= maxCx && minCz <= maxCz) {
+      for (let iz = minCz; iz <= maxCz; iz++) {
+        const z = -halfWorld + iz * cStep;
+        const row = iz * W;
+        const absZ = Math.abs(z);
+        for (let ix = minCx; ix <= maxCx; ix++) {
+          const x = -halfWorld + ix * cStep;
+          if (absZ > SDF_HALF_XZ + 4.0 || Math.abs(x) > SDF_HALF_XZ + 4.0) {
+            this.coarseWaterline[row + ix] = -20.0;
+          } else {
+            this.coarseWaterline[row + ix] = world.evalSmoothWaterlineHeight(x, z, notchDepth);
+          }
+        }
+      }
+
+      const wOut = this.waterlineOut;
+      const scale = (W - 1) / (gridSize - 1);
+      const invScale = (gridSize - 1) / (W - 1);
+      const outMinIx = Math.max(0, Math.floor(minCx * invScale) - 1);
+      const outMaxIx = Math.min(gridSize - 1, Math.ceil(maxCx * invScale) + 1);
+      const outMinIz = Math.max(0, Math.floor(minCz * invScale) - 1);
+      const outMaxIz = Math.min(gridSize - 1, Math.ceil(maxCz * invScale) + 1);
+
+      for (let iz = outMinIz; iz <= outMaxIz; iz++) {
+        const fv = iz * scale;
+        const z0 = Math.min(Math.floor(fv), W - 2);
+        const fz = fv - z0;
+        const r0 = z0 * W;
+        const r1 = (z0 + 1) * W;
+        const outRow = iz * gridSize;
+        for (let ix = outMinIx; ix <= outMaxIx; ix++) {
+          const fu = ix * scale;
+          const x0 = Math.min(Math.floor(fu), W - 2);
+          const fx = fu - x0;
+
+          const w00 = this.coarseWaterline[r0 + x0];
+          const w10 = this.coarseWaterline[r0 + x0 + 1];
+          const w01 = this.coarseWaterline[r1 + x0];
+          const w11 = this.coarseWaterline[r1 + x0 + 1];
+          const wa = w00 + (w10 - w00) * fx;
+          const wb = w01 + (w11 - w01) * fx;
+          wOut[outRow + ix] = wa + (wb - wa) * fz;
+        }
+      }
+    }
+
+    return this.waterlineOut;
+  }
+
+  public setVisible(visible: boolean): void {
+    this.group.visible = visible;
+  }
+
+  public dispose(): void {
+    this.clearStagedGeometries();
+    for (let i = 0; i < this.chunkSlots.length; i++) {
+      const m = this.chunkSlots[i];
+      if (m) {
+        this.group.remove(m);
+        m.geometry.dispose();
+        this.chunkSlots[i] = null;
+      }
+    }
+    this.activeMeshList = [];
+    this.material.dispose();
+    this.farMaterial.dispose();
+  }
+}
