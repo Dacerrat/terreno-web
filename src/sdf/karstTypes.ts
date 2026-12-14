@@ -119,3 +119,10 @@ export interface RaymarchHit {
   ny: number;
   nz: number;
 }
+
+export interface KarstWorldSnapshot {
+  hmap: Float32Array;
+  deltaSDF: Float32Array;
+  modifiers: KarstModifier[];
+  skerries: KarstSkerryFootprint[];
+}

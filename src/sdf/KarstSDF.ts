@@ -19,6 +19,7 @@ import {
   KarstModifier,
   KarstSDFParams,
   KarstSkerryFootprint,
+  KarstWorldSnapshot,
   RaymarchHit,
   SDF_HALF_XZ,
   SDF_HMAP_RES,
@@ -71,6 +72,8 @@ export class KarstSDFWorld {
   // Dark angular wet intertidal sea skerries (escollos negros) across Puente del Diablo, Playa del Silencio & Bufones
   public skerries: KarstSkerryFootprint[] = [];
   private skerryCache: CachedSkerryEntry[] = [];
+  /** Bumped by every edit; lets autosave / UI detect changes without hooks in each tool. */
+  public revision = 0;
 
   constructor() {
     this.initCalaKarstPreset();
@@ -98,6 +101,7 @@ export class KarstSDFWorld {
   }
 
   public initCalaKarstPreset(): void {
+    this.revision++;
     const step = SDF_WORLD_XZ / (SDF_HMAP_RES - 1);
     for (let iz = 0; iz < SDF_HMAP_RES; iz++) {
       const z = -SDF_HALF_XZ + iz * step;
@@ -177,6 +181,7 @@ export class KarstSDFWorld {
   }
 
   public initFlatCoastPreset(): void {
+    this.revision++;
     const step = SDF_WORLD_XZ / (SDF_HMAP_RES - 1);
     for (let iz = 0; iz < SDF_HMAP_RES; iz++) {
       const z = -SDF_HALF_XZ + iz * step;
@@ -203,6 +208,40 @@ export class KarstSDFWorld {
    * Fast O(area) scan over base hmap inside dirty XZ bounds (~0.004 ms) so the sculpt loop
    * knows whether terrain BEFORE or AFTER a stroke comes anywhere near sea level (< 6 m).
    */
+  /** Live views of everything that defines the editable world (see core/sceneIO.ts). */
+  public exportSnapshot(): KarstWorldSnapshot {
+    return { hmap: this.hmap, deltaSDF: this.deltaSDF, modifiers: this.modifiers, skerries: this.skerries };
+  }
+
+  public importSnapshot(snap: KarstWorldSnapshot): void {
+    if (snap.hmap.length !== this.hmap.length || snap.deltaSDF.length !== this.deltaSDF.length) {
+      throw new Error('La escena tiene un tamaño de mundo distinto.');
+    }
+    this.revision++;
+    this.hmap.set(snap.hmap);
+    this.deltaSDF.set(snap.deltaSDF);
+    this.deltaChunkMask.fill(0);
+    this.hasAnyDelta = false;
+    // Rebuild the per-chunk delta presence mask from the non-zero cells.
+    const cell = SDF_WORLD_XZ / (DELTA_NX - 1);
+    for (let iz = 0; iz < DELTA_NZ; iz++) {
+      for (let ix = 0; ix < DELTA_NX; ix++) {
+        let any = false;
+        for (let iy = 0; iy < DELTA_NY && !any; iy++) {
+          any = this.deltaSDF[ix + iy * DELTA_NX + iz * DELTA_PLANE] !== 0;
+        }
+        if (any) {
+          const x = -SDF_HALF_XZ + ix * cell;
+          const z = -SDF_HALF_XZ + iz * cell;
+          this.markDeltaBounds(x - cell, x + cell, z - cell, z + cell);
+        }
+      }
+    }
+    this.modifiers = snap.modifiers.map((m) => ({ ...m }));
+    this.skerries = snap.skerries.map((k) => ({ ...k }));
+    this.syncSkerryCache();
+  }
+
   public sampleMinBaseHeightInBounds(bounds: DirtyBoundsXZ): number {
     const invWorld = (SDF_HMAP_RES - 1) / SDF_WORLD_XZ;
     const minIx = Math.max(0, Math.floor((bounds.minX + SDF_HALF_XZ) * invWorld));
@@ -317,6 +356,7 @@ export class KarstSDFWorld {
     verticalScale = 0.52,
     depthScale = 1.0,
   ): DirtyBoundsXZ | null {
+    this.revision++;
     // Shift brush center slightly outward along 3D normal when adding, or inward when carving
     const shift = (carveUndercut ? -radius * 0.16 : radius * 0.24) * depthScale;
     const cx = px + nx * shift;
@@ -497,6 +537,7 @@ export class KarstSDFWorld {
     ny = 1,
     nz = 0,
   ): DirtyBoundsXZ | null {
+    this.revision++;
     // If the cursor is directly on an arch, leaning fin, or sculpted overhang (above/off base heightmap),
     // sculpt directly in 3D volumetric deltaSDF so tools 1-5 deform arches & overhangs seamlessly!
     if (py !== undefined) {
@@ -801,6 +842,7 @@ export class KarstSDFWorld {
   }
 
   public applyGlobalErosion(iterations = 6): void {
+    this.revision++;
     const N = SDF_HMAP_RES;
     for (let it = 0; it < iterations; it++) {
       this.hmapTemp.set(this.hmap);
@@ -830,6 +872,7 @@ export class KarstSDFWorld {
   }
 
   public addModifier(mod: KarstModifier): DirtyBoundsXZ {
+    this.revision++;
     this.modifiers.push(mod);
     return { minX: mod.minX, maxX: mod.maxX, minZ: mod.minZ, maxZ: mod.maxZ };
   }
@@ -843,6 +886,7 @@ export class KarstSDFWorld {
     thickness: number,
     tunnelScale: number,
   ): DirtyBoundsXZ | null {
+    this.revision++;
     for (let i = this.modifiers.length - 1; i >= 0; i--) {
       const prev = this.modifiers[i];
       if (prev.kind !== 'arch') continue;
@@ -869,6 +913,7 @@ export class KarstSDFWorld {
   }
 
   public updateLastSpire(height: number, width: number, tiltDeg: number): DirtyBoundsXZ | null {
+    this.revision++;
     for (let i = this.modifiers.length - 1; i >= 0; i--) {
       const prev = this.modifiers[i];
       if (prev.kind !== 'fin') continue;
@@ -894,6 +939,7 @@ export class KarstSDFWorld {
   }
 
   public undoModifier(kind?: 'arch' | 'fin'): DirtyBoundsXZ | null {
+    this.revision++;
     for (let i = this.modifiers.length - 1; i >= 0; i--) {
       if (!kind || this.modifiers[i].kind === kind) {
         const [removed] = this.modifiers.splice(i, 1);
@@ -904,12 +950,14 @@ export class KarstSDFWorld {
   }
 
   public clearArchesOnly(): boolean {
+    this.revision++;
     const before = this.modifiers.length;
     this.modifiers = this.modifiers.filter((m) => m.kind !== 'arch');
     return this.modifiers.length !== before;
   }
 
   public clearOverhangs(): boolean {
+    this.revision++;
     if (!this.hasAnyDelta) return false;
     this.deltaSDF.fill(0);
     this.deltaChunkMask.fill(0);
@@ -918,6 +966,7 @@ export class KarstSDFWorld {
   }
 
   public clearModifiers(): boolean {
+    this.revision++;
     const hadAny = this.modifiers.length > 0 || this.hasAnyDelta;
     this.modifiers = [];
     if (this.hasAnyDelta) {

@@ -20,6 +20,8 @@ import { applyGrassBenchmarkCamera, resolveInitialCamera, WORLD_VIEWS } from './
 import { createSceneControls, type SceneControls, type WorldViewId } from './core/controls.js';
 import { Hud, hideOverlaysForBenchmark, setGpuStatus, showError } from './core/hud.js';
 import { SculptInteraction } from './core/SculptInteraction.js';
+import { importIntoWorld, loadAutosave, ScenePersistence, showToast } from './core/ScenePersistence.js';
+import { applySettings } from './core/sceneIO.js';
 import { createInitialState } from './core/state.js';
 import { TerrainSync } from './core/TerrainSync.js';
 import { CliffRocksGPU } from './rocks/CliffRocksGPU.js';
@@ -57,6 +59,19 @@ async function bootstrap(): Promise<void> {
 
   const state = createInitialState();
 
+  const urlParams = new URLSearchParams(window.location.search);
+  const benchmarkParam = urlParams.get('benchmark');
+  const isBenchmarkMode = Boolean(benchmarkParam);
+  if (urlParams.get('fft') === '0') {
+    state.water.fftEnabled = false;
+  }
+
+  // Restore the last session (settings now, terrain once the SDF world exists). Never in benchmark mode.
+  const savedScene = isBenchmarkMode ? null : await loadAutosave();
+  if (savedScene) {
+    applySettings(state, savedScene.header.settings);
+  }
+
   const renderer = new WebGPURenderer({
     antialias: true,
     powerPreference: 'high-performance',
@@ -88,13 +103,11 @@ async function bootstrap(): Promise<void> {
   const scene = new Scene();
   const camera = new PerspectiveCamera(state.fov, window.innerWidth / window.innerHeight, 0.2, 28000);
 
-  const urlParams = new URLSearchParams(window.location.search);
-  const benchmarkParam = urlParams.get('benchmark');
-  const isBenchmarkMode = Boolean(benchmarkParam);
-  if (urlParams.get('fft') === '0') {
-    state.water.fftEnabled = false;
-  }
   const startView = resolveInitialCamera(benchmarkParam);
+  if (savedScene?.header.camera) {
+    startView.pos.fromArray(savedScene.header.camera.pos);
+    startView.target.fromArray(savedScene.header.camera.target);
+  }
   camera.position.copy(startView.pos);
 
   // ---- Atmosphere ----
@@ -111,6 +124,9 @@ async function bootstrap(): Promise<void> {
   const skyIBL = new SkyEnvironmentIBL(renderer, skyShader);
   const terrainMesh = new TerrainMesh(terrainGPU, textures);
   const karstWorld = new KarstSDFWorld();
+  if (savedScene) {
+    importIntoWorld(karstWorld, savedScene);
+  }
   const horizonWater = new HorizonWater(skyShader, uniforms, terrainGPU);
   const karstTerrain = new KarstTerrainMesh(
     textures,
@@ -342,6 +358,32 @@ async function bootstrap(): Promise<void> {
     hud.updateHardware();
     interaction.rayPickDirty = true;
   });
+
+  // ---- Save / load / export ----
+  const persistence = new ScenePersistence({
+    state,
+    camera,
+    controls,
+    karstWorld,
+    karstTerrain,
+    sync,
+    isBusy: () => interaction.isSculpting || karstTerrain.hasPendingChunks(),
+    onSettingsApplied: () => {
+      controls.refreshGUI();
+      syncCameraAndExposure();
+      syncBrushVisuals();
+      interaction.rayPickDirty = true;
+    },
+  });
+  if (!isBenchmarkMode) {
+    persistence.start();
+  }
+  if (savedScene) {
+    showToast('Se ha restaurado tu última escena.', {
+      label: 'Empezar de cero',
+      run: () => persistence.startOver(),
+    });
+  }
 
   // ---- Frame loop ----
   const startTime = performance.now();
