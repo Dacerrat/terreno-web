@@ -1,0 +1,291 @@
+// Arch / sea-fin (farallón) SDF modifiers: construction and evaluation.
+import { KarstArchModifier, KarstFinModifier, SDF_MAX_Y } from './karstTypes.js';
+import {
+  clamp,
+  fbm2D3,
+  mix,
+  sdCapsule,
+  smax,
+  smin,
+  valueNoise2D,
+  valueNoise3D,
+} from './karstNoise.js';
+
+/**
+ * Evaluates a natural, weathered karst stone arch connecting point A -> point B:
+ * - Organic curved spine (no ruler-straight walkway!)
+ * - Irregular rocky ridge crown (no flat horizontal slab!)
+ * - Variable cross-section rounding EVEN WITHIN THE SAME ARCH (alternating eroded rounded limestone ribs
+ *   and steeper craggy vertical walls!)
+ */
+export function evalArchSolid(m: KarstArchModifier, x: number, y: number, z: number): number {
+  const dx = m.ex - m.sx;
+  const dz = m.ez - m.sz;
+  const spanSq = Math.max(dx * dx + dz * dz, 1.0);
+  const span = Math.sqrt(spanSq);
+
+  const t = clamp(((x - m.sx) * dx + (z - m.sz) * dz) / spanSq, 0.0, 1.0);
+  const perpX = -dz / span;
+  const perpZ = dx / span;
+
+  // Natural lateral S-curve & organic meander (zero at endpoints t=0,1 so anchors stay exact!)
+  const archEnvelope = Math.sin(t * Math.PI);
+  const lateralNoise =
+    (valueNoise2D((m.sx + dx * t) * 0.022 + 3.7, (m.sz + dz * t) * 0.022 + 8.1) - 0.5) * 2.0;
+  const swayAmp = clamp(span * 0.16, 2.5, 18.0);
+  const swayOffset = archEnvelope * swayAmp * (0.45 * Math.sin(t * Math.PI * 1.65) + 0.55 * lateralNoise);
+
+  const bx = m.sx + dx * t + perpX * swayOffset;
+  const bz = m.sz + dz * t + perpZ * swayOffset;
+  const baseLineY = m.sy + (m.ey - m.sy) * t;
+
+  const parabola = 4.0 * t * (1.0 - t);
+  const endWeight = Math.abs(t - 0.5) * 2.0;
+
+  // Irregular rocky ridge crown (uneven weathered karst crest instead of a flat horizontal walkway!)
+  const crestUndulation =
+    (fbm2D3(bx * 0.036 + 5.2, bz * 0.036 + 2.9) - 0.48) * clamp(m.bridgeRadius * 0.95, 3.5, 9.5) * archEnvelope;
+  const distXZ = Math.sqrt((x - bx) * (x - bx) + (z - bz) * (z - bz));
+  const ridgeCrownDrop = distXZ * 0.24 * archEnvelope;
+
+  const topDeckY = mix(baseLineY, m.crownY, parabola) + crestUndulation - ridgeCrownDrop;
+  const centerThickness = Math.max(m.bridgeRadius * 1.5, 6.2 + span * 0.022);
+  const localThickness = centerThickness * (1.0 + endWeight * endWeight * 1.4);
+  const bottomY = topDeckY - localThickness;
+  const midY = (topDeckY + bottomY) * 0.5;
+  const halfH = localThickness * 0.5;
+
+  // Variable width + mixed rounded/angular cross-section EVEN WITHIN THE SAME ARCH!
+  const widthMod = 0.78 + 0.44 * valueNoise2D(bx * 0.034 + 11.4, bz * 0.034 + 4.8);
+  const localHalfWidth = m.bridgeRadius * (1.08 + endWeight * endWeight * 0.76) * widthMod;
+  const roundness = clamp(
+    0.16 + 0.76 * valueNoise2D(bx * 0.044 + 7.1, bz * 0.044 + 14.3),
+    0.16,
+    0.9,
+  );
+  const bevel = Math.min(localHalfWidth, halfH) * roundness;
+
+  const organicWarp = (valueNoise3D(x * 0.062 + 2.3, y * 0.062 + 5.1, z * 0.062 + 1.7) - 0.5) * 4.4;
+
+  const qx = distXZ - (localHalfWidth - bevel);
+  const qy = Math.abs(y - midY) - (halfH - bevel);
+  const ox = Math.max(qx, 0);
+  const oy = Math.max(qy, 0);
+  let bridgeDist = Math.sqrt(ox * ox + oy * oy) + Math.min(Math.max(qx, qy), 0) - bevel + organicWarp;
+
+  const flare = clamp((4.5 - y) * 0.16, 0.0, 2.8);
+  const pillarR = m.bridgeRadius * 1.28 + flare;
+  if (m.sy < 14.0) {
+    const pA = sdCapsule(x, y, z, m.sx, -12.0, m.sz, m.sx, m.sy + 1.5, m.sz, pillarR);
+    bridgeDist = smin(bridgeDist, pA, 2.2);
+  }
+  if (m.ey < 14.0) {
+    const pB = sdCapsule(x, y, z, m.ex, -12.0, m.ez, m.ex, m.ey + 1.5, m.ez, pillarR);
+    bridgeDist = smin(bridgeDist, pB, 2.2);
+  }
+
+  return bridgeDist;
+}
+
+/**
+ * Evaluates the vaulted tunnel opening for an arch modifier.
+ * Applied via smax(d, -tunnel, 1.45) AFTER uniting bridgeSolid with terrain -> punches cleanly through cliffs!
+ */
+/**
+ * Single unified, tapered karst arch-window tunnel (replaces stacked 2-capsule figure-8 cavity!):
+ * - Compact perpendicular depth so arches against cliffs NEVER bore a 65 m smooth blind tunnel into mountains!
+ * - Organic rocky wall warp so the interior opening looks fractured instead of a smooth pipe.
+ */
+export function evalArchTunnel(m: KarstArchModifier, x: number, y: number, z: number): number {
+  const pax = x - m.tax;
+  const paz = z - m.taz;
+  const bax = m.tbx - m.tax;
+  const baz = m.tbz - m.taz;
+  const baLenSq = Math.max(bax * bax + baz * baz, 1e-6);
+  const h = clamp((pax * bax + paz * baz) / baLenSq, 0.0, 1.0);
+  const dx = pax - bax * h;
+  const dz = paz - baz * h;
+  const distHoriz = Math.sqrt(dx * dx + dz * dz);
+
+  // Single vertical vaulted opening from tunnelLowY up to tunnelHighY, tapering gracefully toward the crown
+  const ySpan = Math.max(m.tunnelHighY - m.tunnelLowY, 0.5);
+  const ty = clamp((y - m.tunnelLowY) / ySpan, 0.0, 1.0);
+  const clampedY = m.tunnelLowY + ty * ySpan;
+  const dy = y - clampedY;
+  const localRad = mix(m.tunnelRadLow, m.tunnelRadHigh, ty * ty);
+
+  // Subtle organic rock irregularity inside the vault so the tunnel never reads as a smooth geometric tube
+  const wallWarp = (valueNoise3D(x * 0.095 + 2.1, y * 0.095 + 5.7, z * 0.095 + 8.3) - 0.5) * 2.1;
+  return Math.sqrt(distHoriz * distHoriz + dy * dy) - localRad + wallWarp;
+}
+
+/**
+ * Wedge-crested, height-tapered, tectonically tilted karst sea-fin / farallón (ZERO flat rectangular box roofs!):
+ * Narrows gracefully upward into an asymmetric sloped limestone blade-ridge with organic 3D surface fracture.
+ */
+export function evalFinModifier(m: KarstFinModifier, x: number, y: number, z: number): number {
+  const dx = x - m.cx;
+  const dy = y - m.cy;
+  const dz = z - m.cz;
+
+  const rx = dx * m.cosY + dz * m.sinY;
+  const rz = -dx * m.sinY + dz * m.cosY;
+  const tx = rx * m.cosTilt - dy * m.sinTilt;
+  const ty = rx * m.sinTilt + dy * m.cosTilt;
+
+  const hFrac = clamp((ty + m.hy) / Math.max(m.hy * 2.0, 1.0), 0.0, 1.0);
+  const localHx = m.hx * (1.16 - 0.80 * hFrac * hFrac);
+  const localHz = m.hz * (1.06 - 0.38 * hFrac);
+
+  const crestSlant =
+    (rz / Math.max(m.hz, 1.0)) * m.hy * 0.38 +
+    (valueNoise2D(x * 0.055 + 2.7, z * 0.055 + 5.1) - 0.5) * 4.4;
+  const localHy = Math.max(2.5, m.hy - crestSlant);
+
+  const bevel = Math.min(localHx, localHz) * 0.22;
+  const qx = Math.abs(tx) - Math.max(localHx - bevel, 0.5);
+  const qy = Math.abs(ty) - Math.max(localHy - bevel, 0.5);
+  const qz = Math.abs(rz) - Math.max(localHz - bevel, 0.5);
+
+  const ox = Math.max(qx, 0);
+  const oy = Math.max(qy, 0);
+  const oz = Math.max(qz, 0);
+  const warp = (valueNoise3D(x * 0.065 + 4.1, y * 0.055 + 1.9, z * 0.065 + 7.3) - 0.5) * 3.1;
+  const blade = Math.sqrt(ox * ox + oy * oy + oz * oz) + Math.min(Math.max(qx, Math.max(qy, qz)), 0) - bevel + warp;
+
+  const shoulder = sdCapsule(x, y, z, m.sax, m.say, m.saz, m.sbx, m.sby, m.sbz, m.sRad);
+  return smin(blade, shoulder, 2.0);
+}
+
+export function createArchModifierFromEndpoints(
+  sx: number,
+  sy: number,
+  sz: number,
+  ex: number,
+  ey: number,
+  ez: number,
+  heightBoost: number,
+  thickness: number,
+  tunnelScale = 1.0,
+): KarstArchModifier {
+  const dx = ex - sx;
+  const dz = ez - sz;
+  const span = Math.max(Math.sqrt(dx * dx + dz * dz), 10.0);
+  const cx = (sx + ex) * 0.5;
+  const cz = (sz + ez) * 0.5;
+
+  const bridgeRadius = clamp(4.8 * thickness, 2.8, 14.5);
+  const avgY = (sy + ey) * 0.5;
+  const crownLift = clamp((heightBoost - 16.0) * 0.52, -5.5, 28.0);
+  const minClearDeckY = Math.max(avgY + crownLift, 11.0);
+  const crownY = clamp(minClearDeckY, 11.0, SDF_MAX_Y - 12.0);
+
+  // Compact perpendicular vaulted tunnel strictly proportional to bridge thickness
+  // (pierces cleanly through the bridge + cliff skin WITHOUT boring a 65 m blind cave into hills behind it!)
+  const invSpan = 1.0 / span;
+  const perpX = -dz * invSpan;
+  const perpZ = dx * invSpan;
+  const tunnelHalfLen = clamp(bridgeRadius * 1.18 + 4.2, 7.0, 19.5);
+
+  const guaranteedRoof = Math.max(bridgeRadius * 1.38, 6.2 + span * 0.02);
+  const safeTunnelScale = clamp(tunnelScale, 0.45, 1.55);
+  const maxVaultCeilingY = crownY - guaranteedRoof;
+
+  // Keep floor coastal only if at least one anchor is near sea level (< 9 m);
+  // hillside arches stay above ground instead of punching an underwater sea slot into a mountain!
+  const minAnchorY = Math.min(sy, ey);
+  const rawRadLow = clamp(span * 0.21 * safeTunnelScale, 3.0, 16.5);
+  const desiredFloorY = minAnchorY < 9.0 ? minAnchorY * 0.22 - 2.2 : Math.max(1.8, minAnchorY - rawRadLow * 0.9);
+  const tunnelRadLow = Math.min(rawRadLow, Math.max(2.2, (maxVaultCeilingY - desiredFloorY + 3.5) * 0.48));
+  const maxLowCenterY = maxVaultCeilingY - tunnelRadLow - 0.6;
+  const tunnelLowY = clamp(desiredFloorY, -4.0, Math.max(-4.0, maxLowCenterY));
+
+  const tunnelRadHigh = Math.min(tunnelRadLow * 0.68, Math.max(2.0, (maxVaultCeilingY - tunnelLowY) * 0.52));
+  const maxHighCenterY = maxVaultCeilingY - tunnelRadHigh;
+  const tunnelHighY = clamp(
+    Math.max(tunnelLowY + 1.2, maxHighCenterY),
+    tunnelLowY,
+    Math.max(tunnelLowY, maxHighCenterY),
+  );
+
+  const pad = Math.max(span * 0.56 + bridgeRadius * 2.4, tunnelHalfLen + tunnelRadLow) + 12.0;
+  return {
+    kind: 'arch',
+    sx,
+    sy,
+    sz,
+    ex,
+    ey,
+    ez,
+    crownY,
+    bridgeRadius,
+    tax: cx - perpX * tunnelHalfLen,
+    taz: cz - perpZ * tunnelHalfLen,
+    tbx: cx + perpX * tunnelHalfLen,
+    tbz: cz + perpZ * tunnelHalfLen,
+    tunnelLowY,
+    tunnelHighY,
+    tunnelRadLow,
+    tunnelRadHigh,
+    heightBoost,
+    thickness,
+    tunnelScale: safeTunnelScale,
+    minX: cx - pad,
+    maxX: cx + pad,
+    minZ: cz - pad,
+    maxZ: cz + pad,
+  };
+}
+
+/**
+ * Creates a dramatic leaning karst sea-fin / vertical limestone spire / farallón (Tool 5!)
+ * with a rooted underwater shoulder so it fuses organically into cliffs or rises from open ocean.
+ */
+export function createSpireModifier(
+  x: number,
+  baseY: number,
+  z: number,
+  yawRad: number,
+  height: number,
+  width: number,
+  tiltRad: number,
+): KarstFinModifier {
+  const safeH = clamp(height, 8.0, 64.0);
+  const safeW = clamp(width, 4.0, 24.0);
+  const hx = safeW * 0.48;
+  const hy = safeH * 0.56;
+  const hz = safeW * 0.92;
+  const cy = Math.max(baseY, 0.0) + hy * 0.62 - 2.5;
+  const cosY = Math.cos(yawRad);
+  const sinY = Math.sin(yawRad);
+  const cosTilt = Math.cos(tiltRad);
+  const sinTilt = Math.sin(tiltRad);
+
+  const shOff = safeW * 0.36;
+  const pad = Math.max(hz, hy * Math.abs(sinTilt) + hx) + 12.0;
+
+  return {
+    kind: 'fin',
+    cx: x,
+    cy,
+    cz: z,
+    hx,
+    hy,
+    hz,
+    cosY,
+    sinY,
+    cosTilt,
+    sinTilt,
+    sax: x + cosY * shOff,
+    say: -4.5,
+    saz: z - sinY * shOff,
+    sbx: x + cosY * (shOff * 0.35),
+    sby: Math.max(baseY, 0.0) + safeH * 0.24,
+    sbz: z - sinY * (shOff * 0.35),
+    sRad: safeW * 0.58,
+    minX: x - pad,
+    maxX: x + pad,
+    minZ: z - pad,
+    maxZ: z + pad,
+  };
+}
