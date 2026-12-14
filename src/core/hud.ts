@@ -49,6 +49,9 @@ export function showError(message: string): void {
     overlay.classList.remove('hidden');
   }
   hideLoading();
+  // Show what the app looks like instead (muted autoplay is allowed by browsers).
+  const video = document.getElementById('fallback-video') as HTMLVideoElement | null;
+  void video?.play().catch(() => undefined);
 }
 
 export function setGpuStatus(text: string, ready = false): void {

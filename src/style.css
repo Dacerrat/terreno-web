@@ -194,7 +194,9 @@ body {
 }
 
 .error-card {
-  max-width: 480px;
+  max-width: 720px;
+  max-height: calc(100vh - 48px);
+  overflow: auto;
   padding: 28px;
   border-radius: 14px;
   background: rgba(18, 26, 38, 0.96);
@@ -323,4 +325,26 @@ body {
   border-radius: 3px;
   background: linear-gradient(90deg, #38bdf8, #a7f3d0);
   transition: width 0.2s ease;
+}
+
+.error-card .error-sub {
+  margin-top: 16px;
+  color: #94a3b8;
+}
+
+.error-card video {
+  display: block;
+  width: 100%;
+  margin-top: 10px;
+  border-radius: 10px;
+  background: #0b131d;
+  aspect-ratio: 16 / 9;
+}
+
+.error-card .error-links {
+  margin-top: 12px;
+}
+
+.error-card a {
+  color: #7dd3fc;
 }

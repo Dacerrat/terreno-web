@@ -111,8 +111,10 @@ async function bootstrap(): Promise<void> {
   const scene = new Scene();
   const camera = new PerspectiveCamera(state.fov, window.innerWidth / window.innerHeight, 0.2, 28000);
 
-  const startView = resolveInitialCamera(benchmarkParam);
-  if (savedScene?.header.camera) {
+  // ?view=diablo|silencio|gulpiyuri|bufones|pradera opens at one of the postcard viewpoints
+  const viewParam = urlParams.get('view');
+  const startView = resolveInitialCamera(benchmarkParam ?? viewParam);
+  if (savedScene?.header.camera && !viewParam) {
     startView.pos.fromArray(savedScene.header.camera.pos);
     startView.target.fromArray(savedScene.header.camera.target);
   }
