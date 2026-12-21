@@ -696,7 +696,7 @@ export function createVolumetricClouds(
         // Seamless horizon aerial blend into marine sky (ZERO hard horizon cutoff!)
         const midDistKm = min(tEnter.add(marchLen.mul(0.32)), 44.0);
         const cloudAlphaRaw = float(1.0).sub(transmittance);
-        const horizonMask = smoothstep(0.012, 0.08, rd.y).mul(smoothstep(45.0, 16.0, tEnter));
+        const horizonMask = smoothstep(0.065, 0.19, rd.y).mul(smoothstep(42.0, 15.0, tEnter));
         const hazeBlend = float(1.0).sub(exp(midDistKm.negate().mul(float(0.014).add(uHaze.mul(0.018)))));
 
         const horizonCol = computeFastHorizonColor(rd);
@@ -717,7 +717,8 @@ export function createVolumetricClouds(
    */
   const computeCirrusLayer = Fn(([rayDir]: [Node<'vec3'>]) => {
     const rd = normalize(rayDir);
-    const valid = smoothstep(0.015, 0.14, rd.y);
+    // Clean horizon fade eliminates grazing horizontal projection striping near the top of low-angle frames!
+    const valid = smoothstep(0.08, 0.24, rd.y);
 
     const R_CIRRUS = CLOUD_EARTH_RADIUS_KM + 8.8;
     const p0 = vec3(0.0, CLOUD_EARTH_RADIUS_KM + 0.05, 0.0);

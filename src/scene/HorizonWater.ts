@@ -1,4 +1,4 @@
-import { BufferAttribute, BufferGeometry, Mesh, Vector2 } from 'three';
+import { BufferAttribute, BufferGeometry, type Camera, Mesh, Vector2 } from 'three';
 import {
   abs,
   cameraFar,
@@ -6,6 +6,8 @@ import {
   cameraPosition,
   clamp,
   cos,
+  dFdx,
+  dFdy,
   dot,
   exp,
   float,
@@ -169,6 +171,7 @@ export class HorizonWater {
   public readonly uWindDir = uniform(new Vector2(Math.cos((28 * Math.PI) / 180), Math.sin((28 * Math.PI) / 180)));
 
   public readonly foamTex;
+  private readonly planarReflection: ReturnType<typeof reflector>;
 
   constructor(skyShader: SkyShaderNodes, uniforms: AtmosphereUniforms, terrainGPU: TerrainGPU) {
     const geometry = createNestedOceanGeometry(320);
@@ -181,6 +184,7 @@ export class HorizonWater {
       generateMipmaps: false,
     });
     planarReflection.target.rotateX(-Math.PI / 2);
+    this.planarReflection = planarReflection;
 
     const material = new MeshStandardNodeMaterial({
       fog: true,
@@ -347,7 +351,7 @@ export class HorizonWater {
     // --- 2. FRAGMENT STAGE: Single Depth Lookup (ZERO extra gradient StorageBuffer reads per pixel!) ---
     const computeDepthAndDomain = Fn(([wPos]: [Node<'vec3'>]) => {
       const edgeDist = max(abs(wPos.x), abs(wPos.z));
-      const insideDomain = smoothstep(TERRAIN_HALF_WORLD - 4.0, TERRAIN_HALF_WORLD - 48.0, edgeDist);
+      const insideDomain = smoothstep(TERRAIN_HALF_WORLD - 12.0, TERRAIN_HALF_WORLD - 120.0, edgeDist);
       const depthVal = float(22.0).toVar();
       const terrainHVal = float(-22.0).toVar();
 
@@ -466,13 +470,13 @@ export class HorizonWater {
         const capSlopeX = float(0.0).toVar();
         const capSlopeZ = float(0.0).toVar();
 
-        // Layer 1 (~1.2 m wind-aligned ripples, active out to ~150 m)
-        const fadeCap1 = smoothstep(160.0, 14.0, dist);
+        // Layer 1 (~1.2 m cross-directional wind chop, active out to ~280 m -> breaks horizontal metallic stripes!)
+        const fadeCap1 = smoothstep(280.0, 14.0, dist);
         If(fadeCap1.greaterThan(0.005), () => {
-          const p1 = vec2(windU.mul(1.45).sub(t.mul(1.75)), windV.mul(0.88).add(t.mul(0.46)));
+          const p1 = vec2(windU.mul(1.35).sub(t.mul(1.65)), windV.mul(1.18).add(t.mul(0.62)));
           const n10 = valueNoise2D(p1);
-          const n1u = valueNoise2D(p1.add(vec2(0.16, 0.0))).sub(n10).mul(0.72).mul(fadeCap1);
-          const n1v = valueNoise2D(p1.add(vec2(0.0, 0.16))).sub(n10).mul(0.56).mul(fadeCap1);
+          const n1u = valueNoise2D(p1.add(vec2(0.16, 0.0))).sub(n10).mul(0.82).mul(fadeCap1);
+          const n1v = valueNoise2D(p1.add(vec2(0.0, 0.16))).sub(n10).mul(0.76).mul(fadeCap1);
           capSlopeX.addAssign(n1u.mul(wDir.x).add(n1v.mul(wPerp.x)));
           capSlopeZ.addAssign(n1u.mul(wDir.y).add(n1v.mul(wPerp.y)));
         });
@@ -615,45 +619,53 @@ export class HorizonWater {
           .mul(rockImpactStrength)
           .mul(smoothstep(0.26, 0.76, frothTex.mul(0.68).add(bubbleTex.mul(0.32))));
 
-        // (2) Advancing beach wave-front lips: dense irregular organic foam concentrated on the leading edge,
-        // leaving a thin nearly-transparent swash film behind as the wave retreats!
-        // Breaking lines: rows of white water on the crests that have steepened over the shoaling zone
-        // (out to ~6 m deep), densest where the swell actually breaks (~1-2.5 m).
-        const leadLip1 = pow(smoothstep(0.5, 0.99, waveSin1), 2.1);
-        const leadLip2 = pow(smoothstep(0.55, 0.99, waveSin2), 2.4).mul(0.7);
-        const beachZone = smoothstep(5.5, 1.4, terrainDepthApprox)
-          .mul(0.38)
-          .add(smoothstep(3.1, 0.14, terrainDepthApprox).mul(0.62))
+        // (2) Crisp, narrow photographic white surf breaking line along the beach (NO airbrushed blur!)
+        const leadLip1 = pow(smoothstep(0.58, 0.98, waveSin1), 2.2);
+        const leadLip2 = pow(smoothstep(0.64, 0.98, waveSin2), 2.4).mul(0.6);
+        // Tight shoreline swash lip right where water meets sand (0.04..0.62 m)
+        const shoreSwashLip = smoothstep(0.72, 0.14, terrainDepthApprox.add(shoreWarpNoise.mul(0.18)))
+          .mul(smoothstep(0.03, 0.16, terrainDepthApprox))
+          .mul(insideDomainMask)
+          .mul(smoothstep(0.28, 0.56, frothTex.mul(0.6).add(laceWisp.mul(0.4))));
+        const beachZone = smoothstep(2.2, 0.12, terrainDepthApprox)
           .mul(insideDomainMask)
           .mul(shoreFadeOut);
-        const shallowPeak = smoothstep(1.45, 0.1, terrainDepthApprox);
-        const breakerFoam = max(leadLip1, leadLip2)
-          .mul(beachZone)
-          .mul(mix(0.6, 1.0, shallowPeak))
-          .mul(mix(0.7, 1.0, macroCoastPatch))
-          .mul(smoothstep(0.08, 0.55, frothTex.mul(0.62).add(laceWisp.mul(0.38))))
-          .mul(1.55);
+        const shallowPeak = smoothstep(1.05, 0.08, terrainDepthApprox);
+        const crispFroth = smoothstep(0.32, 0.56, frothTex.mul(0.65).add(laceWisp.mul(0.35)));
+        const breakerFoam = max(
+          max(leadLip1, leadLip2)
+            .mul(beachZone)
+            .mul(mix(0.55, 1.0, shallowPeak))
+            .mul(mix(0.65, 1.0, macroCoastPatch))
+            .mul(crispFroth)
+            .mul(1.8),
+          shoreSwashLip.mul(1.25),
+        );
 
-        // (3) Sparse delicate wisps left behind in receding swash (kept very light so sand shows through!)
-        const recedeWisps = smoothstep(1.9, 0.18, terrainDepthApprox)
+        // (3) Crisp cellular lace/webbing drift ribbons & curved cove eddies (leaving 75% of bay water crystal-clear!)
+        const eddyPhase = terrainDepthApprox.mul(1.15).add(shoreWarpNoise.mul(3.2)).sub(t.mul(0.28));
+        const eddyRibbon = pow(smoothstep(0.68, 0.98, sin(eddyPhase).mul(0.5).add(0.5)), 2.8);
+        const crispLace = smoothstep(0.54, 0.72, laceWisp);
+        const recedeWisps = smoothstep(5.2, 0.25, terrainDepthApprox)
           .mul(insideDomainMask)
           .mul(shoreFadeOut)
-          .mul(macroCoastPatch)
-          .mul(smoothstep(0.58, 0.94, laceWisp))
-          .mul(0.28);
+          .mul(eddyRibbon)
+          .mul(crispLace)
+          .mul(0.92);
 
-        // (4) Strict Paso 2 FFT Jacobian whitecaps (only genuinely steep folding crests, ZERO periodic deep dots!)
+        // (4) Restrained open-sea whitecaps (only genuinely steep crests -> ZERO repetitive specks in open water!)
         const whitecapPatch = smoothstep(
-          0.45,
-          0.85,
-          valueNoise2D(wPos.xz.mul(0.028).sub(vec2(t.mul(0.06), t.mul(-0.04)))),
+          0.56,
+          0.88,
+          valueNoise2D(wPos.xz.mul(0.024).sub(vec2(t.mul(0.05), t.mul(-0.04)))),
         );
-        const whitecapMask = smoothstep(0.32, 0.78, crestFold)
+        // Keep open-sea whitecaps ultra-sparse so foreground sea stays clean without scattered procedural dots!
+        const whitecapMask = smoothstep(0.62, 0.92, crestFold)
           .mul(whitecapPatch)
-          .mul(smoothstep(0.36, 0.82, frothTex.mul(0.65).add(bubbleTex.mul(0.35))))
-          .mul(smoothstep(1.5, 4.5, terrainDepthApprox))
-          .mul(smoothstep(550.0, 90.0, camDistFrag))
-          .mul(0.65);
+          .mul(smoothstep(0.52, 0.78, frothTex.mul(0.65).add(bubbleTex.mul(0.35))))
+          .mul(smoothstep(2.5, 6.0, terrainDepthApprox))
+          .mul(smoothstep(380.0, 90.0, camDistFrag))
+          .mul(0.08);
 
         // (5) Optional ultra-subtle Langmuir wind streaks (OFF by default! Heavily domain-warped, < 0.075 when ON)
         const langmuir = float(0.0).toVar();
@@ -728,17 +740,16 @@ export class HorizonWater {
     );
     planarReflection.uvNode = perturbedReflUV;
 
-    // --- 7. UNIFORM DARK DEEP ATLANTIC + REAL SHALLOWS ONLY (< 3.5 m) ---
-    const deepSlateBody = vec3(0.0035, 0.014, 0.021);
-    // Low desaturated Atlantic olive-slate in-scattering strictly restricted to real shallow beds (< 3.5 m)!
-    const shallowAtlanticSlate = vec3(0.006, 0.029, 0.027);
-    const realShallowOnly = smoothstep(3.5, 0.35, terrainDepthApprox).mul(insideDomainMask);
+    // --- 7. DEEP CANTABRIAN NAVY-PETROL OPEN SEA -> TRANSLUCENT OLIVE-EMERALD SHALLOW COVE (< 5.2 m) ---
+    const deepSlateBody = vec3(0.0045, 0.024, 0.044);
+    // Authentic Cantabrian shallow water shifts toward translucent olive-emerald over submerged rock/sand!
+    const shallowAtlanticSlate = vec3(0.022, 0.068, 0.052);
+    const realShallowOnly = smoothstep(5.2, 0.25, terrainDepthApprox).mul(insideDomainMask);
 
-    // Beer-Lambert exponential absorption over the REAL refracted seabed
-    const beerTrans = exp(effectiveOpticalDepth.negate().mul(vec3(0.38, 0.15, 0.12)));
-    // Tight closure strictly inside real shallows (< 3.6 m) -> ZERO deep-water turquoise blotches or seabed edges!
-    const seabedVisible = smoothstep(3.6, 1.5, terrainDepthApprox)
-      .mul(smoothstep(4.2, 2.0, rayThicknessM))
+    // Beer-Lambert exponential absorption over the REAL refracted seabed (strong red absorption -> olive-emerald!)
+    const beerTrans = exp(effectiveOpticalDepth.negate().mul(vec3(0.48, 0.16, 0.15)));
+    const seabedVisible = smoothstep(4.8, 1.2, terrainDepthApprox)
+      .mul(smoothstep(5.2, 1.8, rayThicknessM))
       .mul(insideDomainMask);
     const refractedWithCaustics = refractedSceneColor.add(vec3(0.14, 0.21, 0.17).mul(causticsMask));
     const refractedUnderWater = refractedWithCaustics.mul(beerTrans).mul(seabedVisible);
@@ -813,18 +824,31 @@ export class HorizonWater {
           .mul(smoothstep(0.5, 2.4, terrainDepthApprox))
           .mul(0.85);
 
-        const waterSurface = mix(transColor.add(sssGlow), combinedRefl, clamp(fresnel.mul(0.86), 0.02, 0.8));
+        // Crisp cliff reflections & natural Fresnel horizon sheen (envMapIntensity = 0 prevents double whiteout)
+        const horizonFresnelCap = mix(float(0.72), float(0.44), smoothstep(140.0, 1400.0, dist));
+        const waterSurface = mix(
+          transColor.add(sssGlow),
+          combinedRefl.mul(0.95),
+          clamp(fresnel.mul(0.88), 0.025, horizonFresnelCap),
+        );
         return waterSurface.mul(notFoam);
       },
     );
 
-    // --- 8. CALIBRATED TOKSVIG SAA (crisp close facets, tight aerial highlight -> ZERO white cotton clouds!) ---
+    // --- 8. REAL SCREEN-SPACE TOKSVIG SPECULAR AA (dFdx/dFdy normal variance -> ZERO white confetti fireflies!) ---
+    const dWNdx = dFdx(waterNormal);
+    const dWNdy = dFdy(waterNormal);
+    const normalVarWater = clamp(dot(dWNdx, dWNdx).add(dot(dWNdy, dWNdy)), 0.0, 1.0);
     const slopeEnergy = abs(waterNormal.x).add(abs(waterNormal.z));
-    const subpixelVariance = smoothstep(22.0, 360.0, camDistFrag).mul(0.024).add(
-      smoothstep(360.0, 2200.0, camDistFrag).mul(0.018),
+    const subpixelVariance = smoothstep(18.0, 320.0, camDistFrag)
+      .mul(0.045)
+      .add(smoothstep(320.0, 2000.0, camDistFrag).mul(0.065));
+    const baseRough = mix(float(0.075), float(0.12), clamp(slopeEnergy.mul(1.1), 0.0, 1.0));
+    const toksvigRough = clamp(
+      sqrt(baseRough.mul(baseRough).add(normalVarWater.mul(0.28)).add(subpixelVariance)),
+      0.075,
+      0.28,
     );
-    const baseRough = mix(float(0.055), float(0.095), clamp(slopeEnergy.mul(1.4), 0.0, 1.0));
-    const toksvigRough = clamp(sqrt(baseRough.mul(baseRough).add(subpixelVariance)), 0.055, 0.22);
     const waterRoughness = mix(toksvigRough, float(0.86), foamMask);
 
     // Soft shoreline fade (opticalDepth < 0.25 m) merges cleanly into terrain swash run-up (ZERO clipping!)
@@ -834,6 +858,9 @@ export class HorizonWater {
       return clamp(max(softShoreFade, foam.mul(0.95)).mul(maskedPuddleCut), 0.0, 1.0);
     });
 
+    // CRITICAL: Disable built-in PBR envMap IBL on water so it NEVER double-reflects the bright sky
+    // on top of waterEmissiveFn's planar+sky reflection (eliminates washed-out white/silver horizon!)
+    material.envMapIntensity = 0.0;
     material.colorNode = waterAlbedoFn(foamMask);
     material.roughnessNode = waterRoughness;
     material.normalNode = transformNormalToView(waterNormal);
@@ -851,6 +878,11 @@ export class HorizonWater {
     this.mesh.castShadow = false;
     this.mesh.renderOrder = 2;
     this.mesh.frustumCulled = false;
+  }
+
+  /** Objects on this camera layer are left out of the water's planar reflection (small rocks, etc.). */
+  public excludeLayerFromReflection(camera: Camera, layer: number): void {
+    this.planarReflection.reflector.getVirtualCamera(camera).layers.disable(layer);
   }
 
   public update(

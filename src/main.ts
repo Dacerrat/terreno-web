@@ -25,7 +25,7 @@ import { importIntoWorld, loadAutosave, ScenePersistence, showToast } from './co
 import { applySettings } from './core/sceneIO.js';
 import { advanceDayCycle, applyTimeOfDay, createInitialState } from './core/state.js';
 import { TerrainSync } from './core/TerrainSync.js';
-import { CliffRocksGPU } from './rocks/CliffRocksGPU.js';
+import { CliffRocksGPU, ROCK_DETAIL_LAYER } from './rocks/CliffRocksGPU.js';
 import { IntertidalSkerries } from './rocks/IntertidalSkerries.js';
 import { loadRockAssets } from './rocks/rockAssets.js';
 import { StoneArchManager } from './rocks/StoneArchManager.js';
@@ -37,6 +37,7 @@ import { TerrainMesh } from './terrain/TerrainMesh.js';
 import { loadTerrainTextures } from './terrain/terrainTextures.js';
 import { ProceduralGrass } from './vegetation/ProceduralGrass.js';
 import { PostFX } from './render/PostFX.js';
+import { DynamicResolution } from './render/DynamicResolution.js';
 import { SeaSpray } from './scene/SeaSpray.js';
 
 import { SkyVisibilityBaker } from './lighting/skyVisibility.js';
@@ -98,8 +99,16 @@ async function bootstrap(): Promise<void> {
   renderer.toneMappingExposure = state.exposure;
   renderer.outputColorSpace = SRGBColorSpace;
   renderer.shadowMap.enabled = state.performance.shadowsEnabled;
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, state.performance.maxPixelRatio));
-  renderer.setSize(window.innerWidth, window.innerHeight);
+  // Render resolution: device pixel ratio (capped) times a fixed or automatic scale. Captures always
+  // render at full scale so they stay comparable.
+  const dynamicResolution = new DynamicResolution(60, 0.6);
+  const applyPixelRatio = (): void => {
+    const setting = state.performance.renderScale;
+    const scale = isBenchmarkMode ? 1 : setting === 'auto' ? dynamicResolution.scale : setting;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, state.performance.maxPixelRatio) * scale);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  };
+  applyPixelRatio();
 
   try {
     await renderer.init();
@@ -161,6 +170,9 @@ async function bootstrap(): Promise<void> {
     importIntoWorld(karstWorld, savedScene);
   }
   const horizonWater = new HorizonWater(skyShader, uniforms, terrainGPU);
+  // Small rocks live on their own layer: the main camera draws them, the water reflection does not.
+  camera.layers.enable(ROCK_DETAIL_LAYER);
+  horizonWater.excludeLayerFromReflection(camera, ROCK_DETAIL_LAYER);
   const karstTerrain = new KarstTerrainMesh(
     textures,
     uniforms.uSunDir,
@@ -270,8 +282,8 @@ async function bootstrap(): Promise<void> {
   syncBrushVisuals();
 
   const syncPerformance = (): void => {
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, state.performance.maxPixelRatio));
-    renderer.setSize(window.innerWidth, window.innerHeight);
+    if (state.performance.renderScale !== 'auto') dynamicResolution.reset();
+    applyPixelRatio();
     hud.updateHardware();
     renderer.shadowMap.enabled = state.performance.shadowsEnabled;
     sunLighting.sunLight.castShadow = state.performance.shadowsEnabled;
@@ -398,8 +410,7 @@ async function bootstrap(): Promise<void> {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     sunLighting.onCameraProjectionChange();
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, state.performance.maxPixelRatio));
-    renderer.setSize(window.innerWidth, window.innerHeight);
+    applyPixelRatio();
     hud.updateHardware();
     interaction.rayPickDirty = true;
   });
@@ -440,6 +451,50 @@ async function bootstrap(): Promise<void> {
   }
 
   const postFX = new PostFX(renderer, scene, camera);
+  // ?profile=1: window.__profileFrame(n) renders the current frame n times back to back and waits for the
+  // GPU, returning ms per frame. Unlike requestAnimationFrame timing it is not rounded to the display refresh.
+  if (urlParams.get('profile') === '1') {
+    (window as unknown as { __profileFrame?: (n: number) => Promise<number> }).__profileFrame = async (n) => {
+      const device = (renderer.backend as unknown as { device: GPUDevice }).device;
+      // Advance the node frame like the animation loop does, or per-frame work (reflection, etc.) is skipped.
+      const r = renderer as unknown as { _nodes: { nodeFrame: { update(): void; frameId: number } } };
+      const frame = () => {
+        if (renderer.info.autoReset) renderer.info.reset();
+        r._nodes.nodeFrame.update();
+        (renderer.info as unknown as { frame: number }).frame = r._nodes.nodeFrame.frameId;
+        (window as unknown as { __profilePreFrame?: () => void }).__profilePreFrame?.();
+        postFX.render(state.postfx, uniforms.uSunDir.value, 0, 0.016, isSDF() ? karstWorld : undefined);
+      };
+      frame();
+      await device.queue.onSubmittedWorkDone();
+      const t0 = performance.now();
+      for (let i = 0; i < n; i++) frame();
+      const w = window as unknown as { __profileCpuMs?: number };
+      w.__profileCpuMs = (performance.now() - t0) / n;
+      await device.queue.onSubmittedWorkDone();
+      return (performance.now() - t0) / n;
+    };
+    // Handles for switching parts of the frame on/off while profiling (scripts/profile-parts.js).
+    (window as unknown as { __tw?: unknown }).__tw = {
+      state,
+      renderer,
+      sun: sunLighting.sunLight,
+      sunLighting,
+      karstTerrain,
+      horizonWater,
+      scene,
+      camera,
+      sky: skyDome.mesh,
+      water: horizonWater.mesh,
+      terrain: karstTerrain.group,
+      rocks: cliffRocks.group,
+      skerries: intertidalSkerries.group,
+      arches: stoneArches.group,
+      grass: proceduralGrass.group,
+      spray: seaSpray.sprite,
+      oldTerrain: terrainMesh.mesh,
+    };
+  }
 
   // ---- Frame loop ----
   const startTime = performance.now();
@@ -452,6 +507,16 @@ async function bootstrap(): Promise<void> {
     const dtSec = Math.min(dtMs * 0.001, 0.05);
     lastFrameTime = now;
     smoothedMs = smoothedMs * 0.9 + dtMs * 0.1;
+    if (
+      !isBenchmarkMode &&
+      !interaction.isSculpting &&
+      !karstTerrain.hasPendingChunks() &&
+      state.performance.renderScale === 'auto' &&
+      dynamicResolution.update(now)
+    ) {
+      applyPixelRatio();
+      hud.updateHardware();
+    }
 
     const elapsedSeconds = isBenchmarkMode ? benchmarkTime : (now - startTime) * 0.001;
     interaction.updateCursor(dtSec);
@@ -482,10 +547,13 @@ async function bootstrap(): Promise<void> {
 
     seaSpray.sprite.visible = state.water.spray;
     seaSpray.update(sunLighting.sunLight, sunLighting.hemiLight, state.water.waveHeight, now);
-    skyVisBaker.update(now, uniforms.uSunDir.value, sunLighting.sunLight);
+    if (!interaction.isSculpting) {
+      skyVisBaker.update(now, uniforms.uSunDir.value, sunLighting.sunLight);
+    }
     camera.updateMatrixWorld();
     sunLighting.updateCascades(camera);
-    postFX.render(state.postfx);
+    cliffRocks.updateLod(camera);
+    postFX.render(state.postfx, uniforms.uSunDir.value, elapsedSeconds, dtSec, isSDF() ? karstWorld : undefined);
     renderedFrames++;
     if (renderedFrames === 2) {
       hideLoading();

@@ -1,4 +1,4 @@
-import { BufferGeometry, Group, Mesh, PlaneGeometry, Texture, Vector3 } from 'three';
+import { BufferAttribute, BufferGeometry, DynamicDrawUsage, Group, Mesh, PlaneGeometry, Texture, Vector3 } from 'three';
 import {
   abs,
   attribute,
@@ -54,6 +54,7 @@ import {
 } from './KarstSDF.js';
 import {
   buildSurfaceNetsChunk,
+  type ChunkGeoLOD,
   CHUNK_CELLS_XZ,
   CHUNK_COUNT_XZ,
   VOXEL_SIZE,
@@ -84,6 +85,7 @@ export class KarstTerrainMesh {
   private readonly chunkSlots: (Mesh | null)[] = new Array(CHUNK_COUNT_XZ * CHUNK_COUNT_XZ).fill(
     null,
   );
+  private readonly chunkGeoLOD = new Uint8Array(CHUNK_COUNT_XZ * CHUNK_COUNT_XZ).fill(1);
   private readonly stagedGeometries: (BufferGeometry | null | undefined)[] = new Array(
     CHUNK_COUNT_XZ * CHUNK_COUNT_XZ,
   ).fill(undefined);
@@ -200,17 +202,31 @@ export class KarstTerrainMesh {
     const slateScale = 0.09;
     const slateScaleRatio = slateScale / paleScale;
 
-    const uvX = rotateUV2D(wPos.zy.mul(paleScale), cRot, sRot);
+    const uvXBase = rotateUV2D(wPos.zy.mul(paleScale), cRot, sRot);
     // Cheap procedural domain warp on flat horizontal rock projection (uvY) to eliminate square tile grids behind beaches (0 extra texture reads!)
     const flatWarpX = sin(wPos.x.mul(0.052).add(cos(wPos.z.mul(0.047)).mul(1.8))).mul(0.26);
     const flatWarpZ = cos(wPos.z.mul(0.058).sub(sin(wPos.x.mul(0.043)).mul(1.7))).mul(0.26);
     const uvY = rotateUV2D(wPos.xz.mul(paleScale), cRot, sRot).add(vec2(flatWarpX, flatWarpZ));
-    const uvZ = rotateUV2D(wPos.xy.mul(paleScale), cRot, sRot);
+    const uvZBase = rotateUV2D(wPos.xy.mul(paleScale), cRot, sRot);
 
-    const hX = texture(textures.cliffPale.disp, uvX).x;
+    const hX = texture(textures.cliffPale.disp, uvXBase).x;
     const hY = texture(textures.cliffPale.disp, uvY).x;
-    const hZ = texture(textures.cliffPale.disp, uvZ).x;
+    const hZ = texture(textures.cliffPale.disp, uvZBase).x;
     const rockHeight = hX.mul(triWeights.x).add(hY.mul(triWeights.y)).add(hZ.mul(triWeights.z));
+
+    // Zero-extra-texture-fetch Parallax Offset Mapping for near rock walls (< 45 m):
+    // Reuses the already-sampled `hX`/`hZ` displacement heights to shift diffuse/normal UVs -> 0 extra WGSL taps!
+    let uvX: Node<'vec2'> = uvXBase;
+    let uvZ: Node<'vec2'> = uvZBase;
+    if (highDetail) {
+      const pomFade = smoothstep(45.0, 12.0, camDist).mul(smoothstep(0.84, 0.45, baseNormal.y));
+      const viewDir = toCam.div(max(camDist, 0.001));
+      const pomDepth = float(0.036).mul(pomFade);
+      const pDirX = rotateUV2D(vec2(viewDir.z, viewDir.y).div(max(abs(viewDir.x), 0.38)), cRot, sRot).mul(pomDepth);
+      const pDirZ = rotateUV2D(vec2(viewDir.x, viewDir.y).div(max(abs(viewDir.z), 0.38)), cRot, sRot).mul(pomDepth);
+      uvX = uvXBase.sub(pDirX.mul(float(0.5).sub(hX)));
+      uvZ = uvZBase.sub(pDirZ.mul(float(0.5).sub(hZ)));
+    }
 
     // Near material: biplanar wall-only 1-tap sun crevice shadow, sharpened at close range (< 75 m) & faded to 1.0 by 135 m!
     // Far material: completely omits hSunX/hSunZ texture fetches (0 extra WGSL taps!)
@@ -582,6 +598,68 @@ export class KarstTerrainMesh {
     }
   }
 
+  /**
+   * Dynamic 2-level geometric LOD streaming (0.75 m LOD0 near camera < 112 m, 1.50 m LOD1 mid/far > 134 m):
+   * - Never competes with live sculpting (`isSculpting || dirtyCount > 0`)
+   * - Upgrades/downgrades at most `maxRebuilds` chunk per frame (1 while flying -> zero hitches!)
+   * - Watertight LOD0 skirts guarantee ZERO cracks between 0.75 m and 1.50 m neighbors!
+   */
+  public updateChunkGeoLOD(
+    camPos: Vector3,
+    world: KarstSDFWorld,
+    params: KarstSDFParams,
+    isSculpting: boolean,
+    maxRebuilds = 1,
+  ): boolean {
+    if (isSculpting || this.dirtyCount > 0) return false;
+    const upgradeDistSq = 76.0 * 76.0;
+    const downgradeDistSq = 96.0 * 96.0;
+    const chunkSpan = CHUNK_CELLS_XZ * VOXEL_SIZE;
+
+    let changed = false;
+    for (let step = 0; step < maxRebuilds; step++) {
+      let bestUpgradeSlot = -1;
+      let bestUpgradeDistSq = upgradeDistSq;
+      let bestDowngradeSlot = -1;
+      let bestDowngradeDistSq = downgradeDistSq;
+
+      for (let slot = 0; slot < this.chunkSlots.length; slot++) {
+        const mesh = this.chunkSlots[slot];
+        if (!mesh) continue;
+        const cz = Math.floor(slot / CHUNK_COUNT_XZ);
+        const cx = slot - cz * CHUNK_COUNT_XZ;
+        const centerX = -SDF_HALF_XZ + (cx + 0.5) * chunkSpan;
+        const centerZ = -SDF_HALF_XZ + (cz + 0.5) * chunkSpan;
+        const dx = centerX - camPos.x;
+        const dz = centerZ - camPos.z;
+        const dSq = dx * dx + dz * dz;
+
+        if (this.chunkGeoLOD[slot] === 1 && dSq < bestUpgradeDistSq) {
+          bestUpgradeDistSq = dSq;
+          bestUpgradeSlot = slot;
+        } else if (this.chunkGeoLOD[slot] === 0 && dSq > bestDowngradeDistSq) {
+          bestDowngradeDistSq = dSq;
+          bestDowngradeSlot = slot;
+        }
+      }
+
+      const targetSlot = bestUpgradeSlot >= 0 ? bestUpgradeSlot : bestDowngradeSlot;
+      if (targetSlot < 0) break;
+
+      const targetLod: ChunkGeoLOD = bestUpgradeSlot >= 0 ? 0 : 1;
+      const cz = Math.floor(targetSlot / CHUNK_COUNT_XZ);
+      const cx = targetSlot - cz * CHUNK_COUNT_XZ;
+      this.chunkGeoLOD[targetSlot] = targetLod;
+      this.rebuildSingleChunk(world, cx, cz, params, false, targetLod);
+      changed = true;
+    }
+
+    if (changed) {
+      this.refreshMeshListAndStats(0);
+    }
+    return changed;
+  }
+
   public getChunkMeshes(): Mesh[] {
     return this.activeMeshList;
   }
@@ -594,7 +672,10 @@ export class KarstTerrainMesh {
       if (!m) continue;
       list.push(m);
       const idx = m.geometry.getIndex();
-      if (idx) totalTriangles += idx.count / 3;
+      if (idx) {
+        const activeIdx = m.geometry.drawRange.count < Infinity ? m.geometry.drawRange.count : idx.count;
+        totalTriangles += activeIdx / 3;
+      }
     }
     this.activeMeshList = list;
     this.lastStats = { activeChunks: list.length, totalTriangles, buildMs };
@@ -612,11 +693,95 @@ export class KarstTerrainMesh {
       return;
     }
 
-    // Reuse existing chunk Mesh to avoid scene-graph churn & preserve LOD material; ALWAYS dispose oldGeometry!
+    // Zero-GPUBuffer-churn in-place update: when existing chunk buffers have enough capacity,
+    // copy directly into existing DynamicDrawUsage attributes + setDrawRange -> ZERO dispose/GPUBuffer stalls!
     if (prev) {
-      const oldGeometry = prev.geometry;
-      prev.geometry = geom;
-      oldGeometry.dispose();
+      const oldGeo = prev.geometry;
+      const oldPos = oldGeo.getAttribute('position') as BufferAttribute | undefined;
+      const oldNorm = oldGeo.getAttribute('normal') as BufferAttribute | undefined;
+      const oldAO = oldGeo.getAttribute('aCavityAO') as BufferAttribute | undefined;
+      const oldCurv = oldGeo.getAttribute('aCurvature') as BufferAttribute | undefined;
+      const oldIdx = oldGeo.getIndex() as BufferAttribute | null;
+
+      const newPos = geom.getAttribute('position') as BufferAttribute;
+      const newNorm = geom.getAttribute('normal') as BufferAttribute;
+      const newAO = geom.getAttribute('aCavityAO') as BufferAttribute;
+      const newCurv = geom.getAttribute('aCurvature') as BufferAttribute;
+      const newIdx = geom.getIndex() as BufferAttribute;
+
+      if (
+        oldPos &&
+        oldNorm &&
+        oldAO &&
+        oldCurv &&
+        oldIdx &&
+        oldPos.array.length >= newPos.array.length &&
+        oldIdx.array.length >= newIdx.array.length
+      ) {
+        (oldPos.array as Float32Array).set(newPos.array as Float32Array);
+        oldPos.clearUpdateRanges();
+        oldPos.addUpdateRange(0, newPos.array.length);
+        oldPos.needsUpdate = true;
+
+        (oldNorm.array as Float32Array).set(newNorm.array as Float32Array);
+        oldNorm.clearUpdateRanges();
+        oldNorm.addUpdateRange(0, newNorm.array.length);
+        oldNorm.needsUpdate = true;
+
+        (oldAO.array as Float32Array).set(newAO.array as Float32Array);
+        oldAO.clearUpdateRanges();
+        oldAO.addUpdateRange(0, newAO.array.length);
+        oldAO.needsUpdate = true;
+
+        (oldCurv.array as Float32Array).set(newCurv.array as Float32Array);
+        oldCurv.clearUpdateRanges();
+        oldCurv.addUpdateRange(0, newCurv.array.length);
+        oldCurv.needsUpdate = true;
+
+        (oldIdx.array as Uint32Array).set(newIdx.array as Uint32Array);
+        oldIdx.clearUpdateRanges();
+        oldIdx.addUpdateRange(0, newIdx.array.length);
+        oldIdx.needsUpdate = true;
+
+        oldGeo.setDrawRange(0, newIdx.count);
+        if (geom.boundingBox) oldGeo.boundingBox = geom.boundingBox.clone();
+        if (geom.boundingSphere) oldGeo.boundingSphere = geom.boundingSphere.clone();
+        geom.dispose();
+        return;
+      }
+
+      // Capacity grew: allocate with 1.35x headroom so future strokes update in-place without reallocating!
+      const vCap = Math.ceil(newPos.count * 1.35);
+      const iCap = Math.ceil(newIdx.count * 1.35);
+      const padded = new BufferGeometry();
+      const pArr = new Float32Array(vCap * 3);
+      pArr.set(newPos.array as Float32Array);
+      const nArr = new Float32Array(vCap * 3);
+      nArr.set(newNorm.array as Float32Array);
+      const aArr = new Float32Array(vCap);
+      aArr.set(newAO.array as Float32Array);
+      const cArr = new Float32Array(vCap);
+      cArr.set(newCurv.array as Float32Array);
+      const iArr = new Uint32Array(iCap);
+      iArr.set(newIdx.array as Uint32Array);
+
+      const pAttr = new BufferAttribute(pArr, 3).setUsage(DynamicDrawUsage);
+      const nAttr = new BufferAttribute(nArr, 3).setUsage(DynamicDrawUsage);
+      const aAttr = new BufferAttribute(aArr, 1).setUsage(DynamicDrawUsage);
+      const cAttr = new BufferAttribute(cArr, 1).setUsage(DynamicDrawUsage);
+      const iAttr = new BufferAttribute(iArr, 1).setUsage(DynamicDrawUsage);
+      padded.setAttribute('position', pAttr);
+      padded.setAttribute('normal', nAttr);
+      padded.setAttribute('aCavityAO', aAttr);
+      padded.setAttribute('aCurvature', cAttr);
+      padded.setIndex(iAttr);
+      padded.setDrawRange(0, newIdx.count);
+      if (geom.boundingBox) padded.boundingBox = geom.boundingBox.clone();
+      if (geom.boundingSphere) padded.boundingSphere = geom.boundingSphere.clone();
+
+      prev.geometry = padded;
+      oldGeo.dispose();
+      geom.dispose();
       return;
     }
 
@@ -659,9 +824,11 @@ export class KarstTerrainMesh {
     cz: number,
     params: KarstSDFParams,
     fastDragAO = false,
+    lodLevel: ChunkGeoLOD = 1,
   ): void {
     const slot = cz * CHUNK_COUNT_XZ + cx;
-    const geom = buildSurfaceNetsChunk(world, cx, cz, params, fastDragAO);
+    this.chunkGeoLOD[slot] = lodLevel;
+    const geom = buildSurfaceNetsChunk(world, cx, cz, params, fastDragAO, lodLevel);
     this.swapChunkGeometry(slot, cx, cz, geom);
   }
 
@@ -670,6 +837,7 @@ export class KarstTerrainMesh {
     this.uStrataAngleRad.value = params.strataAngleRad;
     this.clearStagedGeometries();
     this.dirtyFlags.fill(0);
+    this.chunkGeoLOD.fill(1);
     this.dirtyQueue.length = 0;
     this.dirtyCount = 0;
     this.batchAtomic = false;
@@ -812,9 +980,11 @@ export class KarstTerrainMesh {
         const prevStaged = this.stagedGeometries[slot];
         if (prevStaged) prevStaged.dispose();
         else if (prevStaged === undefined) this.stagedCount++;
-        this.stagedGeometries[slot] = buildSurfaceNetsChunk(world, cx, cz, params, fastDragAO);
+        // Sculpting drags always mesh at fast LOD1 (1.5 m); updateChunkGeoLOD upgrades back to 0.75 m after pointerup!
+        this.chunkGeoLOD[slot] = 1;
+        this.stagedGeometries[slot] = buildSurfaceNetsChunk(world, cx, cz, params, fastDragAO, 1);
       } else {
-        this.rebuildSingleChunk(world, cx, cz, params, fastDragAO);
+        this.rebuildSingleChunk(world, cx, cz, params, fastDragAO, 1);
         visibleChanged = true;
       }
       rebuilt++;
@@ -1056,9 +1226,11 @@ export class KarstTerrainMesh {
     worldSize: number,
     halfWorld: number,
     notchDepth: number,
-  ): Float32Array {
+  ): { waterline: Float32Array; minRow?: number; maxRow?: number } {
     if (!this.waterlineOut || this.waterlineOut.length !== gridSize * gridSize) {
-      return this.buildWaterlineAndGroundHeightmaps(world, gridSize, worldSize, halfWorld, notchDepth).waterline;
+      return {
+        waterline: this.buildWaterlineAndGroundHeightmaps(world, gridSize, worldSize, halfWorld, notchDepth).waterline,
+      };
     }
 
     const W = WATERLINE_COARSE;
@@ -1070,6 +1242,8 @@ export class KarstTerrainMesh {
     const maxCx = Math.min(W - 1, Math.ceil((bounds.maxX + pad + halfWorld) * invCStep));
     const minCz = Math.max(0, Math.floor((bounds.minZ - pad + halfWorld) * invCStep));
     const maxCz = Math.min(W - 1, Math.ceil((bounds.maxZ + pad + halfWorld) * invCStep));
+    let outMinIz: number | undefined;
+    let outMaxIz: number | undefined;
 
     if (minCx <= maxCx && minCz <= maxCz) {
       for (let iz = minCz; iz <= maxCz; iz++) {
@@ -1091,8 +1265,8 @@ export class KarstTerrainMesh {
       const invScale = (gridSize - 1) / (W - 1);
       const outMinIx = Math.max(0, Math.floor(minCx * invScale) - 1);
       const outMaxIx = Math.min(gridSize - 1, Math.ceil(maxCx * invScale) + 1);
-      const outMinIz = Math.max(0, Math.floor(minCz * invScale) - 1);
-      const outMaxIz = Math.min(gridSize - 1, Math.ceil(maxCz * invScale) + 1);
+      outMinIz = Math.max(0, Math.floor(minCz * invScale) - 1);
+      outMaxIz = Math.min(gridSize - 1, Math.ceil(maxCz * invScale) + 1);
 
       for (let iz = outMinIz; iz <= outMaxIz; iz++) {
         const fv = iz * scale;
@@ -1117,7 +1291,7 @@ export class KarstTerrainMesh {
       }
     }
 
-    return this.waterlineOut;
+    return { waterline: this.waterlineOut, minRow: outMinIz, maxRow: outMaxIz };
   }
 
   public setVisible(visible: boolean): void {

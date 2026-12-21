@@ -1,28 +1,46 @@
-import { type Camera, LinearSRGBColorSpace, NoToneMapping, type Scene, SRGBColorSpace } from 'three';
+import {
+  type Camera,
+  LinearSRGBColorSpace,
+  NoToneMapping,
+  type Scene,
+  SRGBColorSpace,
+  Vector3,
+} from 'three';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
+import { sharpen } from 'three/addons/tsl/display/SharpenNode.js';
 import { smaa } from 'three/addons/tsl/display/SMAANode.js';
 import {
   clamp,
+  convertToTexture,
   dot,
   float,
+  Fn,
+  fract,
   getViewPosition,
+  max,
   mix,
   mrt,
   normalView,
   output,
   packNormalToRGB,
   pass,
+  pow,
   renderOutput,
   sample,
+  screenSize,
   screenUV,
   smoothstep,
-  unpackRGBToNormal,
+  sqrt,
   uniform,
+  unpackRGBToNormal,
+  vec2,
   vec3,
   vec4,
 } from 'three/tsl';
-import { RenderPipeline, type WebGPURenderer } from 'three/webgpu';
+import type Node from 'three/src/nodes/core/Node.js';
+import { RenderPipeline, type Node as WebGPUNode, type WebGPURenderer } from 'three/webgpu';
+import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 
 export interface PostFXSettings {
   enabled: boolean;
@@ -33,6 +51,23 @@ export interface PostFXSettings {
   smaa: boolean;
   saturation: number;
   warmth: number;
+  // Photographic Camera & Lens Optical FX (individually toggleable in GUI -> "Cámara & Óptica")
+  agxPunchy: boolean;
+  autoExposure: boolean;
+  autoExposureStrength: number;
+  halation: boolean;
+  veilingGlare: boolean;
+  glareStrength: number;
+  vignette: boolean;
+  vignetteStrength: number;
+  lensDistortion: boolean;
+  barrelStrength: number;
+  chromaticAberration: boolean;
+  caStrength: number;
+  sharpen: boolean;
+  sharpenStrength: number;
+  sensorGrain: boolean;
+  grainStrength: number;
 }
 
 export const DEFAULT_POSTFX: PostFXSettings = {
@@ -42,15 +77,38 @@ export const DEFAULT_POSTFX: PostFXSettings = {
   bloom: true,
   bloomStrength: 0.12,
   smaa: true,
-  saturation: 0.9,
+  saturation: 0.92,
   warmth: 0.35,
+  // Subtle, physically calibrated photographic defaults (1:1 pixel-sharp by default; lens warp opt-in!)
+  agxPunchy: true,
+  autoExposure: true,
+  autoExposureStrength: 0.55,
+  halation: true,
+  veilingGlare: true,
+  glareStrength: 0.22,
+  vignette: true,
+  vignetteStrength: 0.34,
+  lensDistortion: false,
+  barrelStrength: 0.015,
+  chromaticAberration: false,
+  caStrength: 0.001,
+  sharpen: true,
+  sharpenStrength: 0.28,
+  sensorGrain: true,
+  grainStrength: 0.011,
 };
 
+const _camFwd = new Vector3();
+
 /**
- * Screen-space post-processing: GTAO contact shadows, HDR bloom and a gentle photographic grade
- * (split toning + saturation) before tone mapping, then SMAA. (TRAA is not usable: its velocity
- * buffer pushes the instanced rocks past WebGPU's 8 vertex-buffer limit.)
- * The pipeline is rebuilt only when a toggle changes; slider values are uniforms.
+ * Screen-space post-processing & physical camera optics:
+ * 1) GTAO contact shadows (masked above sea level)
+ * 2) Asymmetric eye auto-exposure (adapts smoothly when entering dark sea caves vs bright coastline)
+ * 3) Physical Bloom + Halation (per-mip spectral tint) + Sun-facing Veiling Glare (HDR linear)
+ * 4) Physical cos^4(theta) lens vignetting (HDR linear, pre-tonemapping) + split-tone grade
+ * 5) Tone Mapping + AgX Punchy micro-contrast curve -> SMAA -> FidelityFX RCAS sharpen
+ * 6) Fused Brown-Conrady barrel distortion + edge-only r^2 lateral chromatic aberration
+ * 7) sRGB output + luminance-weighted Photon Shot/Read sensor grain (24 Hz) & anti-banding dither
  */
 export class PostFX {
   private pipeline: RenderPipeline | null = null;
@@ -60,6 +118,21 @@ export class PostFX {
   private readonly uBloomStrength = uniform(DEFAULT_POSTFX.bloomStrength);
   private readonly uSaturation = uniform(DEFAULT_POSTFX.saturation);
   private readonly uWarmth = uniform(DEFAULT_POSTFX.warmth);
+
+  // Camera & optical uniforms (live-updated with 0 pipeline rebuilds!)
+  private readonly uAutoExposureMul = uniform(1.0);
+  private readonly uSunGlareFactor = uniform(0.0);
+  private readonly uVignetteK = uniform(DEFAULT_POSTFX.vignetteStrength);
+  private readonly uBarrelK = uniform(DEFAULT_POSTFX.barrelStrength);
+  private readonly uCaStrength = uniform(DEFAULT_POSTFX.caStrength);
+  private readonly uRcasSharpness = uniform(1.72);
+  private readonly uGrainStrength = uniform(DEFAULT_POSTFX.grainStrength);
+  private readonly uTime24Hz = uniform(0.0);
+  private readonly uAspect = uniform(16 / 9);
+
+  // Eye adaptation state (0.00 ms GPU; smooth asymmetric EV adaptation for caves <-> sunlight)
+  private adaptedExposure = 1.0;
+
   // By reference: these track the live camera matrices.
   private readonly uProjInv;
   private readonly uCamWorld;
@@ -73,6 +146,56 @@ export class PostFX {
     this.uCamWorld = uniform(camera.matrixWorld);
   }
 
+  /**
+   * Computes smooth asymmetric eye adaptation (~0.005 ms CPU, 0 GPU passes):
+   * Probes 5 short SDF rays around the camera to detect sea caves / deep arch vaults and
+   * adapts exposure slowly into darkness (tau = 1.4 s) and faster into sunlight (tau = 0.55 s).
+   */
+  private updateEyeAdaptation(
+    s: PostFXSettings,
+    sunDir: Vector3,
+    dtSec: number,
+    karstWorld?: KarstSDFWorld,
+  ): void {
+    if (!s.autoExposure || s.autoExposureStrength <= 0.001) {
+      this.adaptedExposure = 1.0;
+      this.uAutoExposureMul.value = 1.0;
+      return;
+    }
+
+    let skyOpen = 1.0;
+    if (karstWorld) {
+      const cx = this.camera.position.x;
+      const cy = this.camera.position.y;
+      const cz = this.camera.position.z;
+      // 5 cheap macro SDF probes (up + 4 angled sky directions at 10 m)
+      const dUp = karstWorld.evalMacroSDF(cx, cy + 10.0, cz, 0.0);
+      const d1 = karstWorld.evalMacroSDF(cx + 6.0, cy + 8.0, cz, 0.0);
+      const d2 = karstWorld.evalMacroSDF(cx - 6.0, cy + 8.0, cz, 0.0);
+      const d3 = karstWorld.evalMacroSDF(cx, cy + 8.0, cz + 6.0, 0.0);
+      const d4 = karstWorld.evalMacroSDF(cx, cy + 8.0, cz - 6.0, 0.0);
+      const openCount =
+        (dUp > 1.5 ? 0.36 : 0.0) +
+        (d1 > 1.5 ? 0.16 : 0.0) +
+        (d2 > 1.5 ? 0.16 : 0.0) +
+        (d3 > 1.5 ? 0.16 : 0.0) +
+        (d4 > 1.5 ? 0.16 : 0.0);
+      skyOpen = openCount;
+    }
+
+    // Subtle boost when entering dark sea caves / under arches (max +1.05 EV clamped so caves stay moody!)
+    const caveDarkness = 1.0 - skyOpen;
+    const sunElevBoost = sunDir.y < 0.18 ? (0.18 - Math.max(sunDir.y, 0.0)) * 0.75 : 0.0;
+    const targetMul = 1.0 + (caveDarkness * 1.15 + sunElevBoost) * s.autoExposureStrength;
+    const clampedTarget = Math.max(0.88, Math.min(2.1, targetMul));
+
+    // Asymmetric adaptation: slower dark adaptation (1.4 s), faster bright adaptation (0.55 s)
+    const tau = clampedTarget > this.adaptedExposure ? 1.4 : 0.55;
+    const alpha = 1.0 - Math.exp(-Math.max(dtSec, 0.001) / tau);
+    this.adaptedExposure += (clampedTarget - this.adaptedExposure) * alpha;
+    this.uAutoExposureMul.value = this.adaptedExposure;
+  }
+
   private build(s: PostFXSettings): RenderPipeline {
     // Single-sampled: the water's depth/colour copies can't read an MSAA target.
     const scenePass = pass(this.scene, this.camera, { samples: 0 });
@@ -84,21 +207,19 @@ export class PostFX {
 
     let rgb = color.rgb;
 
+    // 1. GTAO contact shadows (masked above sea level)
     if (s.ao) {
       const normalTex = scenePass.getTextureNode('normal');
       const sceneNormal = sample((uv) => unpackRGBToNormal(normalTex.sample(uv)));
       const aoPass = ao(depth, sceneNormal, this.camera);
       aoPass.resolutionScale = 0.5;
-      aoPass.radius.value = 5.0; // metres: gullies, cliff bases, boulders on sand
-      aoPass.thickness.value = 4.0;
-      aoPass.distanceFallOff.value = 0.8;
-      aoPass.scale.value = 1.5;
+      aoPass.radius.value = 4.2;
+      aoPass.thickness.value = 3.2;
+      aoPass.distanceFallOff.value = 0.85;
+      aoPass.scale.value = 0.85;
       aoPass.samples.value = 12;
-      // Composite (not a prepass): soften so sunlit faces are only lightly touched; sky (depth 1) untouched.
       const aoTerm = aoPass.getTextureNode().r;
       const isGeometry = depth.r.lessThan(0.99999);
-      // The water doesn't write depth, so GTAO sees the seabed and rocks *under* it: those dark blotches
-      // would be stamped on top of the sea surface. Fade AO out below sea level (water covers it).
       const viewPos = getViewPosition(screenUV, depth.r, this.uProjInv);
       const worldY = this.uCamWorld.mul(vec4(viewPos, 1.0)).y;
       const aboveSea = smoothstep(-1.4, -0.1, worldY);
@@ -110,16 +231,48 @@ export class PostFX {
       rgb = rgb.mul(aoMix);
     }
 
-    const beauty = vec4(rgb, color.a);
+    // 2. Eye Auto-Exposure (HDR linear)
+    if (s.autoExposure) {
+      rgb = rgb.mul(this.uAutoExposureMul);
+    }
 
+    const beauty = vec4(rgb, color.a);
     let hdr = beauty.rgb;
+
+    // 3. Physical Bloom + Halation (per-mip spectral tint, 0 extra GPU passes!)
     if (s.bloom) {
-      // Threshold in linear HDR: only sun glints, foam highlights and the sun disc bloom.
-      const bloomPass = bloom(beauty, this.uBloomStrength, 0.35, 1.4);
+      const bloomPass = bloom(beauty, this.uBloomStrength, 0.38, 1.35);
+      bloomPass.smoothWidth.value = s.halation ? 0.28 : 0.05;
+      if (s.halation) {
+        // Inner tight mips: warm reddish-orange film/sensor halation; outer wide mips: cool atmospheric glare
+        bloomPass.bloomTintColors[0].set(1.15, 0.91, 0.78);
+        bloomPass.bloomTintColors[1].set(1.09, 0.94, 0.84);
+        bloomPass.bloomTintColors[2].set(1.01, 0.99, 0.97);
+        bloomPass.bloomTintColors[3].set(0.96, 0.99, 1.04);
+        bloomPass.bloomTintColors[4].set(0.94, 0.98, 1.06);
+      } else {
+        for (let i = 0; i < 5; i++) bloomPass.bloomTintColors[i].set(1, 1, 1);
+      }
       hdr = hdr.add(bloomPass.rgb);
     }
 
-    // Photographic grade (pre tone-mapping): desaturate a touch, warm highlights, cool shadows.
+    // 4. Sun-facing Optical Veiling Glare (HDR linear -> lifts backlit cliff shadows naturally!)
+    if (s.veilingGlare) {
+      const centered = screenUV.sub(0.5).mul(vec2(this.uAspect, 1.0));
+      const radialFalloff = float(1.0).div(float(1.0).add(dot(centered, centered).mul(1.8)));
+      const warmVeil = vec3(1.05, 0.96, 0.85).mul(this.uSunGlareFactor).mul(radialFalloff).mul(0.09);
+      hdr = hdr.add(warmVeil);
+    }
+
+    // 5. Physical cos^4(theta) Lens Vignetting in linear HDR (pre-tonemapping: darkens exposure, never muddies color!)
+    if (s.vignette) {
+      const p = screenUV.sub(0.5).mul(vec2(this.uAspect, 1.0));
+      const cos2 = float(1.0).div(float(1.0).add(dot(p, p).mul(this.uVignetteK)));
+      const cos4 = cos2.mul(cos2);
+      hdr = hdr.mul(cos4);
+    }
+
+    // Photographic split-tone & saturation grade (pre-tonemapping)
     const luma = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
     const desat = mix(vec3(luma), hdr, this.uSaturation);
     const hiMask = smoothstep(0.25, 2.5, luma);
@@ -129,30 +282,147 @@ export class PostFX {
     const graded = clamp(desat.mul(mix(vec3(1.0), tint, this.uWarmth)), 0.0, 65000.0);
 
     const pipeline = new RenderPipeline(this.renderer);
-    // Tone map here (linear output), anti-alias, then encode to sRGB ourselves.
     pipeline.outputColorTransform = false;
-    const toneMapped = renderOutput(vec4(graded, beauty.a), this.renderer.toneMapping, LinearSRGBColorSpace);
-    const aa = s.smaa ? smaa(toneMapped) : toneMapped;
-    pipeline.outputNode = renderOutput(aa, NoToneMapping, SRGBColorSpace);
+
+    // 6. Tone Mapping -> optional AgX Punchy micro-contrast curve (linear space)
+    let toneMapped: Node<'vec4'> = renderOutput(
+      vec4(graded, beauty.a),
+      this.renderer.toneMapping,
+      LinearSRGBColorSpace,
+    );
+    if (s.agxPunchy) {
+      const tmRgb = max(toneMapped.rgb, vec3(0.0));
+      const punchy = pow(tmRgb, vec3(1.075));
+      const pLuma = dot(punchy, vec3(0.2126, 0.7152, 0.0722));
+      const punchySat = clamp(mix(vec3(pLuma), punchy, float(1.06)), 0.0, 1.0);
+      toneMapped = vec4(punchySat, toneMapped.a);
+    }
+
+    // 7. SMAA Anti-Aliasing
+    let postAA: Node<'vec4'> | WebGPUNode = s.smaa ? smaa(toneMapped) : toneMapped;
+
+    // 8. FidelityFX RCAS subtle micro-contrast sharpen (restores rock/sand grain softened by SMAA)
+    if (s.sharpen) {
+      const aaTex = convertToTexture(postAA as Node<'vec4'>);
+      postAA = sharpen(aaTex, this.uRcasSharpness, true);
+    }
+
+    // 9. Single fused Optical Lens pass: Brown-Conrady barrel distortion + edge-only r^2 lateral CA
+    if (s.lensDistortion || s.chromaticAberration) {
+      const lensTex = convertToTexture(postAA as Node<'vec4'>);
+      const barrelOn = s.lensDistortion ? 1.0 : 0.0;
+      const caOn = s.chromaticAberration ? 1.0 : 0.0;
+      const lensOpticsFn = Fn(() => {
+        const d = screenUV.sub(0.5);
+        const r2 = dot(d, d);
+        const k1 = this.uBarrelK.mul(barrelOn);
+        // Subtle zoom-in factor (1 - k1 * 0.5) prevents black corners at any barrel strength
+        const scale = float(1.0).add(r2.mul(k1)).mul(float(1.0).sub(k1.mul(0.45)));
+        const uvBase = clamp(d.mul(scale).add(0.5), vec2(0.0005), vec2(0.9995));
+
+        if (caOn > 0.5) {
+          // Edge-only r^2 lateral dispersion: 0 in center, ~1 px at extreme corners
+          const caOff = d.mul(r2).mul(this.uCaStrength);
+          const uvR = clamp(uvBase.add(caOff), vec2(0.0005), vec2(0.9995));
+          const uvB = clamp(uvBase.sub(caOff), vec2(0.0005), vec2(0.9995));
+          const colR = lensTex.sample(uvR).r;
+          const colG = lensTex.sample(uvBase).g;
+          const colB = lensTex.sample(uvB).b;
+          return vec4(colR, colG, colB, float(1.0));
+        }
+        return lensTex.sample(uvBase);
+      });
+      postAA = lensOpticsFn();
+    }
+
+    // 10. sRGB encoding + Luminance-weighted Sensor Shot/Read Noise (24 Hz) & 8-bit sky anti-banding dither
+    const srgbOut: Node<'vec4'> = renderOutput(postAA as Node<'vec4'>, NoToneMapping, SRGBColorSpace);
+    let finalOut: Node<'vec4'> = srgbOut;
+    if (s.sensorGrain) {
+      const sensorGrainFn = Fn(([inCol]: [Node<'vec4'>]) => {
+        const col = inCol.rgb;
+        const pix = screenUV.mul(screenSize);
+        // Zero-mean triangular-distributed Interleaved Gradient Noise updated at 24 Hz
+        const seed1 = pix.add(vec2(this.uTime24Hz.mul(13.7), this.uTime24Hz.mul(7.3)));
+        const seed2 = pix.add(vec2(this.uTime24Hz.mul(5.1).add(19.3), this.uTime24Hz.mul(17.9).add(4.7)));
+        const n1 = fract(float(52.9829189).mul(fract(dot(seed1, vec2(0.06711056, 0.00583715)))));
+        const n2 = fract(float(52.9829189).mul(fract(dot(seed2, vec2(0.06711056, 0.00583715)))));
+        const triNoise = n1.sub(n2); // range [-1, +1], exact mean 0.0!
+
+        const lumaSrgb = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        const invL = float(1.0).sub(clamp(lumaSrgb, 0.0, 1.0));
+        // Physical sensor profile: read noise in shadows + shot noise in midtones, ultra-clean in bright sky + subtle dither
+        const sigma = invL.mul(invL).mul(0.85).add(sqrt(max(lumaSrgb, 0.001)).mul(invL).mul(0.45));
+        const grainAmt = this.uGrainStrength.mul(sigma).add(0.0022); // +0.0022 kills 8-bit sky gradient banding
+        const lumaGrain = triNoise.mul(grainAmt);
+        return vec4(clamp(col.add(vec3(lumaGrain)), 0.0, 1.0), inCol.a);
+      });
+      finalOut = sensorGrainFn(srgbOut);
+    }
+
+    pipeline.outputNode = finalOut;
     return pipeline;
   }
 
   /** Renders a frame. Falls back to a plain render when disabled. */
-  render(s: PostFXSettings): void {
+  render(
+    s: PostFXSettings,
+    sunDir?: Vector3,
+    elapsedSeconds = 0,
+    dtSec = 0.016,
+    karstWorld?: KarstSDFWorld,
+  ): void {
     if (!s.enabled) {
       this.renderer.render(this.scene, this.camera);
       return;
     }
-    const key = `${s.ao}|${s.bloom}|${s.smaa}|${this.renderer.toneMapping}`;
+    const key = [
+      s.ao,
+      s.bloom,
+      s.smaa,
+      s.agxPunchy,
+      s.autoExposure,
+      s.halation,
+      s.veilingGlare,
+      s.vignette,
+      s.lensDistortion,
+      s.chromaticAberration,
+      s.sharpen,
+      s.sensorGrain,
+      this.renderer.toneMapping,
+    ].join('|');
+
     if (!this.pipeline || key !== this.builtKey) {
       this.pipeline?.dispose();
       this.pipeline = this.build(s);
       this.builtKey = key;
     }
+
     this.uAoIntensity.value = s.aoIntensity;
     this.uBloomStrength.value = s.bloomStrength;
     this.uSaturation.value = s.saturation;
     this.uWarmth.value = s.warmth;
+    this.uVignetteK.value = s.vignetteStrength;
+    this.uBarrelK.value = s.barrelStrength;
+    this.uCaStrength.value = s.caStrength;
+    // Map user-friendly sharpenStrength [0..0.6] -> RCAS sharpness [2.0 (off) .. 1.16]
+    this.uRcasSharpness.value = Math.max(0.8, 2.0 - s.sharpenStrength * 1.4);
+    this.uGrainStrength.value = s.grainStrength;
+    this.uTime24Hz.value = Math.floor(elapsedSeconds * 24.0) % 2048;
+
+    const canvas = this.renderer.domElement;
+    if (canvas.height > 0) {
+      this.uAspect.value = canvas.width / canvas.height;
+    }
+
+    if (sunDir) {
+      this.camera.getWorldDirection(_camFwd);
+      const sunDot = Math.max(0.0, _camFwd.dot(sunDir));
+      const sunAbove = Math.max(0.0, Math.min(1.0, (sunDir.y + 0.04) / 0.25));
+      this.uSunGlareFactor.value = Math.pow(sunDot, 5.0) * sunAbove * s.glareStrength;
+      this.updateEyeAdaptation(s, sunDir, dtSec, karstWorld);
+    }
+
     this.pipeline.render();
   }
 }

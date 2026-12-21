@@ -95,6 +95,8 @@ export interface TerrainBrushState {
 export interface PerformanceState {
   maxPixelRatio: number;
   shadowsEnabled: boolean;
+  /** Render resolution as a fraction of native, or 'auto' (lowered only while under 60 FPS). */
+  renderScale: 'auto' | number;
 }
 
 export interface WaterSettingsState {
@@ -268,6 +270,7 @@ export function createInitialState(): AtmosphereState {
     performance: {
       maxPixelRatio: 1.5,
       shadowsEnabled: true,
+      renderScale: 'auto',
     },
     postfx: { ...DEFAULT_POSTFX },
   };

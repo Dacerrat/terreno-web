@@ -40,6 +40,8 @@ export function createCliffRockMaterial(
   uDebugRed: Node<'float'>,
   isBeachCobbles = false,
   bakedTerrainInfoNode?: Node<'vec4'>,
+  /** Stable per-rock seed for colour variation (instanceIndex changes when rocks are re-sorted by LOD). */
+  instanceSeedNode?: Node<'float'>,
 ): MeshStandardNodeMaterial {
   const material = new MeshStandardNodeMaterial({
     fog: true,
@@ -55,7 +57,7 @@ export function createCliffRockMaterial(
 
   // Per-instance subtle mineral tint & roughness variation so neighboring 3D rocks never look like clones
   const computeInstVariation = Fn(() => {
-    const fi = float(instanceIndex);
+    const fi = instanceSeedNode ?? float(instanceIndex);
     const r1 = hash21(vec2(fi.mul(0.73).add(3.1), fi.mul(1.37).add(9.7)));
     const r2 = hash21(vec2(fi.mul(2.19).add(11.3), fi.mul(0.41).add(5.3)));
     // Mix between cool pale limestone, warm weathered buff, and slightly darker coastal grey

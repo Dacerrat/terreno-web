@@ -703,12 +703,23 @@ export class TerrainGPU {
   }
 
   /**
-   * Uploads a CPU-computed 512x512 waterline/seafloor heightfield directly to the GPU heightmap buffer
-   * so HorizonWater depth and coastal foam match the 3D Karst SDF seamlessly.
+   * Uploads a CPU-computed 512x512 waterline/seafloor heightfield to the GPU heightmap buffer.
+   * When `minRow`/`maxRow` are provided (partial brush update), uses `addUpdateRange` to upload
+   * ONLY the modified rows (~20-60 KB instead of 1.05 MB!).
    */
-  public uploadHeightmapData(data: Float32Array): void {
+  public uploadHeightmapData(data: Float32Array, minRow?: number, maxRow?: number): void {
     const arr = this.heightMainAttr.array as Float32Array;
-    arr.set(data);
+    if (minRow !== undefined && maxRow !== undefined && minRow <= maxRow) {
+      const start = Math.max(0, minRow) * TERRAIN_GRID;
+      const end = Math.min(TERRAIN_GRID, maxRow + 1) * TERRAIN_GRID;
+      const count = end - start;
+      arr.set(data.subarray(start, end), start);
+      this.heightMainAttr.clearUpdateRanges();
+      this.heightMainAttr.addUpdateRange(start, count);
+    } else {
+      arr.set(data);
+      this.heightMainAttr.clearUpdateRanges();
+    }
     this.heightMainAttr.needsUpdate = true;
   }
 

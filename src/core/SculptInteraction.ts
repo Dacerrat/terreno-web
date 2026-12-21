@@ -349,9 +349,11 @@ export class SculptInteraction {
   /** Cursor picking + one brush tick. Call once per frame after camera controls have updated. */
   update(dtSec: number): void {
     const { renderer, terrainGPU, camera } = this.d;
+    let pickedThisFrame = false;
     if (this.rayPickDirty) {
       if (this.isSDF) {
         this.pickKarstSurface();
+        pickedThisFrame = true;
       } else if (this.pointerInside) {
         this.raycaster.setFromCamera(this.pointerNDC, camera);
         terrainGPU.updateRayPick(renderer, this.raycaster.ray.origin, this.raycaster.ray.direction, true);
@@ -369,7 +371,7 @@ export class SculptInteraction {
     if (!this.isSculpting) return;
 
     if (this.isSDF) {
-      this.sdfBrushTick(dtSec);
+      this.sdfBrushTick(dtSec, pickedThisFrame);
     } else {
       terrainGPU.applyBrush(renderer, this.d.state.terrain, dtSec);
       this.d.sync.afterHeightmapBrushTick();
@@ -380,12 +382,14 @@ export class SculptInteraction {
     }
   }
 
-  private sdfBrushTick(dtSec: number): void {
+  private sdfBrushTick(dtSec: number, alreadyPicked = false): void {
     const { state, karstWorld, karstTerrain, sync } = this.d;
     this.karstSculptAccumDt = Math.min(this.karstSculptAccumDt + dtSec, 0.085);
     // Apply next SDF brush tick ONLY once the current atomic chunk batch has committed
     // -> guarantees all adjacent chunks share the exact same SDF snapshot (ZERO chunk seams while dragging!)
-    if (karstTerrain.hasPendingChunks() || !this.pickKarstSurface() || !this.lastKarstPickHit) return;
+    if (karstTerrain.hasPendingChunks()) return;
+    if (!alreadyPicked && !this.pickKarstSurface()) return;
+    if (!this.lastKarstPickHit) return;
 
     const stepDt = this.karstSculptAccumDt;
     this.karstSculptAccumDt = 0;
@@ -441,9 +445,14 @@ export class SculptInteraction {
     }
     if (!dirty) return;
 
-    // Check min height BEFORE and AFTER stroke so carving high cliffs down to sea level ALWAYS updates water!
+    // Check min height BEFORE and AFTER stroke so carving high cliffs down to sea level ALWAYS updates water,
+    // without wasting waterline rebuilds when sculpting caves/overhangs high up on a cliff!
     const minYAfter = karstWorld.sampleMinBaseHeightInBounds(dirty);
-    const touchesWater = minYBefore < 6.0 || minYAfter < 6.0 || h.y < 6.5 || t === 'overhang';
+    const touchesWater =
+      minYBefore < 6.0 ||
+      minYAfter < 6.0 ||
+      h.y < 6.5 ||
+      (t === 'overhang' && h.y - state.terrain.radius * 0.85 < 6.0);
     sync.recordSculptDirty(dirty, this.lastKarstPickPoint.x, this.lastKarstPickPoint.z, touchesWater);
   }
 }

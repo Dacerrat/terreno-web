@@ -133,7 +133,8 @@ async function main() {
 
     await cdp.send('Page.navigate', { url: targetUrl });
 
-    const deadline = Date.now() + 45000;
+    const navStart = Date.now();
+    const deadline = navStart + 120000;
     let ready = false;
     let lastStatus = '';
     while (Date.now() < deadline) {
@@ -154,6 +155,7 @@ async function main() {
         }
         if (val.ready) {
           ready = true;
+          console.log(`Ready after ${((Date.now() - navStart) / 1000).toFixed(1)} s`);
           break;
         }
       }
@@ -212,6 +214,44 @@ async function main() {
       returnByValue: true,
     });
     const perf = perfEval.result?.value;
+    // With ?profile=1 the app can render the frame back to back: exact ms per frame (no vsync rounding).
+    const profEval = await cdp.send('Runtime.evaluate', {
+      expression: `(async () => { if (!window.__profileFrame) return null; const r = []; for (let k = 0; k < 5; k++) r.push(await window.__profileFrame(30)); r.sort((a, b) => a - b); return r; })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    const prof = profEval.result?.value;
+    // PROFILE_CPU=1: sample the main thread while frames render back to back; print the hottest functions.
+    if (process.env.PROFILE_CPU) {
+      await cdp.send('Profiler.enable');
+      await cdp.send('Profiler.setSamplingInterval', { interval: 100 });
+      await cdp.send('Profiler.start');
+      await cdp.send('Runtime.evaluate', { expression: 'window.__profileFrame && window.__profileFrame(120)', awaitPromise: true });
+      const { profile } = await cdp.send('Profiler.stop');
+      const byId = new Map(profile.nodes.map((n) => [n.id, n]));
+      const self = new Map();
+      const dt = profile.timeDeltas || [];
+      for (let i = 0; i < profile.samples.length; i++) {
+        const n = byId.get(profile.samples[i]);
+        const cf = n.callFrame;
+        const key = `${cf.functionName || '(anon)'} ${cf.url.split('/').pop().split('?')[0]}:${cf.lineNumber + 1}`;
+        self.set(key, (self.get(key) || 0) + (dt[i] || 0));
+      }
+      const total = [...self.values()].reduce((a, b) => a + b, 0);
+      const top = [...self.entries()].sort((a, b) => b[1] - a[1]).slice(0, 30);
+      console.log(`CPU profile (${(total / 1000).toFixed(0)} ms sampled, 120 frames):`);
+      for (const [k, v] of top) console.log(`  ${(v / 1000 / 120).toFixed(3)} ms/frame  ${(100 * v / total).toFixed(1)}%  ${k}`);
+    }
+    // PROFILE_FILE=path: run that script's async expression in the page (e.g. per-part frame costs) and print it.
+    if (process.env.PROFILE_FILE) {
+      const partsEval = await cdp.send('Runtime.evaluate', {
+        expression: fs.readFileSync(process.env.PROFILE_FILE, 'utf8'),
+        awaitPromise: true,
+        returnByValue: true,
+      });
+      console.log(partsEval.result?.value ?? JSON.stringify(partsEval.exceptionDetails ?? partsEval));
+    }
+    if (prof) console.log(`Frame cost: ${prof[2].toFixed(2)} ms median (min ${prof[0].toFixed(2)}, max ${prof[4].toFixed(2)}) = ${(1000 / prof[2]).toFixed(0)} FPS uncapped`);
 
     let sculptPerf = null;
     if (extraMode === 'sculpt') {

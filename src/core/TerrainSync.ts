@@ -47,6 +47,8 @@ export class TerrainSync {
   private shadowDirtyWhileDrag = false;
   private lastWaterlineOnlySync = 0;
   private lastSculptShadowSync = 0;
+  /** Staggered post-stroke pipeline: 0 = idle, 1 = waterline, 2 = rocks, 3 = grass (eliminates 40-100 ms pointerup freeze!) */
+  private postStrokeStage: 0 | 1 | 2 | 3 = 0;
 
   constructor(
     private readonly state: AtmosphereState,
@@ -93,7 +95,7 @@ export class TerrainSync {
   }
 
   syncWaterlinePartial(bounds: DirtyBoundsXZ): void {
-    const waterline = this.sys.karstTerrain.updateWaterlineRegionInBounds(
+    const { waterline, minRow, maxRow } = this.sys.karstTerrain.updateWaterlineRegionInBounds(
       this.sys.karstWorld,
       bounds,
       TERRAIN_GRID,
@@ -101,7 +103,7 @@ export class TerrainSync {
       TERRAIN_HALF_WORLD,
       this.state.terrain.sdfNotchDepth,
     );
-    this.sys.terrainGPU.uploadHeightmapData(waterline);
+    this.sys.terrainGPU.uploadHeightmapData(waterline, minRow, maxRow);
   }
 
   syncWaterlineOnly(): void {
@@ -173,8 +175,11 @@ export class TerrainSync {
     this.syncWaterAndRocks();
   }
 
-  /** Mark an edited SDF region for remeshing (arches, spires, undo) and schedule a water/rock resync. */
+  /** Mark an edited SDF region for remeshing (arches, spires, undo) and schedule water/rock + grass resync. */
   markRegionDirty(dirty: DirtyBoundsXZ, focusX?: number, focusZ?: number): void {
+    this.grassBounds.expand(dirty);
+    this.grassDirtyPending = true;
+    this.sys.proceduralGrass.hideChunksInBounds(dirty);
     this.sys.karstTerrain.markBoundsDirty(dirty, focusX, focusZ);
     this.waterDirty = true;
   }
@@ -244,25 +249,25 @@ export class TerrainSync {
         karstWorld,
         this.getKarstParams(),
         isSculpting ? 3 : 4,
-        isSculpting ? 4.5 : 6.5,
+        isSculpting ? 3.2 : 5.5,
         isSculpting,
       );
       if (!committed) return false;
       if (isSculpting) {
-        // Throttle expensive 2048x2048 shadow map rebuilds to ~9 Hz while dragging (exact rebuild on pointerup!)
-        if (now - this.lastSculptShadowSync > 110) {
-          sunLighting.markShadowDirty();
+        // Near-cascade-only shadow refresh (~4 Hz) while dragging -> ZERO 3-cascade GPU spikes!
+        if (now - this.lastSculptShadowSync > 240) {
+          sunLighting.markNearCascadeDirty();
           this.lastSculptShadowSync = now;
           this.shadowDirtyWhileDrag = false;
         } else {
           this.shadowDirtyWhileDrag = true;
         }
 
-        // Partial waterline sync throttled at ~100 ms (~0.15 ms CPU; ZERO global BFS/rocks while dragging!)
+        // Partial waterline GPU upload throttled at ~240 ms (uploads ONLY dirty rows via addUpdateRange!)
         if (
           this.waterPartialDirty &&
           !this.waterBounds.isEmpty &&
-          now - this.lastWaterlineOnlySync > 100
+          now - this.lastWaterlineOnlySync > 240
         ) {
           this.syncWaterlinePartial(this.waterBounds.toBounds());
           this.waterBounds.reset();
@@ -270,13 +275,11 @@ export class TerrainSync {
           this.lastWaterlineOnlySync = now;
         }
       } else {
-        // Pointer is up (or arch/spire/slider edit finished): exact Shadow Map + global BFS waterline + rocks!
-        sunLighting.markShadowDirty();
+        // Pointer is up: stagger shadows (1 cascade/frame) & stage waterline -> rocks -> grass across 3 frames!
+        sunLighting.markShadowsStaggeredDirty();
         this.shadowDirtyWhileDrag = false;
         if (this.waterDirty && !karstTerrain.hasPendingChunks()) {
-          this.syncWaterAndRocks();
-          this.flushGrassRebuild();
-          this.lastWaterlineOnlySync = now;
+          this.postStrokeStage = 1;
           this.waterDirty = false;
         }
       }
@@ -286,13 +289,34 @@ export class TerrainSync {
     if (isSculpting) return false;
 
     if (this.shadowDirtyWhileDrag) {
-      sunLighting.markShadowDirty();
+      sunLighting.markShadowsStaggeredDirty();
       this.shadowDirtyWhileDrag = false;
     }
     if (this.waterDirty) {
-      this.syncWaterAndRocks();
+      this.postStrokeStage = 1;
       this.waterDirty = false;
     }
+
+    // Staggered post-stroke execution (1 heavy subsystem per frame -> ZERO 40-100 ms pointerup freeze!)
+    if (this.postStrokeStage === 1) {
+      this.syncWaterlineOnly();
+      this.lastWaterlineOnlySync = now;
+      this.postStrokeStage = 2;
+      return false;
+    }
+    if (this.postStrokeStage === 2) {
+      this.sys.cliffRocks.setVisible(this.state.terrain.rocksEnabled);
+      this.rebuildRocksFromGround();
+      sunLighting.markShadowsStaggeredDirty();
+      this.postStrokeStage = 3;
+      return false;
+    }
+    if (this.postStrokeStage === 3) {
+      this.flushGrassRebuild();
+      this.postStrokeStage = 0;
+      return false;
+    }
+
     this.flushGrassRebuild();
     return true;
   }

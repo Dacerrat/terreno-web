@@ -166,25 +166,25 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       .mul(0.84)
       .add(henyeyGreenstein(cosTheta, float(0.88)).mul(0.16));
 
-    // Luminous clean marine horizon band (ZERO yellow-green grazing artifact!)
-    const horizonGlow = pow(clamp(float(1.0).sub(rd.y), 0.0, 1.0), 6.8);
+    // Crisp cool Atlantic marine horizon (ZERO warm beige/cream washout -> fresh pale cyan #b8d4e3!)
+    const horizonGlow = pow(clamp(float(1.0).sub(rd.y), 0.0, 1.0), 7.5);
     const dayClear = smoothstep(0.04, 0.34, uSunDir.y);
-    const marineHorizonLift = mix(vec3(0.14, 0.16, 0.22), vec3(0.24, 0.45, 0.74), dayClear)
+    const marineHorizonLift = mix(vec3(0.14, 0.17, 0.24), vec3(0.18, 0.44, 0.72), dayClear)
       .mul(horizonGlow)
-      .mul(float(0.36).add(uHaze.mul(0.24)))
+      .mul(float(0.28).add(uHaze.mul(0.14)))
       .mul(sunDay);
 
     const skyColor = scatterR
       .mul(betaRayleigh)
       .mul(phaseR)
-      .add(scatterM.mul(betaM).mul(phaseM))
-      .add(multiScatter.mul(float(0.024).add(uHaze.mul(0.005))))
+      .add(scatterM.mul(betaM).mul(phaseM).mul(vec3(0.78, 0.88, 1.02)))
+      .add(multiScatter.mul(float(0.024).add(uHaze.mul(0.004))))
       .mul(SUN_INTENSITY)
       .add(marineHorizonLift);
 
-    // Rich deep Rayleigh+Ozone cobalt-azure zenith gradient under AgX (zero washed-out pastel sky!)
-    const upperZenith = smoothstep(0.06, 0.62, rd.y).mul(dayClear);
-    return skyColor.mul(mix(vec3(1.0, 1.0, 1.0), vec3(0.68, 0.86, 1.22), upperZenith));
+    // Fresh clean Cantabrian sky blue gradient (cool pale cyan horizon -> crisp azure zenith)
+    const upperZenith = smoothstep(0.04, 0.58, rd.y).mul(dayClear);
+    return skyColor.mul(mix(vec3(0.92, 0.98, 1.04), vec3(0.64, 0.85, 1.18), upperZenith));
   });
 
   /**
@@ -327,7 +327,8 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
   const computeSeaMist = Fn(
     ([dir, rayLen, camY]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
       const H = max(uSeaMistHeight, 1.0);
-      const rho0 = uSeaMist.mul(0.0042);
+      // Balanced maritime mist for soft natural horizon transition without washing out deep navy sea
+      const rho0 = uSeaMist.mul(0.0021);
       const L = max(rayLen.sub(25.0), 0.0);
       const dy = dir.y;
       const k = L.mul(dy).div(H);
@@ -362,12 +363,12 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     const rhoR = exp(hAvg.negate().div(8000.0));
     const rhoM = float(0.24).add(exp(hAvg.negate().div(44.0)).mul(0.76));
 
-    // Per-channel RGB optical depth (maritime Rayleigh + coastal Mie aerosols)
-    const tauR = betaRayleigh.mul(effDistKm.mul(3.8).mul(rhoR));
-    const tauM = vec3(betaMieBase.mul(uHaze)).mul(effDistKm.mul(18.0).mul(rhoM));
-    const tauTotal = tauR.add(tauM.mul(1.11));
+    // Crisp Atlantic horizon: minimal Mie washout so distant sea cuts a sharp blue line against pale cyan sky!
+    const tauR = betaRayleigh.mul(effDistKm.mul(1.8).mul(rhoR));
+    const tauM = vec3(betaMieBase.mul(uHaze)).mul(effDistKm.mul(2.4).mul(rhoM));
+    const tauTotal = tauR.add(tauM.mul(1.05));
 
-    const farFade = smoothstep(8200.0, 14500.0, dist);
+    const farFade = smoothstep(16000.0, 26000.0, dist);
     const transmittance = exp(tauTotal.negate()).mul(float(1.0).sub(farFade));
 
     // Physically matched horizon & directional solar Mie in-scattering (L_in)

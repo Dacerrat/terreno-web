@@ -441,6 +441,26 @@ export function createSceneControls(
   postFolder.add(state.postfx, 'warmth', 0, 1, 0.05).name('Tono cálido/frío');
   postFolder.close();
 
+  // 4c. Cámara & Óptica Fotográfica (activar/desactivar cada efecto individualmente)
+  const cameraFxFolder = gui.addFolder('Cámara & Óptica');
+  cameraFxFolder.add(state.postfx, 'agxPunchy').name('Contraste AgX Punchy');
+  cameraFxFolder.add(state.postfx, 'autoExposure').name('Auto-exposición (cuevas)');
+  cameraFxFolder.add(state.postfx, 'autoExposureStrength', 0, 1, 0.05).name('Fuerza auto-exposición');
+  cameraFxFolder.add(state.postfx, 'halation').name('Halation físico (bloom)');
+  cameraFxFolder.add(state.postfx, 'veilingGlare').name('Velo solar (glare)');
+  cameraFxFolder.add(state.postfx, 'glareStrength', 0, 0.8, 0.02).name('Intensidad velo solar');
+  cameraFxFolder.add(state.postfx, 'vignette').name('Viñeteo óptico (cos⁴)');
+  cameraFxFolder.add(state.postfx, 'vignetteStrength', 0, 1.0, 0.02).name('Intensidad viñeteo');
+  cameraFxFolder.add(state.postfx, 'sharpen').name('Nitidez RCAS');
+  cameraFxFolder.add(state.postfx, 'sharpenStrength', 0, 0.6, 0.02).name('Fuerza nitidez');
+  cameraFxFolder.add(state.postfx, 'lensDistortion').name('Distorsión de barril');
+  cameraFxFolder.add(state.postfx, 'barrelStrength', 0, 0.05, 0.002).name('Curvatura lente');
+  cameraFxFolder.add(state.postfx, 'chromaticAberration').name('Aberración cromática');
+  cameraFxFolder.add(state.postfx, 'caStrength', 0, 0.004, 0.0002).name('Fuerza aberración');
+  cameraFxFolder.add(state.postfx, 'sensorGrain').name('Grano sensor + dither');
+  cameraFxFolder.add(state.postfx, 'grainStrength', 0, 0.04, 0.001).name('Intensidad grano');
+  cameraFxFolder.close();
+
   // 5. Cámara & Rendimiento
   const perfFolder = gui.addFolder('Cámara y Rendimiento');
   perfFolder
@@ -465,6 +485,16 @@ export function createSceneControls(
       '2.0 (Nativo)': 2.0,
     })
     .name('Escala DPR')
+    .onChange(() => terrainActions.onPerformanceChange());
+  perfFolder
+    .add(state.performance, 'renderScale', {
+      'Auto (baja si < 60 FPS)': 'auto',
+      '100 %': 1,
+      '85 %': 0.85,
+      '70 %': 0.7,
+      '50 %': 0.5,
+    })
+    .name('Resolución de render')
     .onChange(() => terrainActions.onPerformanceChange());
   perfFolder
     .add(state.performance, 'shadowsEnabled')

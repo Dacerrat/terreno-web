@@ -1,5 +1,8 @@
 import {
   Box3,
+  BufferGeometry,
+  type Camera,
+  Frustum,
   Group,
   InstancedBufferAttribute,
   InstancedMesh,
@@ -7,7 +10,8 @@ import {
   Sphere,
   Vector3,
 } from 'three';
-import { instancedBufferAttribute, uniform } from 'three/tsl';
+import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
+import { attribute, uniform } from 'three/tsl';
 import type { MeshStandardNodeMaterial } from 'three/webgpu';
 import { TERRAIN_HALF_WORLD } from '../terrain/TerrainGPU.js';
 import type { TerrainTextures } from '../terrain/terrainTextures.js';
@@ -74,10 +78,36 @@ function valueNoise2DCPU(px: number, py: number): number {
   return mix(mix(a, b, ux), mix(c, d, ux), uy);
 }
 
-interface CompactRockLayer {
+/** Camera layer for small rocks: drawn by the main camera, skipped by the water's planar reflection. */
+export const ROCK_DETAIL_LAYER = 2;
+
+// Level of detail by on-screen size (bounding radius / distance; ~935 px per unit at 1080p, 60° fov):
+// full mesh above ~70 px radius, ~30 % of the triangles above ~18 px, ~10 % below that, and small
+// non-shadow rocks are dropped entirely under ~1.5 px.
+const LOD0_RATIO = 0.075;
+const LOD1_RATIO = 0.019;
+const CULL_RATIO = 0.0016;
+const LOD_KEEP = [0.3, 0.1];
+
+/** One draw of a layer at one detail level; all levels share the layer's material. */
+interface RockLod {
   mesh: InstancedMesh;
   terrainAttr: InstancedBufferAttribute;
-  terrainArray: Float32Array;
+  seedAttr: InstancedBufferAttribute;
+}
+
+interface CompactRockLayer {
+  lods: RockLod[];
+  material: MeshStandardNodeMaterial;
+  castShadow: boolean;
+  /** Small rocks: culled per instance against the view and dropped when tiny on screen. */
+  small: boolean;
+  /** Bounding radius of the unscaled geometry. */
+  geomRadius: number;
+  // Every packed instance, kept on the CPU so it can be re-sorted into detail levels as the camera moves.
+  srcMatrix: Float32Array;
+  srcTerrain: Float32Array;
+  srcRadius: Float32Array;
   maxCount: number;
   count: number;
   bounds: Box3;
@@ -102,6 +132,13 @@ export class CliffRocksGPU {
   private readonly tmpPos = new Vector3();
   private readonly tmpScale = new Vector3();
   private readonly tmpSphere = new Sphere();
+  private readonly frustum = new Frustum();
+  private readonly projView = new Matrix4();
+  private readonly lastLodPos = new Vector3(Infinity, 0, 0);
+  private readonly lastLodDir = new Vector3();
+  private readonly tmpDir = new Vector3();
+  private lodCamera: Camera | null = null;
+  private lodDirty = true;
 
   constructor(assets: RockAssetMap, terrainTextures: TerrainTextures) {
     this.group.name = 'CliffRocksGroup';
@@ -113,38 +150,39 @@ export class CliffRocksGPU {
       castShadow: boolean,
       isBeachCobbles = false,
     ): { layer: CompactRockLayer; material: MeshStandardNodeMaterial } => {
-      const terrainArray = new Float32Array(maxCount * 4);
-      const terrainAttr = new InstancedBufferAttribute(terrainArray, 4);
+      // Per-instance terrain data and a stable seed come from geometry attributes, so every detail
+      // level (each its own InstancedMesh and buffers) can share this one material.
       const material = createCliffRockMaterial(
         assets[key],
         terrainTextures,
         this.uStrataAngleRad,
         this.uDebugRed,
         isBeachCobbles,
-        instancedBufferAttribute(terrainAttr),
+        attribute('rockTerrain', 'vec4'),
+        attribute('rockSeed', 'float'),
       );
-      const mesh = new InstancedMesh(assets[key].geometry, material, maxCount);
-      mesh.name = meshName;
-      mesh.count = 0;
-      mesh.castShadow = castShadow;
-      mesh.receiveShadow = true;
-      mesh.frustumCulled = true;
-      mesh.renderOrder = 0;
-      this.group.add(mesh);
-
+      const geometry = assets[key].geometry;
+      if (!geometry.boundingSphere) geometry.computeBoundingSphere();
       const layer: CompactRockLayer = {
-        mesh,
-        terrainAttr,
-        terrainArray,
+        lods: [],
+        material,
+        castShadow,
+        small: !castShadow,
+        geomRadius: geometry.boundingSphere!.radius,
+        srcMatrix: new Float32Array(maxCount * 16),
+        srcTerrain: new Float32Array(maxCount * 4),
+        srcRadius: new Float32Array(maxCount),
         maxCount,
         count: 0,
         bounds: new Box3(),
       };
+      this.addLod(layer, geometry, meshName);
       this.layers.push(layer);
       return { layer, material };
     };
 
     const core = createLayer('cliffBlockB', 'Instanced_ClusterCoreBoulders', MAX_CORES, true, false);
+    const layerKeys: RockAssetKey[] = ['cliffBlockB', 'talusRock', 'beachCobbles', 'angularBlock'];
     const medium = createLayer('talusRock', 'Instanced_ClusterMediumStones', MAX_MEDIUM, false, false);
     const cobbles = createLayer(
       'beachCobbles',
@@ -183,16 +221,141 @@ export class CliffRocksGPU {
       false,
     );
 
+    // The arches build their own meshes, without the per-instance attributes the layer materials read.
+    const plainMat = (key: RockAssetKey, cobbles = false) =>
+      createCliffRockMaterial(assets[key], terrainTextures, this.uStrataAngleRad, this.uDebugRed, cobbles);
     this.materials = {
       cliffSlab: archMatA,
       cliffBlockA: archMatA,
-      cliffBlockB: core.material,
+      cliffBlockB: plainMat('cliffBlockB'),
       cragRock: archMatCrag,
-      angularBlock: pebbles.material,
+      angularBlock: plainMat('angularBlock'),
       slabRock: archMatSlab,
-      talusRock: medium.material,
-      beachCobbles: cobbles.material,
+      talusRock: plainMat('talusRock'),
+      beachCobbles: plainMat('beachCobbles', true),
     };
+
+    void this.buildSimplifiedLods(
+      layerKeys.map((key, i) => ({ layer: this.layers[i], geometry: assets[key].geometry })),
+    );
+  }
+
+  /** Adds one detail level to a layer: its own InstancedMesh and per-instance buffers, shared material. */
+  private addLod(layer: CompactRockLayer, source: BufferGeometry, name: string): void {
+    const geometry = new BufferGeometry();
+    geometry.setIndex(source.getIndex());
+    for (const attrName of Object.keys(source.attributes)) {
+      geometry.setAttribute(attrName, source.getAttribute(attrName));
+    }
+    const terrainAttr = new InstancedBufferAttribute(new Float32Array(layer.maxCount * 4), 4);
+    const seedAttr = new InstancedBufferAttribute(new Float32Array(layer.maxCount), 1);
+    geometry.setAttribute('rockTerrain', terrainAttr);
+    geometry.setAttribute('rockSeed', seedAttr);
+
+    const mesh = new InstancedMesh(geometry, layer.material, layer.maxCount);
+    mesh.name = `${name}_LOD${layer.lods.length}`;
+    mesh.count = 0;
+    mesh.visible = false;
+    mesh.castShadow = layer.castShadow;
+    mesh.receiveShadow = true;
+    // Instances are culled on the CPU (updateLod), so three's whole-mesh test is not needed.
+    mesh.frustumCulled = false;
+    if (layer.small) mesh.layers.set(ROCK_DETAIL_LAYER);
+    this.group.add(mesh);
+    layer.lods.push({ mesh, terrainAttr, seedAttr });
+  }
+
+  /** Builds the reduced meshes (meshoptimizer) after startup; until then every rock uses the full mesh. */
+  private async buildSimplifiedLods(
+    entries: { layer: CompactRockLayer; geometry: BufferGeometry }[],
+  ): Promise<void> {
+    const modifier = new SimplifyModifier();
+    for (const { layer, geometry } of entries) {
+      const vertexCount = geometry.getAttribute('position').count;
+      for (const keep of LOD_KEEP) {
+        const simplified = await modifier.modify(geometry, Math.floor(vertexCount * (1 - keep)));
+        this.addLod(layer, simplified, layer.lods[0].mesh.name.replace(/_LOD0$/, ''));
+      }
+    }
+    this.lodDirty = true;
+  }
+
+  /**
+   * Sorts the packed rocks into detail levels for this camera and drops small rocks that are off-screen
+   * or under ~1.5 px. Cheap (a few thousand instances), and only redone when the camera has moved or
+   * turned enough, or the rocks were rebuilt.
+   */
+  public updateLod(camera: Camera): void {
+    this.lodCamera = camera;
+    camera.getWorldDirection(this.tmpDir);
+    const pos = camera.position;
+    if (
+      !this.lodDirty &&
+      pos.distanceToSquared(this.lastLodPos) < 1.0 &&
+      this.tmpDir.dot(this.lastLodDir) > 0.9992
+    ) {
+      return;
+    }
+    this.lodDirty = false;
+    this.lastLodPos.copy(pos);
+    this.lastLodDir.copy(this.tmpDir);
+    camera.updateMatrixWorld();
+    this.projView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.projView);
+    this.distribute(pos);
+  }
+
+  private distribute(camPos: Vector3 | null): void {
+    const sphere = this.tmpSphere;
+    for (const layer of this.layers) {
+      const lods = layer.lods;
+      const counts = new Array<number>(lods.length).fill(0);
+      for (let i = 0; i < layer.count; i++) {
+        let level = 0;
+        if (camPos) {
+          const o = i * 16;
+          const x = layer.srcMatrix[o + 12];
+          const y = layer.srcMatrix[o + 13];
+          const z = layer.srcMatrix[o + 14];
+          const r = layer.srcRadius[i];
+          const dx = x - camPos.x;
+          const dy = y - camPos.y;
+          const dz = z - camPos.z;
+          const d = Math.max(Math.sqrt(dx * dx + dy * dy + dz * dz), 1e-3);
+          const ratio = r / d;
+          if (layer.small) {
+            if (ratio < CULL_RATIO) continue;
+            // A margin of a few degrees, so small turns don't need a re-sort.
+            sphere.center.set(x, y, z);
+            sphere.radius = r + d * 0.07;
+            if (!this.frustum.intersectsSphere(sphere)) continue;
+          }
+          level = ratio > LOD0_RATIO ? 0 : ratio > LOD1_RATIO ? 1 : 2;
+          if (level >= lods.length) level = lods.length - 1;
+        }
+        const lod = lods[level];
+        const k = counts[level]++;
+        lod.mesh.instanceMatrix.array.set(layer.srcMatrix.subarray(i * 16, i * 16 + 16), k * 16);
+        (lod.terrainAttr.array as Float32Array).set(layer.srcTerrain.subarray(i * 4, i * 4 + 4), k * 4);
+        (lod.seedAttr.array as Float32Array)[k] = i;
+      }
+      for (let l = 0; l < lods.length; l++) {
+        const { mesh, terrainAttr, seedAttr } = lods[l];
+        const n = counts[l];
+        mesh.count = n;
+        mesh.visible = n > 0;
+        if (n === 0) continue;
+        mesh.instanceMatrix.clearUpdateRanges();
+        mesh.instanceMatrix.addUpdateRange(0, n * 16);
+        mesh.instanceMatrix.needsUpdate = true;
+        terrainAttr.clearUpdateRanges();
+        terrainAttr.addUpdateRange(0, n * 4);
+        terrainAttr.needsUpdate = true;
+        seedAttr.clearUpdateRanges();
+        seedAttr.addUpdateRange(0, n);
+        seedAttr.needsUpdate = true;
+      }
+    }
   }
 
   private pushInstance(
@@ -238,13 +401,14 @@ export class CliffRocksGPU {
     m[14] = pz;
     m[15] = 1;
 
-    layer.mesh.setMatrixAt(idx, this.tmpMat);
+    layer.srcMatrix.set(this.tmpMat.elements, idx * 16);
+    layer.srcRadius[idx] = layer.geomRadius * Math.max(sx, sy, sz);
 
     const tOff = idx * 4;
-    layer.terrainArray[tOff] = tnx;
-    layer.terrainArray[tOff + 1] = tny;
-    layer.terrainArray[tOff + 2] = tnz;
-    layer.terrainArray[tOff + 3] = th;
+    layer.srcTerrain[tOff] = tnx;
+    layer.srcTerrain[tOff + 1] = tny;
+    layer.srcTerrain[tOff + 2] = tnz;
+    layer.srcTerrain[tOff + 3] = th;
 
     this.tmpPos.set(px, py, pz);
     this.tmpScale.set(sx, sy, sz);
@@ -539,17 +703,10 @@ export class CliffRocksGPU {
 
     // Finalize compact instance counts, dirty flags & real frustum bounding spheres!
     let totalActive = 0;
-    for (const layer of this.layers) {
-      totalActive += layer.count;
-      layer.mesh.count = layer.count;
-      layer.mesh.visible = layer.count > 0;
-      layer.mesh.instanceMatrix.needsUpdate = true;
-      layer.terrainAttr.needsUpdate = true;
-      if (layer.count > 0) {
-        layer.bounds.getBoundingSphere(this.tmpSphere);
-        layer.mesh.boundingSphere = this.tmpSphere.clone();
-      }
-    }
+    for (const layer of this.layers) totalActive += layer.count;
+    this.lodDirty = true;
+    // Until the first updateLod (no camera yet) everything goes in at full detail.
+    if (!this.lodCamera) this.distribute(null);
     console.info(`[CliffRocks] Packed ${totalActive} active rocks (0 ghost instances)`);
   }
 
@@ -565,7 +722,10 @@ export class CliffRocksGPU {
 
   public dispose(): void {
     for (const layer of this.layers) {
-      layer.mesh.dispose();
+      for (const lod of layer.lods) {
+        lod.mesh.geometry.dispose();
+        lod.mesh.dispose();
+      }
     }
     const uniqueMats = new Set(Object.values(this.materials));
     for (const mat of uniqueMats) {

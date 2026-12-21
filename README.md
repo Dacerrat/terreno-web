@@ -22,6 +22,7 @@ Editor de costa kárstica asturiana en tiempo real, en el navegador: esculpe aca
 - **Luz y atmósfera**: sombras en cascada (nítidas de cerca, sin perder las lejanas), **visibilidad del cielo** calculada sobre el campo de distancias del terreno (cuevas, arcos y calas cerradas reciben menos luz del cielo y un poco de luz rebotada) y sombra del sol sobre el propio color del agua, **ciclo día/noche** opcional con la posición real del sol en Asturias, **niebla marina** baja sobre el agua y postproceso (oclusión ambiental GTAO, bloom, gradación de color y antialiasing SMAA), todo regulable en el panel.
 - **Roca cantábrica**: estratos con escalones y juntas, franja intermareal con algas y percebes, líquenes por encima de la zona de salpicadura y variación de color a gran escala.
 - **Lugares reales como punto de partida**: Puente del Diablo, Playa del Silencio, Poza de Gulpiyuri, Bufones de Pría y la costa de Llanes.
+- **Rendimiento**: las rocas pequeñas se dibujan con niveles de detalle según su tamaño en pantalla y se descartan fuera de la vista; la resolución de render es automática por defecto (solo baja si la escena cae de 60 FPS y vuelve a la nativa en cuanto hay margen) o fija al 100/85/70/50 % en *Cámara y Rendimiento*.
 - **Guardar y compartir**: autoguardado en el navegador, archivos `.terreno` para guardar/cargar escenas (también arrastrándolos a la página) y exportación de la malla a `.glb` para Blender u otros motores.
 
 ## Controles
@@ -41,7 +42,7 @@ Puedes abrir directamente un punto de vista con `?view=`: `diablo`, `silencio`, 
 
 Con `?hora=` eliges la hora solar (de 0 a 24) con la que arranca la escena, por ejemplo `?view=diablo&hora=7` para un contraluz de mañana. Por defecto empieza a las 16:30, con el sol a unos 28°. El ciclo día/noche arranca apagado; se activa en *Atmósfera & Cielo → Ciclo día/noche*.
 
-Otros parámetros: `?fft=0` (olas Gerstner en vez de FFT), `?spray=0` (sin salpicaduras) y `?cam=x,y,z,tx,ty,tz` (cámara exacta: posición y punto al que mira).
+Otros parámetros: `?fft=0` (olas Gerstner en vez de FFT), `?spray=0` (sin salpicaduras), `?postfx=0` (sin postproceso) y `?cam=x,y,z,tx,ty,tz` (cámara exacta: posición y punto al que mira).
 
 ## Desarrollo
 
@@ -54,6 +55,7 @@ npm run build      # compila a dist/
 Scripts de apoyo (Windows, usan Microsoft Edge en modo headless con WebGPU):
 
 - `node scripts/capture-benchmark.mjs <nombre> [puerto] [vista]`: captura un render fijo en `renders/` y mide los FPS. Con la variable `BENCH_QUERY` se añaden parámetros, por ejemplo `BENCH_QUERY="t=2.4&hora=19"` (`t` congela el tiempo de la animación en ese segundo; por defecto 4.2).
+- Perfilado: con `BENCH_QUERY="profile=1"` la captura mide además el coste real de un fotograma (renderizando seguidos, sin el límite de la pantalla). `PROFILE_FILE=scripts/profile-parts.js` apaga cada parte de la escena por turnos (agua, terreno, rocas, sombras, postproceso…) y dice cuántos ms cuesta cada una, y `PROFILE_CPU=1` lista las funciones que más tiempo de CPU gastan por fotograma.
 - `node scripts/record-demo.mjs [puerto] [carpeta]`: graba la demo animada (necesita `ffmpeg`).
 
 ### Estructura

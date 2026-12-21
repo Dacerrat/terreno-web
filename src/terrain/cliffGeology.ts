@@ -263,31 +263,31 @@ export function evaluateCliffGeology(
     mineralZone.mul(0.45).add(strataBlend.mul(0.32)).add(mineralVert.mul(0.23)),
   );
 
-  // Physically calibrated weathered Cantabrian limestone albedos (~0.12-0.24 linear; convex ridges up to ~0.32):
-  // Removing the artificial pow(0.86) lift prevents ACESFilmic + midday sun from washing rock into chalky white!
+  // Bright, warm, sun-bleached Cantabrian limestone albedos (matching real Playa de la Arnía / Silencio photography!):
+  // Sunlit cream/buff/warm light-grey limestone (~0.24-0.44 linear) instead of dark lead-grey!
   const paleLuma = dot(cliffPaleRaw, vec3(0.299, 0.587, 0.114));
-  const paleGraded = mix(vec3(paleLuma, paleLuma, paleLuma), cliffPaleRaw, 0.62).mul(
-    vec3(0.49, 0.47, 0.44),
+  const paleGraded = mix(vec3(paleLuma, paleLuma, paleLuma), cliffPaleRaw, 0.55).mul(
+    vec3(0.84, 0.79, 0.71),
   );
 
   const slateLuma = dot(cliffSlateRaw, vec3(0.299, 0.587, 0.114));
-  const slateGraded = mix(vec3(slateLuma, slateLuma, slateLuma), cliffSlateRaw, 0.55).mul(
-    vec3(0.36, 0.39, 0.43),
+  const slateGraded = mix(vec3(slateLuma, slateLuma, slateLuma), cliffSlateRaw, 0.48).mul(
+    vec3(0.62, 0.61, 0.58),
   );
 
-  const dualRockBase = mix(paleGraded, slateGraded, rockMix);
+  const dualRockBase = mix(paleGraded, slateGraded, rockMix.mul(0.75));
   const cliffLuma = mix(paleLuma, slateLuma, rockMix);
 
-  // Warm weathered buff/ochre dry limestone vs cool dark Atlantic slate-grey karst (15-25 m mineral patches)
+  // Warm weathered cream/ochre/iron-oxide limestone beds vs pale bleached bone-white karst (matching real Cantabrian flysch!)
   const wallBeddingMask = smoothstep(0.88, 0.42, surfaceNormal.y);
   const softStrata = mix(float(0.5), strataBlend, wallBeddingMask);
   const warmIvoryOchre = mix(
-    vec3(1.12, 1.04, 0.91),
-    vec3(1.15, 0.92, 0.68),
-    bandFine.mul(0.55).mul(wallBeddingMask).add(mineralVert.mul(0.35)),
+    vec3(1.18, 1.08, 0.9),
+    vec3(1.26, 0.95, 0.64),
+    bandFine.mul(0.62).mul(wallBeddingMask).add(mineralVert.mul(0.38)),
   );
-  const coolSlateGrey = mix(vec3(0.54, 0.61, 0.72), vec3(0.82, 0.86, 0.92), softStrata);
-  const mineralTint = mix(coolSlateGrey, warmIvoryOchre, warmCoolMix);
+  const coolSlateGrey = mix(vec3(0.74, 0.79, 0.86), vec3(1.02, 1.0, 0.95), softStrata);
+  const mineralTint = mix(coolSlateGrey, warmIvoryOchre, warmCoolMix.mul(0.76).add(0.22));
 
   // --- Bedding planes & joints (relief the 1.5 m voxel mesh can't hold) ---
   // Limestone beds ~3-5 m thick: each bed is a near-flat tread ending in a short steep riser, with a
@@ -308,11 +308,10 @@ export function evaluateCliffGeology(
     .add(zoneShift.mul(0.2));
   const bedCoord = bedPhase.mul(1.32);
   const bedP = fract(bedCoord);
-  const riser = smoothstep(0.8, 0.97, bedP);
+  const riser = smoothstep(0.86, 0.97, bedP);
   // d(height)/d(bedCoord): steep at the riser, slightly negative on the tread (beds dip outward).
   const riserSlope = riser.mul(float(1.0).sub(riser)).mul(4.0).mul(2.6).sub(0.18);
   const tangentBed = bedAxis.sub(surfaceNormal.mul(dot(bedAxis, surfaceNormal)));
-  const bedBump = tangentBed.mul(riserSlope.mul(-0.4)).mul(wallBeddingMask).mul(reliefFade);
   const seam = smoothstep(0.94, 0.96, bedP).mul(smoothstep(0.99, 0.975, bedP));
   // Seams come and go (marl only weathers back in places): never a continuous ring around a stack.
   // Each seam is cut into ~11 m stretches along strike, ~60 % kept, with soft ends: one cheap hash
@@ -322,6 +321,14 @@ export function evaluateCliffGeology(
   const segT = fract(segCoord);
   const segKeep = step(0.4, fract(sin(floor(segCoord).mul(12.9898).add(bedIdx.mul(78.233))).mul(43758.5453)));
   const seamPresence = segKeep.mul(smoothstep(0.0, 0.15, segT)).mul(smoothstep(1.0, 0.85, segT));
+  // Ledge relief only on true walls and only where the seam is open: on rounded stacks a continuous
+  // riser band reads as a dark ring painted around the rock.
+  const steepWall = smoothstep(0.6, 0.25, surfaceNormal.y);
+  const bedBump = tangentBed
+    .mul(riserSlope.mul(-0.22))
+    .mul(mix(float(0.25), float(1.0), seamPresence))
+    .mul(steepWall)
+    .mul(reliefFade);
   const seamDark = seam.mul(seamPresence).mul(wallBeddingMask).mul(steepMaskForJoints(surfaceNormal.y)).mul(seamFade);
 
   // Vertical joints (diaclasas) ~6-9 m apart along strike, broken up so they don't run forever.
@@ -339,7 +346,45 @@ export function evaluateCliffGeology(
     .mul(steepMaskForJoints(surfaceNormal.y))
     .mul(reliefFade);
 
-  const strataBump = bedBump.add(jointBump);
+  // --- Organic Top-Surface Karst Fracture Relief (normal.y > 0.42, y > 3.5 m) ---
+  // Pure domain-warped organic ridged noise (ZERO fract() / orthogonal tile grids!)
+  // Computes finite-difference gradient of organic broken limestone cracks for natural 3D relief!
+  const topKarstMask = smoothstep(0.42, 0.78, surfaceNormal.y)
+    .mul(smoothstep(3.5, 8.5, wPos.y))
+    .mul(reliefFade);
+
+  // Strong multi-scale domain warp so fractures meander organically like real weathered karst rock
+  const wA = valueNoise2D(wPos.xz.mul(0.11).add(vec2(5.4, 11.2))).sub(0.5).mul(5.2);
+  const wB = valueNoise2D(wPos.xz.mul(0.13).add(vec2(19.7, 3.1))).sub(0.5).mul(5.2);
+  const wFineA = valueNoise2D(wPos.xz.mul(0.42).add(vec2(8.3, 14.9))).sub(0.5).mul(1.3);
+  const wFineB = valueNoise2D(wPos.xz.mul(0.47).add(vec2(23.6, 6.2))).sub(0.5).mul(1.3);
+
+  const karstP = wPos.xz.add(vec2(wA, wB)).add(vec2(wFineA, wFineB));
+  // Non-orthogonal rotated coordinates for 2 organic ridged fracture octaves
+  const kCoord1 = vec2(karstP.x.mul(0.28).add(karstP.y.mul(0.14)), karstP.y.mul(0.31).sub(karstP.x.mul(0.12)));
+  const kCoord2 = vec2(karstP.x.mul(0.68).sub(karstP.y.mul(0.38)), karstP.y.mul(0.62).add(karstP.x.mul(0.41)));
+
+  const nK1 = valueNoise2D(kCoord1);
+  const nK2 = valueNoise2D(kCoord2);
+  // Sharp meandering crevices where noise crosses 0.5 -> pow(1 - |2n-1|, 5)
+  const ridge1 = pow(float(1.0).sub(abs(nK1.mul(2.0).sub(1.0))), 5.0);
+  const ridge2 = pow(float(1.0).sub(abs(nK2.mul(2.0).sub(1.0))), 4.0);
+  const karstOrganicCrack = clamp(ridge1.mul(0.75).add(ridge2.mul(0.48)), 0.0, 1.0).mul(topKarstMask);
+
+  // Organic 2-tap directional height gradient + crisp fine rock micro-bump on top & shoulder limestone!
+  const eps = float(0.2);
+  const nK1X = valueNoise2D(kCoord1.add(vec2(eps, 0.0)));
+  const nK1Z = valueNoise2D(kCoord1.add(vec2(0.0, eps)));
+  const nK2X = valueNoise2D(kCoord2.add(vec2(eps.mul(1.5), 0.0)));
+  const nK2Z = valueNoise2D(kCoord2.add(vec2(0.0, eps.mul(1.5))));
+  const hCenter = nK1.mul(0.58).add(nK2.mul(0.42)).sub(karstOrganicCrack.mul(0.55));
+  const hDx = nK1X.mul(0.58).add(nK2X.mul(0.42)).sub(hCenter);
+  const hDz = nK1Z.mul(0.58).add(nK2Z.mul(0.42)).sub(hCenter);
+
+  const topOrganicBump = vec3(hDx.mul(-3.4), float(0.0), hDz.mul(-3.4)).mul(topKarstMask);
+
+  // Stronger sub-vertical flysch bedding bump on steep walls for sharp Cantabrian slab shadows!
+  const strataBump = bedBump.mul(1.55).add(jointBump.mul(1.45)).add(topOrganicBump);
 
   // World-space vertical rainwater / cyanobacteria runoff streaks (escorrentías oscuras)
   // Strongly stretched along Y, concentrated in recessed fissures & below ledges/overhangs!
@@ -405,22 +450,31 @@ export function evaluateCliffGeology(
     .mul(float(1.0).sub(convexEdge.mul(0.8)));
   rockAlbedo = mix(rockAlbedo, vec3(0.21, 0.29, 0.14), olivePocket.mul(0.58));
 
-  const sunLichenNoise = valueNoise2D(wPos.xz.mul(0.19).add(vec2(4.3, wPos.y.mul(0.13))));
-  const sunLichen = smoothstep(0.68, 0.88, sunLichenNoise)
-    .mul(smoothstep(9.0, 18.0, wPos.y))
-    .mul(steepMask);
-  rockAlbedo = mix(rockAlbedo, vec3(0.84, 0.8, 0.66), sunLichen.mul(0.2));
+  // Crisp high-frequency coastal crustose lichen (replaces old soft yellow polka-dots!):
+  // Fine dry chalky-grey lichen flecks on sunlit upper limestone ridges + subtle fine ochre crust near salt-spray!
+  const lichenMacro = valueNoise2D(wPos.xz.mul(0.22).add(vec2(4.3, wPos.y.mul(0.18))));
+  const lichenFine = valueNoise2D(wPos.xz.mul(1.45).add(vec2(wPos.y.mul(1.15), 11.7)));
+  const lichenSpeck = valueNoise2D(wPos.xz.mul(3.8).add(vec2(19.3, wPos.y.mul(2.9))));
+  const fineCrustLichen = smoothstep(0.62, 0.84, lichenMacro.mul(0.42).add(lichenFine.mul(0.36)).add(lichenSpeck.mul(0.22)))
+    .mul(smoothstep(8.0, 16.0, wPos.y))
+    .mul(smoothstep(0.25, 0.72, surfaceNormal.y));
+  rockAlbedo = mix(rockAlbedo, vec3(0.34, 0.35, 0.31), fineCrustLichen.mul(0.32));
 
-  // Undercut bedding seams & open joints read as dark lines.
-  rockAlbedo = rockAlbedo.mul(float(1.0).sub(seamDark.mul(0.28)).sub(jointMask.mul(0.3)));
+  // Richer micro-crevice darkening & bone-white bleached limestone ridges (kills uniform "wet cement" look!)
+  const karstCrackColor = vec3(0.032, 0.03, 0.025);
+  rockAlbedo = mix(rockAlbedo, karstCrackColor, karstOrganicCrack.mul(0.82));
+  rockAlbedo = rockAlbedo.mul(mix(float(0.88), float(1.18), smoothstep(0.22, 0.78, nK1).mul(topKarstMask)));
+
+  // Undercut bedding seams & open joints read as crisp dark fractures.
+  rockAlbedo = rockAlbedo.mul(float(1.0).sub(seamDark.mul(0.42)).sub(jointMask.mul(0.42)));
   // Tread tops of each bed weather paler than the risers.
   rockAlbedo = rockAlbedo.mul(mix(float(1.0), float(1.08), smoothstep(0.1, 0.6, bedP).mul(wallBeddingMask).mul(seamFade)));
 
-  // Physical limestone roughness: 0.88-0.95 on dry bleached rock/ridges vs 0.55-0.70 on dark damp streaks/slate/crevices
-  const dryWashedRough = mix(float(0.66), float(0.92), warmCoolMix);
-  const ridgeDryRough = mix(dryWashedRough, float(0.95), convexEdge.mul(0.7));
-  const dampFactor = clamp(streakMask.mul(0.75).add(concaveCrevice.mul(0.55)), 0.0, 1.0);
-  const roughTarget = clamp(mix(ridgeDryRough, float(0.56), dampFactor), 0.54, 0.96);
+  // Completely matte dry coastal limestone (0.88-0.98) -> kills any rubbery/plastic rock sheen!
+  const dryWashedRough = mix(float(0.84), float(0.96), warmCoolMix);
+  const ridgeDryRough = mix(dryWashedRough, float(0.98), convexEdge.mul(0.7));
+  const dampFactor = clamp(streakMask.mul(0.55).add(concaveCrevice.mul(0.4)).add(karstOrganicCrack.mul(0.25)), 0.0, 1.0);
+  const roughTarget = clamp(mix(ridgeDryRough, float(0.72), dampFactor), 0.72, 0.98);
 
   const roughOffset = streakMask.mul(-0.18).add(convexEdge.mul(0.08));
 
@@ -485,24 +539,29 @@ export function evaluateCoastalSurfaceBlend(
   const microTuft = valueNoise2D(wPos.xz.mul(2.15).add(vec2(4.7, 15.3)));
   const dryPatch = valueNoise2D(vec2(wx, wz).mul(0.095).add(vec2(31.2, 8.4)));
 
-  const darkGorse = grassRaw.mul(vec3(0.09, 0.21, 0.045));
-  const asturianPasture = grassRaw.mul(vec3(0.18, 0.39, 0.065));
-  const coastalSedge = grassRaw.mul(vec3(0.16, 0.28, 0.06));
-  const dryHeather = grassRaw.mul(vec3(0.26, 0.16, 0.065));
+  // Synchronized 1:1 with 3D PBR Cantabrian vegetation palette (rich Atlantic green + dark gorse/heather colonies
+  // so 3D grass & shrubs fade invisibly into distant island hilltops > 250 m!)
+  const darkGorse = grassRaw.mul(vec3(0.075, 0.145, 0.036));
+  const asturianPasture = grassRaw.mul(vec3(0.14, 0.27, 0.052));
+  const coastalSedge = grassRaw.mul(vec3(0.135, 0.22, 0.048));
+  const dryHeather = grassRaw.mul(vec3(0.21, 0.135, 0.058));
 
   const lushMix = mix(coastalSedge, asturianPasture, smoothstep(0.26, 0.78, meadowMacro));
   let grassAlbedo = mix(darkGorse, lushMix, smoothstep(0.22, 0.78, clumpMacro));
-  grassAlbedo = mix(grassAlbedo, dryHeather, smoothstep(0.52, 0.88, dryPatch).mul(0.58));
+  grassAlbedo = mix(grassAlbedo, dryHeather, smoothstep(0.48, 0.86, dryPatch).mul(0.55));
+  // Subtle macro-matorral texture variation so distant hilltops read as rich coastal scrub, not flat paint
+  const scrubPatch = smoothstep(0.58, 0.82, clumpMacro.mul(0.6).add(clumpMid.mul(0.4)));
+  grassAlbedo = mix(grassAlbedo, darkGorse.mul(0.75), scrubPatch.mul(0.38));
   grassAlbedo = grassAlbedo.mul(
-    mix(0.62, 1.2, clumpMid.mul(0.42).add(clumpTuft.mul(0.36)).add(microTuft.mul(0.22))),
+    mix(0.64, 1.18, clumpMid.mul(0.42).add(clumpTuft.mul(0.36)).add(microTuft.mul(0.22))),
   );
 
-  // 2. Physically calibrated Cantabrian beach sand (~0.16-0.25 linear dry -> natural sunlit golden-buff, ZERO washout!):
+  // 2. Luminous sunlit Cantabrian beach sand/gravel (bright warm pale-beige in sun -> crisp contrast vs dark wet swash!)
   const sandMacroA = valueNoise2D(wPos.xz.mul(0.048).add(vec2(7.3, 14.1))); // ~21 m patches
   const sandMacroB = valueNoise2D(wPos.xz.mul(0.11).add(vec2(21.4, 3.8))); // ~9 m patches
   const sandGrit = valueNoise2D(wPos.xz.mul(0.75).add(vec2(4.2, 9.7)));
-  const warmDryTone = vec3(0.62, 0.54, 0.42);
-  const coolDampTone = vec3(0.49, 0.44, 0.35);
+  const warmDryTone = vec3(1.12, 1.04, 0.92);
+  const coolDampTone = vec3(0.86, 0.81, 0.73);
   const sandBaseColor = sandRaw
     .mul(mix(coolDampTone, warmDryTone, smoothstep(0.22, 0.78, sandMacroA.mul(0.65).add(sandMacroB.mul(0.35)))))
     .mul(mix(0.9, 1.09, sandGrit));
@@ -547,8 +606,8 @@ export function evaluateCoastalSurfaceBlend(
   const raggedEdge = clumpMid.sub(0.5).mul(0.16).add(hiFreqBreak);
   const highElevation = smoothstep(7.5, 13.5, wPos.y);
 
-  // Strict geometric slope gate (normal.y > 0.76-0.88) + SDF AO gate (crevices & mid-wall ledges stay 100% stone!)
-  const strictSlopeGate = smoothstep(0.75, 0.87, surfaceNormalY.add(hiFreqBreak.mul(0.32)));
+  // Slightly more natural Asturian hillside coverage (grass hugs moderate ~35° slopes while steep walls stay 100% stone!)
+  const strictSlopeGate = smoothstep(0.72, 0.85, surfaceNormalY.add(hiFreqBreak.mul(0.32)));
   const aoGrassGate = smoothstep(0.46, 0.82, aoVal);
 
   // Modulated rim exposure: ~50% of cliff rim exposes bare white limestone while ~50% lets grass approach the lip
@@ -712,7 +771,7 @@ export function applyIntertidalZone(
   // Smooth low-frequency noise shapes broad organic swash tongues along the beach
   const tongueNoiseA = valueNoise2D(wPos.xz.mul(0.055).add(vec2(2.4, 8.9)));
   const tongueNoiseB = valueNoise2D(wPos.xz.mul(0.16).add(vec2(14.1, 3.7)));
-  const maxTongueY = mix(float(0.62), float(1.18), tongueNoiseA.mul(0.7).add(tongueNoiseB.mul(0.3)));
+  const maxTongueY = mix(float(0.88), float(1.58), tongueNoiseA.mul(0.7).add(tongueNoiseB.mul(0.3)));
 
   // Smooth asymmetric swash cycle (~5.2 s): energetic surge up (0 -> 0.38), graceful glossy sheet retreat (0.38 -> 1.0)
   const cyclePhase = fract(shoreTime.mul(0.19).add(tongueNoiseA.mul(0.24)).add(tongueNoiseB.mul(0.08)));
@@ -879,10 +938,10 @@ export function applyIntertidalZone(
     .mul(0.55);
   const lichenOrange = mix(vec3(0.3, 0.22, 0.07), vec3(0.36, 0.3, 0.12), lichenN2);
 
-  // Sand darkening by moisture zone: -48% soaked mirror-wet swash, -22% intermediate damp, 0% upper dry
+  // Sand darkening by moisture zone: -52% soaked mirror-wet swash, -28% intermediate damp, 0% upper dry
   const sandMoistureDarken = float(1.0)
-    .sub(freshWetStrength.mul(0.48))
-    .sub(dampZoneMask.mul(0.22));
+    .sub(freshWetStrength.mul(0.52))
+    .sub(dampZoneMask.mul(0.28));
   // Subtle Atlantic shallow-water tint across the continuous thin swash water sheet
   const swashWaterTint = mix(vec3(1.0, 1.0, 1.0), vec3(0.76, 0.89, 0.94), inSwashSheet.mul(0.36));
 

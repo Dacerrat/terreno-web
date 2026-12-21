@@ -64,5 +64,32 @@ export function applyGrassBenchmarkCamera(
     view.target.set(-106, 16, -124);
     return true;
   }
+  if (benchmarkParam === 'vegtop') {
+    // Near-vertical top-down inspection (~14 m above meadow + shrub + rock boundary)
+    const sample = grass.getDensestMeadowSample() ?? new Vector3(135, 32, 115);
+    const groundY = karstWorld.evalTrueGroundHeight(sample.x, sample.z, notchDepth);
+    view.pos.set(sample.x + 1.8, Math.max(groundY, sample.y) + 14.5, sample.z - 2.2);
+    view.target.set(sample.x, Math.max(groundY, sample.y), sample.z);
+    return true;
+  }
+  if (benchmarkParam === 'vegmacro') {
+    // Ultra-close ground macro (~0.85 m above soil) inspecting blades, clover carpet, ferns & ground seam
+    const sample = grass.getDensestMeadowSample() ?? new Vector3(135, 32, 115);
+    const camX = sample.x + 2.4;
+    const camZ = sample.z - 1.8;
+    const camGroundY = karstWorld.evalTrueGroundHeight(camX, camZ, notchDepth);
+    view.pos.set(camX, Math.max(camGroundY, sample.y) + 0.85, camZ);
+    view.target.set(sample.x - 1.2, sample.y + 0.12, sample.z + 0.9);
+    return true;
+  }
+  if (benchmarkParam === 'vegshrub') {
+    // Mid-close oblique view over mixed meadow, gorse/heather thickets, ferns & cliff rock border
+    const gx = -102;
+    const gz = -48;
+    const gy = karstWorld.evalTrueGroundHeight(gx, gz, notchDepth);
+    view.pos.set(gx, Math.max(gy, 22) + 5.5, gz);
+    view.target.set(-124, Math.max(gy, 22) - 2.5, -72);
+    return true;
+  }
   return false;
 }

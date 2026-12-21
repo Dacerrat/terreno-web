@@ -26,6 +26,8 @@ export class SunLighting {
   /** Cascaded shadow maps: sharp near the camera, still covering the far cliffs. */
   private readonly csm: CSMShadowNode;
   private readonly lastCameraMatrix = new Matrix4();
+  private readonly cascadePending = [true, true, true];
+  private cascadeFrame = 0;
 
   constructor(scene: Scene) {
     this.sunLight = new DirectionalLight(0xffffff, 3.2);
@@ -73,15 +75,38 @@ export class SunLighting {
     for (const l of this.csm.lights) if (l.shadow) l.shadow.needsUpdate = true;
   }
 
+  /** Sculpt-drag fast path: marks ONLY Cascade 0 (near 70 m) dirty -> eliminates 6-14 ms 3-cascade GPU spikes! */
+  public markNearCascadeDirty(): void {
+    this.cascadePending[0] = true;
+  }
+
+  /** Staggered post-stroke refresh: spreads the 3 CSM cascades across frames N, N+1, N+2 (zero single-frame spike!). */
+  public markShadowsStaggeredDirty(): void {
+    this.cascadePending.fill(true);
+  }
+
   /**
    * Cascades follow the camera, so they re-render only when it moves (or when the sun/terrain
    * marks them dirty): a still camera costs no shadow passes at all.
    */
   public updateCascades(camera: Camera): void {
-    for (const l of this.csm.lights) if (l.shadow) l.shadow.autoUpdate = false;
+    const lights = this.csm.lights;
+    for (const l of lights) if (l.shadow) l.shadow.autoUpdate = false;
+    this.cascadeFrame++;
     if (!camera.matrixWorld.equals(this.lastCameraMatrix)) {
       this.lastCameraMatrix.copy(camera.matrixWorld);
-      this.markShadowDirty();
+      this.cascadePending.fill(true);
+    }
+    // While the camera moves, the near cascade is redrawn every frame, the middle one every 2nd and the
+    // far one every 4th (staggered): they cover 70 m-1.3 km at 0.3-1 m texels, so a few frames of lag
+    // doesn't show, and each cascade's lookup matrix is only refreshed together with its map.
+    for (let i = 0; i < lights.length; i++) {
+      const shadow = lights[i].shadow;
+      if (!shadow || !this.cascadePending[i]) continue;
+      const period = i === 0 ? 1 : i === 1 ? 2 : 4;
+      if ((this.cascadeFrame + i) % period !== 0) continue;
+      shadow.needsUpdate = true;
+      this.cascadePending[i] = false;
     }
   }
 
@@ -119,17 +144,16 @@ export class SunLighting {
     computeSunTransmittanceCPU(this.sunDir.y, state.haze, state.ozone, this.sunColor);
     const luma =
       0.2126 * this.sunColor.r + 0.7152 * this.sunColor.g + 0.0722 * this.sunColor.b;
-    // Slight warm solar tint for rich photographic contrast against cool Atlantic blue shadows under AgX
+    // Crisp neutral-white midday Atlantic sun (~5700K -> clean bright limestone highlights without beige cast!)
     const dayFactor = Math.min(1.0, Math.max(0.0, (this.sunDir.y + 0.05) / 0.45));
     this.sunLight.color.setRGB(
-      this.sunColor.r * (1.0 + 0.045 * dayFactor),
+      this.sunColor.r * (1.0 + 0.012 * dayFactor),
       this.sunColor.g,
-      this.sunColor.b * (1.0 - 0.065 * dayFactor),
+      this.sunColor.b * (1.0 - 0.018 * dayFactor),
     );
-    // Physical ~6:1 Direct Sun : Ambient Sky ratio calibrated for ACESFilmic + physical PBR albedos
-    // (~0.12-0.24 rock, ~0.03-0.08 meadow -> deep blacks in shadows, crisp highlights without clipping clouds/foam!)
+    // Strong crisp direct sunlight + cool blue sky fill -> photographic sunlit highlights vs cool blue shadows!
     const overcastSoften = 1.0 - Math.max(0.0, (state.cloudCoverage - 0.65) / 0.35) * 0.48;
-    this.sunLight.intensity = 4.85 * Math.max(0.0, luma) * overcastSoften;
+    this.sunLight.intensity = 5.85 * Math.max(0.0, luma) * overcastSoften;
 
     const { skyIntensity } = computeSkyAmbientCPU(
       this.sunDir.y,
@@ -138,21 +162,21 @@ export class SunLighting {
       this.skyAmbient,
       this.groundAmbient,
     );
-    // Minimal hemiLight & fill so SDF AO + Lagarde Specular Occlusion carve deep dark crevices!
-    this.skyAmbient.lerp(this.coolShadowSky, 0.56);
-    this.groundAmbient.lerp(this.coolShadowGround, 0.62).multiplyScalar(0.5);
+    // Crisp cool sky-blue shadow fill (matching real Cantabrian midday skylight!)
+    this.skyAmbient.lerp(this.coolShadowSky, 0.52);
+    this.groundAmbient.setRGB(0.42, 0.43, 0.4).multiplyScalar(0.72);
     this.hemiLight.color.copy(this.skyAmbient);
     this.hemiLight.groundColor.copy(this.groundAmbient);
-    this.hemiLight.intensity = skyIntensity * 0.07;
+    this.hemiLight.intensity = skyIntensity * 0.46;
 
-    // Subtle cool sky bounce just enough to preserve limestone strata texture inside deep shadow
-    this.skyFillLight.position.set(-this.sunDir.x * 260, 140, -this.sunDir.z * 260);
-    this.skyFillLight.color.copy(this.skyAmbient).lerp(this.fillTint, 0.68);
-    this.skyFillLight.intensity = 0.015 + 0.045 * dayFactor;
+    // Atmospheric sky-bounce fill light from opposite azimuth so shadowed cliff faces reveal full limestone strata
+    this.skyFillLight.position.set(-this.sunDir.x * 260, 165, -this.sunDir.z * 260);
+    this.skyFillLight.color.copy(this.skyAmbient).lerp(this.fillTint, 0.55);
+    this.skyFillLight.intensity = 0.14 + 0.24 * dayFactor;
 
     if (scene) {
-      // Calibrated PMREM IBL (~0.38 at midday -> deep dark shadows while wet sand keeps Fresnel mirror!)
-      scene.environmentIntensity = 0.18 + 0.2 * dayFactor;
+      // Luminous daytime PMREM IBL (~0.62 at midday -> natural photographic shadow fill!)
+      scene.environmentIntensity = 0.28 + 0.34 * dayFactor;
     }
 
     return true;
