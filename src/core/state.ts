@@ -31,7 +31,9 @@ export type BrushTool =
   | 'smooth'
   | 'arch'
   | 'spire'
-  | 'overhang';
+  | 'overhang'
+  | 'formation';
+export type FormationKind = 'arch' | 'spire' | 'blowhole' | 'islet' | 'grotto';
 export type TerrainMode = 'sdf' | 'heightmap';
 export type OverhangMode = 'push' | 'carve';
 export type CameraControlMode = 'wasd' | 'orbit';
@@ -58,13 +60,20 @@ export const TERRAIN_MODE_LABELS: Record<string, TerrainMode> = {
 };
 
 export const BRUSH_TOOL_LABELS: Record<string, BrushTool> = {
-  '1 · Acantilado (Shift: Hundir)': 'strata',
-  '2 · Cala / Playa (Shift: Subir)': 'carve',
-  '3 · Suavizar (Shift: Aplanar)': 'smooth',
-  '4 · Erosión Térmica': 'erode',
-  '5 · Arco de Piedra (2 clics)': 'arch',
-  '6 · Farallón / Aguja (1 clic)': 'spire',
-  '7 · Cueva / Voladizo (Shift)': 'overhang',
+  '1 · Alzar (Dar masa · Shift: Excavar)': 'strata',
+  '2 · Excavar (Quitar masa · Shift: Alzar)': 'carve',
+  '3 · Suavizar (Multi-radio)': 'smooth',
+  '4 · Aplanar (Shift: Nivel playa)': 'flatten',
+  '5 · Cuevas / Salientes 3D (Shift)': 'overhang',
+  '6 · Formaciones (Arco, Farallón...)': 'formation',
+};
+
+export const FORMATION_KIND_LABELS: Record<string, FormationKind> = {
+  'Arco de Piedra (2 clics)': 'arch',
+  'Farallón Procedural (1 clic)': 'spire',
+  'Bufón / Sima (1 clic)': 'blowhole',
+  'Islote Costero (1 clic)': 'islet',
+  'Gruta Marina (1 clic)': 'grotto',
 };
 
 export interface TerrainBrushState {
@@ -72,6 +81,7 @@ export interface TerrainBrushState {
   sdfFracture: number;
   sdfNotchDepth: number;
   tool: BrushTool;
+  formationKind: FormationKind;
   radius: number;
   strength: number;
   strataAngleDeg: number;
@@ -232,6 +242,7 @@ export function createInitialState(): AtmosphereState {
       sdfFracture: 1.0,
       sdfNotchDepth: 1.1,
       tool: 'strata',
+      formationKind: 'arch',
       radius: 32,
       strength: 0.9,
       strataAngleDeg: 68,

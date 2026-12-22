@@ -71,6 +71,13 @@ export interface KarstFinModifier {
   sby: number;
   sbz: number;
   sRad: number;
+  // Procedural variation (optional for backwards compatibility with presets & saved scenes!)
+  seed?: number;
+  archetype?: number; // 0 = sharp needle, 1 = stepped pillar, 2 = twin spire, 3 = wide leaning blade
+  taperX?: number;
+  taperZ?: number;
+  slantSign?: number;
+  twist?: number;
   minX: number;
   maxX: number;
   minZ: number;

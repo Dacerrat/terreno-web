@@ -770,11 +770,16 @@ export class KarstSDFWorld {
     const cs = Math.cos(strataAngleRad);
     const sn = Math.sin(strataAngleRad);
     const centerBaseH = tool === 'strata' ? this.sampleBaseHeight2D(px, pz) : 0.0;
+    const smoothStep = tool === 'smooth' ? Math.max(1, Math.min(7, Math.round(radius / 11))) : 1;
     const needsReadCopy = tool === 'erode' || tool === 'smooth';
     if (needsReadCopy) {
-      for (let iz = minIz - 1; iz <= maxIz + 1; iz++) {
+      const copyMinZ = Math.max(0, minIz - smoothStep);
+      const copyMaxZ = Math.min(SDF_HMAP_RES - 1, maxIz + smoothStep);
+      const copyMinX = Math.max(0, minIx - smoothStep);
+      const copyMaxX = Math.min(SDF_HMAP_RES - 1, maxIx + smoothStep);
+      for (let iz = copyMinZ; iz <= copyMaxZ; iz++) {
         const row = iz * SDF_HMAP_RES;
-        for (let ix = minIx - 1; ix <= maxIx + 1; ix++) {
+        for (let ix = copyMinX; ix <= copyMaxX; ix++) {
           this.hmapTemp[row + ix] = this.hmap[row + ix];
         }
       }
@@ -857,16 +862,35 @@ export class KarstSDFWorld {
           const delta = coveCut * dtRate * 32.0 * wallDetail * floorBrake;
           this.hmap[idx] = Math.max(hC - delta, SDF_MIN_Y - 5.0);
         } else if (tool === 'flatten') {
-          const rate = clamp(falloff * dtRate * 4.2, 0.0, 0.65);
+          // Decisive flat-top plateau / beach leveler: inner 65% converges rapidly to flattenTargetY,
+          // outer 35% blends smoothly so beaches & flat clifftop plateaus form cleanly in 1-2 seconds!
+          const innerPlate = smoothstep(1.0, 0.34, dist / Math.max(radius, 0.001));
+          const rate = clamp(innerPlate * dtRate * 9.5, 0.0, 0.86);
           this.hmap[idx] = mix(hC, flattenTargetY, rate);
         } else if (tool === 'smooth') {
-          const avg =
-            (this.hmapTemp[idx - 1] +
-              this.hmapTemp[idx + 1] +
-              this.hmapTemp[idx - SDF_HMAP_RES] +
-              this.hmapTemp[idx + SDF_HMAP_RES]) *
-            0.25;
-          this.hmap[idx] = mix(hC, avg, clamp(falloff * dtRate * 4.5, 0.0, 0.55));
+          // Multi-radius 9-tap Gaussian/ring blur scaled to brush radius (melts 10-30 m ridges fast!)
+          const s1 = smoothStep;
+          const s2 = Math.max(1, smoothStep >> 1);
+          const xL1 = Math.max(0, ix - s1);
+          const xR1 = Math.min(SDF_HMAP_RES - 1, ix + s1);
+          const zD1 = Math.max(0, iz - s1) * SDF_HMAP_RES;
+          const zU1 = Math.min(SDF_HMAP_RES - 1, iz + s1) * SDF_HMAP_RES;
+          const xL2 = Math.max(0, ix - s2);
+          const xR2 = Math.min(SDF_HMAP_RES - 1, ix + s2);
+          const zD2 = Math.max(0, iz - s2) * SDF_HMAP_RES;
+          const zU2 = Math.min(SDF_HMAP_RES - 1, iz + s2) * SDF_HMAP_RES;
+          const avgRing =
+            (this.hmapTemp[row + xL1] +
+              this.hmapTemp[row + xR1] +
+              this.hmapTemp[zD1 + ix] +
+              this.hmapTemp[zU1 + ix] +
+              this.hmapTemp[zD2 + xL2] +
+              this.hmapTemp[zD2 + xR2] +
+              this.hmapTemp[zU2 + xL2] +
+              this.hmapTemp[zU2 + xR2]) *
+            0.125;
+          const rate = clamp(falloff * dtRate * 11.5, 0.0, 0.85);
+          this.hmap[idx] = mix(hC, avgRing, rate);
         } else if (tool === 'erode') {
           const hL = this.hmapTemp[idx - 1];
           const hR = this.hmapTemp[idx + 1];
@@ -1056,6 +1080,136 @@ export class KarstSDFWorld {
     this.revision++;
     this.modifiers.push(mod);
     return { minX: mod.minX, maxX: mod.maxX, minZ: mod.minZ, maxZ: mod.maxZ };
+  }
+
+  /**
+   * Formation — Bufón / Sima Costera (1-click):
+   * Carves a dramatic jagged karst sinkhole/blowhole funnel plunging down to sea level (-2.4 m).
+   */
+  public placeBlowholeFormation(px: number, pz: number, radius: number): DirtyBoundsXZ {
+    this.revision++;
+    const r = clamp(radius * 0.72, 9.0, 42.0);
+    const step = SDF_WORLD_XZ / (SDF_HMAP_RES - 1);
+    const minIx = Math.max(1, Math.floor(((px - r * 1.4 + SDF_HALF_XZ) / SDF_WORLD_XZ) * (SDF_HMAP_RES - 1)));
+    const maxIx = Math.min(SDF_HMAP_RES - 2, Math.ceil(((px + r * 1.4 + SDF_HALF_XZ) / SDF_WORLD_XZ) * (SDF_HMAP_RES - 1)));
+    const minIz = Math.max(1, Math.floor(((pz - r * 1.4 + SDF_HALF_XZ) / SDF_WORLD_XZ) * (SDF_HMAP_RES - 1)));
+    const maxIz = Math.min(SDF_HMAP_RES - 2, Math.ceil(((pz + r * 1.4 + SDF_HALF_XZ) / SDF_WORLD_XZ) * (SDF_HMAP_RES - 1)));
+    const seed = Math.random() * 40.0;
+
+    for (let iz = minIz; iz <= maxIz; iz++) {
+      const z = -SDF_HALF_XZ + iz * step;
+      const dz = z - pz;
+      const row = iz * SDF_HMAP_RES;
+      for (let ix = minIx; ix <= maxIx; ix++) {
+        const x = -SDF_HALF_XZ + ix * step;
+        const dx = x - px;
+        const dist = Math.sqrt(dx * dx + dz * dz);
+        const warp = (fbm2D3(x * 0.08 + seed, z * 0.08 + seed * 1.7) - 0.5) * 0.42;
+        const rn = dist / r + warp;
+        if (rn >= 1.15) continue;
+        const idx = row + ix;
+        const shaft = smoothstep(1.05, 0.35, rn);
+        const targetY = mix(this.hmap[idx], -2.4, shaft);
+        this.hmap[idx] = Math.min(this.hmap[idx], targetY);
+      }
+    }
+    const pad = r * 1.4 + 4.0;
+    return { minX: px - pad, maxX: px + pad, minZ: pz - pad, maxZ: pz + pad };
+  }
+
+  /**
+   * Formation — Islote Costero (1-click):
+   * Raises an organic abrasion-reef base + a unique rocky crag fin rising from sea or coast.
+   */
+  public placeIsletFormation(px: number, pz: number, radius: number, strataAngleRad: number): DirtyBoundsXZ {
+    this.revision++;
+    const r = clamp(radius * 0.95, 14.0, 56.0);
+    const step = SDF_WORLD_XZ / (SDF_HMAP_RES - 1);
+    const minIx = Math.max(1, Math.floor(((px - r * 1.35 + SDF_HALF_XZ) / SDF_WORLD_XZ) * (SDF_HMAP_RES - 1)));
+    const maxIx = Math.min(SDF_HMAP_RES - 2, Math.ceil(((px + r * 1.35 + SDF_HALF_XZ) / SDF_WORLD_XZ) * (SDF_HMAP_RES - 1)));
+    const minIz = Math.max(1, Math.floor(((pz - r * 1.35 + SDF_HALF_XZ) / SDF_WORLD_XZ) * (SDF_HMAP_RES - 1)));
+    const maxIz = Math.min(SDF_HMAP_RES - 2, Math.ceil(((pz + r * 1.35 + SDF_HALF_XZ) / SDF_WORLD_XZ) * (SDF_HMAP_RES - 1)));
+    const seed = Math.random() * 50.0;
+    const peakH = clamp(r * 0.42 + Math.random() * 8.0, 8.0, 26.0);
+
+    for (let iz = minIz; iz <= maxIz; iz++) {
+      const z = -SDF_HALF_XZ + iz * step;
+      const dz = z - pz;
+      const row = iz * SDF_HMAP_RES;
+      for (let ix = minIx; ix <= maxIx; ix++) {
+        const x = -SDF_HALF_XZ + ix * step;
+        const dx = x - px;
+        const dist = Math.sqrt(dx * dx + dz * dz);
+        const n1 = fbm2D3(x * 0.055 + seed, z * 0.055 + seed * 1.3) - 0.5;
+        const crag = ridged2D3(x * 0.09 + seed * 0.7, z * 0.09 + seed * 2.1);
+        const rn = dist / r + n1 * 0.55;
+        if (rn >= 1.15) continue;
+        const reefBase = smoothstep(1.12, 0.58, rn) * (1.6 + crag * 2.4);
+        const crown = smoothstep(0.72, 0.12, rn) * peakH * (0.65 + crag * 0.55);
+        const idx = row + ix;
+        this.hmap[idx] = Math.max(this.hmap[idx], reefBase + crown);
+      }
+    }
+
+    const localStrike = evalLocalTectonicStrike(px, pz, strataAngleRad);
+    const localDip = evalLocalTectonicDip(px, pz);
+    const offAng = Math.random() * Math.PI * 2;
+    const offR = r * 0.25;
+    const fin = createSpireModifier(
+      px + Math.cos(offAng) * offR,
+      2.0,
+      pz + Math.sin(offAng) * offR,
+      localStrike - Math.PI * 0.5 + (Math.random() - 0.5) * 0.6,
+      peakH * 1.15,
+      clamp(r * 0.34, 5.5, 14.0),
+      localDip * 0.5 + (Math.random() - 0.5) * 0.25,
+    );
+    this.modifiers.push(fin);
+
+    const pad = Math.max(r * 1.35 + 4.0, Math.max(fin.maxX - px, px - fin.minX, fin.maxZ - pz, pz - fin.minZ));
+    return { minX: px - pad, maxX: px + pad, minZ: pz - pad, maxZ: pz + pad };
+  }
+
+  /**
+   * Formation — Gruta Marina / Abrigo (1-click):
+   * Carves an instant vaulted sea cave directly into a cliff face along its inward normal using deltaSDF!
+   */
+  public placeGrottoFormation(
+    px: number,
+    py: number,
+    pz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    radius: number,
+  ): DirtyBoundsXZ | null {
+    const r = clamp(radius * 0.78, 10.0, 36.0);
+    const hLen = Math.hypot(nx, nz) || 1.0;
+    const inX = -nx / hLen;
+    const inZ = -nz / hLen;
+    const b1 = this.applyOverhangBrush3D(px, py, pz, -inX, ny * 0.2, -inZ, r, 2.6, 0.26, true, 0.72, 1.35);
+    const b2 = this.applyOverhangBrush3D(
+      px + inX * r * 0.58,
+      py + 1.2,
+      pz + inZ * r * 0.58,
+      -inX,
+      0.0,
+      -inZ,
+      r * 0.85,
+      2.8,
+      0.28,
+      true,
+      0.68,
+      1.45,
+    );
+    if (!b1) return b2;
+    if (!b2) return b1;
+    return {
+      minX: Math.min(b1.minX, b2.minX),
+      maxX: Math.max(b1.maxX, b2.maxX),
+      minZ: Math.min(b1.minZ, b2.minZ),
+      maxZ: Math.max(b1.maxZ, b2.maxZ),
+    };
   }
 
   /**

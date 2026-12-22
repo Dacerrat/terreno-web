@@ -211,19 +211,51 @@ export class SculptInteraction {
     const tool = this.d.state.terrain.tool;
     if (this.isSDF) {
       const hit = this.pickKarstSurface();
-      if (tool === 'arch') {
+      if (tool === 'formation') {
+        if (hit) this.handleSdfFormationClick();
+      } else if (tool === 'arch') {
         if (hit) this.handleSdfArchClick();
       } else if (tool === 'spire') {
         if (hit) this.placeSdfSpire();
       } else {
         this.isSculpting = true;
-        this.karstFlattenTargetY = hit ? this.lastKarstPickPoint.y : 2.0;
+        // Tool 4 (Aplanar): Shift+Click snaps directly to flat sandy beach level (+0.65 m)!
+        if (tool === 'flatten' && e.shiftKey) {
+          this.karstFlattenTargetY = 0.65;
+        } else {
+          this.karstFlattenTargetY = hit ? this.lastKarstPickPoint.y : 2.0;
+        }
       }
-    } else if (tool === 'arch') {
+    } else if (tool === 'arch' || (tool === 'formation' && this.d.state.terrain.formationKind === 'arch')) {
       this.handleHeightmapArchClick();
     } else {
       this.isSculpting = true;
       this.captureStrokePending = true;
+    }
+  }
+
+  private handleSdfFormationClick(): void {
+    const { state, karstWorld, sync } = this.d;
+    const kind = state.terrain.formationKind;
+    const h = this.karstHit;
+    if (kind === 'arch') {
+      this.handleSdfArchClick();
+    } else if (kind === 'spire') {
+      this.placeSdfSpire();
+    } else if (kind === 'blowhole') {
+      const dirty = karstWorld.placeBlowholeFormation(h.x, h.z, state.terrain.radius);
+      sync.markRegionDirty(dirty, h.x, h.z);
+    } else if (kind === 'islet') {
+      const dirty = karstWorld.placeIsletFormation(
+        h.x,
+        h.z,
+        state.terrain.radius,
+        (state.terrain.strataAngleDeg * Math.PI) / 180,
+      );
+      sync.markRegionDirty(dirty, h.x, h.z);
+    } else if (kind === 'grotto') {
+      const dirty = karstWorld.placeGrottoFormation(h.x, h.y, h.z, h.nx, h.ny, h.nz, state.terrain.radius);
+      if (dirty) sync.markRegionDirty(dirty, h.x, h.z);
     }
   }
 

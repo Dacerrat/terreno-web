@@ -120,38 +120,95 @@ export function evalArchTunnel(m: KarstArchModifier, x: number, y: number, z: nu
 }
 
 /**
- * Wedge-crested, height-tapered, tectonically tilted karst sea-fin / farallón (ZERO flat rectangular box roofs!):
- * Narrows gracefully upward into an asymmetric sloped limestone blade-ridge with organic 3D surface fracture.
+ * Procedural multi-archetype karst sea-fin / farallón (ZERO repeated asset look!):
+ * Supports 4 distinct geological silhouettes (sharp needle, stepped limestone pillar, twin spire,
+ * wide leaning blade) with per-instance random seed, vertical twist, asymmetric crest slant & warp.
  */
 export function evalFinModifier(m: KarstFinModifier, x: number, y: number, z: number): number {
   const dx = x - m.cx;
   const dy = y - m.cy;
   const dz = z - m.cz;
 
-  const rx = dx * m.cosY + dz * m.sinY;
-  const rz = -dx * m.sinY + dz * m.cosY;
-  const tx = rx * m.cosTilt - dy * m.sinTilt;
+  const seed = m.seed ?? 0.0;
+  const arch = m.archetype ?? 0;
+  const taperX = m.taperX ?? 0.8;
+  const taperZ = m.taperZ ?? 0.38;
+  const slantSign = m.slantSign ?? 1.0;
+  const twist = m.twist ?? 0.0;
+
+  let rx = dx * m.cosY + dz * m.sinY;
+  let rz = -dx * m.sinY + dz * m.cosY;
+  const tx0 = rx * m.cosTilt - dy * m.sinTilt;
   const ty = rx * m.sinTilt + dy * m.cosTilt;
 
   const hFrac = clamp((ty + m.hy) / Math.max(m.hy * 2.0, 1.0), 0.0, 1.0);
-  const localHx = m.hx * (1.16 - 0.80 * hFrac * hFrac);
-  const localHz = m.hz * (1.06 - 0.38 * hFrac);
+
+  // Subtle organic vertical twist so tall spires never look like extruded boxes
+  let tx = tx0;
+  if (Math.abs(twist) > 0.001) {
+    const ang = twist * (hFrac - 0.35);
+    const ct = Math.cos(ang);
+    const st = Math.sin(ang);
+    const ntx = tx0 * ct - rz * st;
+    const nrz = tx0 * st + rz * ct;
+    tx = ntx;
+    rz = nrz;
+  }
+
+  // Archetype-specific profile modulation
+  let stepMod = 1.0;
+  if (arch === 1) {
+    // Stepped stratified limestone pillar: subtle natural horizontal rock benches
+    stepMod = 0.88 + 0.2 * Math.sin(hFrac * 11.5 + seed * 3.1);
+  } else if (arch === 3) {
+    // Wide leaning coastal blade with flared base
+    stepMod = 1.15 - 0.3 * hFrac;
+  }
+
+  const localHx = m.hx * Math.max(0.22, (1.18 - taperX * hFrac * hFrac) * stepMod);
+  const localHz = m.hz * Math.max(0.28, (1.08 - taperZ * hFrac) * stepMod);
 
   const crestSlant =
-    (rz / Math.max(m.hz, 1.0)) * m.hy * 0.38 +
-    (valueNoise2D(x * 0.055 + 2.7, z * 0.055 + 5.1) - 0.5) * 4.4;
+    (rz / Math.max(m.hz, 1.0)) * m.hy * 0.42 * slantSign +
+    (valueNoise2D(x * 0.055 + 2.7 + seed * 13.7, z * 0.055 + 5.1 + seed * 7.3) - 0.5) * 5.2;
   const localHy = Math.max(2.5, m.hy - crestSlant);
 
-  const bevel = Math.min(localHx, localHz) * 0.22;
-  const qx = Math.abs(tx) - Math.max(localHx - bevel, 0.5);
-  const qy = Math.abs(ty) - Math.max(localHy - bevel, 0.5);
-  const qz = Math.abs(rz) - Math.max(localHz - bevel, 0.5);
+  const bevel = Math.min(localHx, localHz) * (arch === 1 ? 0.3 : 0.22);
+  const qx = Math.abs(tx) - Math.max(localHx - bevel, 0.45);
+  const qy = Math.abs(ty) - Math.max(localHy - bevel, 0.45);
+  const qz = Math.abs(rz) - Math.max(localHz - bevel, 0.45);
 
   const ox = Math.max(qx, 0);
   const oy = Math.max(qy, 0);
   const oz = Math.max(qz, 0);
-  const warp = (valueNoise3D(x * 0.065 + 4.1, y * 0.055 + 1.9, z * 0.065 + 7.3) - 0.5) * 3.1;
-  const blade = Math.sqrt(ox * ox + oy * oy + oz * oz) + Math.min(Math.max(qx, Math.max(qy, qz)), 0) - bevel + warp;
+  const warp =
+    (valueNoise3D(
+      x * 0.068 + 4.1 + seed * 11.3,
+      y * 0.058 + 1.9 + seed * 5.7,
+      z * 0.068 + 7.3 + seed * 17.1,
+    ) -
+      0.5) *
+    3.6;
+  let blade = Math.sqrt(ox * ox + oy * oy + oz * oz) + Math.min(Math.max(qx, Math.max(qy, qz)), 0) - bevel + warp;
+
+  // Archetype 2: dramatic twin needle / companion crag fused at the base!
+  if (arch === 2) {
+    const twinOffZ = m.hz * 0.92 * slantSign;
+    const twinOffX = m.hx * 0.55 * (seed > 0.5 ? 1 : -1);
+    const twinD = sdCapsule(
+      tx,
+      ty,
+      rz,
+      twinOffX,
+      -m.hy * 0.85,
+      twinOffZ,
+      twinOffX * 0.5,
+      m.hy * 0.38,
+      twinOffZ * 0.88,
+      Math.max(2.6, m.hx * 0.65),
+    );
+    blade = smin(blade, twinD + warp * 0.75, 2.2);
+  }
 
   const shoulder = sdCapsule(x, y, z, m.sax, m.say, m.saz, m.sbx, m.sby, m.sbz, m.sRad);
   return smin(blade, shoulder, 2.0);
@@ -249,20 +306,33 @@ export function createSpireModifier(
   height: number,
   width: number,
   tiltRad: number,
+  seed?: number,
 ): KarstFinModifier {
-  const safeH = clamp(height, 8.0, 64.0);
-  const safeW = clamp(width, 4.0, 24.0);
-  const hx = safeW * 0.48;
+  const s = seed ?? Math.random();
+  const pr = (k: number): number => {
+    const v = Math.sin(s * 127.1 + k * 311.7) * 43758.5453;
+    return v - Math.floor(v);
+  };
+  const archetype = Math.floor(pr(1) * 4); // 0=needle, 1=stepped pillar, 2=twin spire, 3=wide blade
+  const safeH = clamp(height * (0.86 + pr(2) * 0.3), 8.0, 70.0);
+  const safeW = clamp(width * (0.82 + pr(3) * 0.36), 4.0, 26.0);
+  const aspectZ = archetype === 1 ? 0.65 + pr(4) * 0.35 : archetype === 3 ? 1.1 + pr(4) * 0.55 : 0.78 + pr(4) * 0.5;
+  const hx = safeW * (archetype === 0 ? 0.42 : 0.5);
   const hy = safeH * 0.56;
-  const hz = safeW * 0.92;
+  const hz = safeW * aspectZ;
   const cy = Math.max(baseY, 0.0) + hy * 0.62 - 2.5;
   const cosY = Math.cos(yawRad);
   const sinY = Math.sin(yawRad);
   const cosTilt = Math.cos(tiltRad);
   const sinTilt = Math.sin(tiltRad);
 
-  const shOff = safeW * 0.36;
-  const pad = Math.max(hz, hy * Math.abs(sinTilt) + hx) + 12.0;
+  const taperX = archetype === 0 ? 0.88 + pr(5) * 0.1 : 0.62 + pr(5) * 0.28;
+  const taperZ = archetype === 1 ? 0.2 + pr(6) * 0.25 : 0.32 + pr(6) * 0.4;
+  const slantSign = pr(7) > 0.5 ? 1.0 : -1.0;
+  const twist = (pr(8) - 0.5) * 0.55;
+
+  const shOff = safeW * (0.28 + pr(9) * 0.32) * (pr(10) > 0.5 ? 1 : -1);
+  const pad = Math.max(hz * (archetype === 2 ? 1.65 : 1.15), hy * Math.abs(sinTilt) + hx) + 14.0;
 
   return {
     kind: 'fin',
@@ -280,9 +350,15 @@ export function createSpireModifier(
     say: -4.5,
     saz: z - sinY * shOff,
     sbx: x + cosY * (shOff * 0.35),
-    sby: Math.max(baseY, 0.0) + safeH * 0.24,
+    sby: Math.max(baseY, 0.0) + safeH * (0.2 + pr(11) * 0.16),
     sbz: z - sinY * (shOff * 0.35),
-    sRad: safeW * 0.58,
+    sRad: safeW * (0.44 + pr(12) * 0.2),
+    seed: s,
+    archetype,
+    taperX,
+    taperZ,
+    slantSign,
+    twist,
     minX: x - pad,
     maxX: x + pad,
     minZ: z - pad,

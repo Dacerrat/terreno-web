@@ -1,21 +1,30 @@
-import GUI from 'lil-gui';
 import { Euler, MOUSE, PerspectiveCamera, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import type { AtmosphereState, BrushTool, PresetName } from './state.js';
+import type { AtmosphereState, BrushTool, FormationKind, PresetName } from './state.js';
 import {
   applyPresetToState,
   applyTimeOfDay,
-  BRUSH_TOOL_LABELS,
   CAMERA_MODE_LABELS,
+  FORMATION_KIND_LABELS,
   OVERHANG_MODE_LABELS,
   PRESET_NAMES,
-  TERRAIN_MODE_LABELS,
   TONE_MAPPING_LABELS,
 } from './state.js';
 
+/** Minimal adapter compatible with ScenePersistence.ts (`gui.addFolder().add().name()`). */
+export interface GuiFolderAdapter {
+  add: (obj: Record<string, () => unknown>, key: string) => { name: (label: string) => void };
+  close: () => void;
+}
+export interface GuiAdapter {
+  addFolder: (title: string) => GuiFolderAdapter;
+  hide: () => void;
+  destroy: () => void;
+}
+
 export interface SceneControls {
   orbit: OrbitControls;
-  gui: GUI;
+  gui: GuiAdapter;
   refreshGUI: () => void;
   update: (dtSec: number) => boolean;
   syncFromCamera: (lookTarget?: Vector3) => void;
@@ -43,15 +52,64 @@ export interface TerrainActions {
   onPerformanceChange: () => void;
 }
 
+type TabId = 'terrain' | 'formations' | 'atmo' | 'water' | 'optics' | 'system';
+
+type MenuItem =
+  | { kind: 'section'; title: string }
+  | {
+      kind: 'range';
+      label: string;
+      get: () => number;
+      set: (v: number) => void;
+      min: number;
+      max: number;
+      step: number;
+      unit?: string;
+      decimals?: number;
+      onCommit?: () => void;
+    }
+  | {
+      kind: 'toggle';
+      label: string;
+      get: () => boolean;
+      set: (v: boolean) => void;
+    }
+  | {
+      kind: 'select';
+      label: string;
+      options: Array<{ label: string; value: string | number }>;
+      get: () => string | number;
+      set: (v: string | number) => void;
+    }
+  | {
+      kind: 'action';
+      label: string;
+      btn: string;
+      run: () => void;
+    };
+
 const TOOL_ORDER: BrushTool[] = [
   'strata',
   'carve',
   'smooth',
-  'erode',
-  'arch',
-  'spire',
+  'flatten',
   'overhang',
+  'formation',
 ];
+
+const TAB_ORDER: TabId[] = ['terrain', 'formations', 'atmo', 'water', 'optics', 'system'];
+const TAB_TITLES: Record<TabId, string> = {
+  terrain: 'Terreno y Pincel',
+  formations: 'Formaciones y Cuevas',
+  atmo: 'Atmósfera y Sol',
+  water: 'Opciones de Mar',
+  optics: 'Cámara y Óptica',
+  system: 'Vistas y Sistema',
+};
+
+function recordToOptions<T extends string | number>(rec: Record<string, T>): Array<{ label: string; value: T }> {
+  return Object.entries(rec).map(([label, value]) => ({ label, value }));
+}
 
 export function createSceneControls(
   camera: PerspectiveCamera,
@@ -191,328 +249,1048 @@ export function createSceneControls(
 
   syncFromCamera();
 
+  // ---- DOM Elements ----
   const toolButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>('#tool-hotbar .tool-btn'),
   );
+  const formationSubbar = document.getElementById('formation-subbar');
+  const formationButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('#formation-subbar .sub-btn'),
+  );
+  const menuToggleBtn = document.getElementById('menu-toggle-btn') as HTMLButtonElement | null;
+  const menuEl = document.getElementById('cam-menu');
+  const menuTitleEl = document.getElementById('cam-menu-title');
+  const menuPageEl = document.getElementById('cam-menu-page');
+  const menuContentEl = document.getElementById('cam-menu-content');
+  const tabButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('#cam-menu-tabs .tab-btn'),
+  );
+
+  // Auto-hide menu in headless benchmark capture mode (?bench=...)
+  const isBenchMode = window.location.search.includes('bench=');
+  if (isBenchMode) {
+    menuEl?.classList.add('hidden');
+    menuToggleBtn?.classList.add('hidden');
+  }
 
   const syncToolHotbar = (): void => {
     for (const btn of toolButtons) {
       btn.classList.toggle('active', btn.dataset.tool === state.terrain.tool);
     }
+    if (formationSubbar) {
+      formationSubbar.classList.toggle('hidden', state.terrain.tool !== 'formation');
+    }
+    for (const btn of formationButtons) {
+      btn.classList.toggle('active', btn.dataset.formation === state.terrain.formationKind);
+    }
   };
 
-  const gui = new GUI({ title: 'TerrenoWeb — Editor', width: 300 });
+  // Dynamic external system actions registered via `gui.addFolder()` (e.g. ScenePersistence Save/Load/Export!)
+  const extraSystemItems: MenuItem[] = [];
 
-  // 0. Motor SDF 3D Kárstico (Surface Nets en CPU por chunks)
-  const sdfFolder = gui.addFolder('Geología SDF 3D');
-  sdfFolder
-    .add(state.terrain, 'terrainMode', TERRAIN_MODE_LABELS)
-    .name('Modo terreno')
-    .onChange(() => terrainActions.onTerrainModeChange());
-  sdfFolder
-    .add(state.terrain, 'sdfFracture', 0.0, 1.8, 0.05)
-    .name('Fractura Voronoi 3D')
-    .onFinishChange(() => terrainActions.onSDFRebuild());
-  sdfFolder
-    .add(state.terrain, 'sdfNotchDepth', 0.0, 2.4, 0.1)
-    .name('Socavón oleaje (m)')
-    .onFinishChange(() => terrainActions.onSDFRebuild());
+  const buildTabItems = (tab: TabId): MenuItem[] => {
+    switch (tab) {
+      case 'terrain':
+        return [
+          {
+            kind: 'range',
+            label: 'Radio pincel',
+            min: 6,
+            max: 140,
+            step: 2,
+            unit: 'm',
+            get: () => state.terrain.radius,
+            set: (v) => {
+              state.terrain.radius = v;
+              terrainActions.onBrushSettingsChange();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Fuerza',
+            min: 0.1,
+            max: 2.0,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.terrain.strength,
+            set: (v) => {
+              state.terrain.strength = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Ángulo estratos',
+            min: 0,
+            max: 180,
+            step: 2,
+            unit: '°',
+            get: () => state.terrain.strataAngleDeg,
+            set: (v) => {
+              state.terrain.strataAngleDeg = v;
+              terrainActions.onBrushSettingsChange();
+              terrainActions.onRocksSettingsChange();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Fractura roca 3D',
+            min: 0,
+            max: 1.8,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.terrain.sdfFracture,
+            set: (v) => {
+              state.terrain.sdfFracture = v;
+            },
+            onCommit: () => terrainActions.onSDFRebuild(),
+          },
+          {
+            kind: 'range',
+            label: 'Socavón oleaje',
+            min: 0,
+            max: 2.4,
+            step: 0.1,
+            decimals: 1,
+            unit: 'm',
+            get: () => state.terrain.sdfNotchDepth,
+            set: (v) => {
+              state.terrain.sdfNotchDepth = v;
+            },
+            onCommit: () => terrainActions.onSDFRebuild(),
+          },
+          {
+            kind: 'toggle',
+            label: 'Mostrar cursor 3D',
+            get: () => state.terrain.showCursor,
+            set: (v) => {
+              state.terrain.showCursor = v;
+              terrainActions.onBrushSettingsChange();
+            },
+          },
+          { kind: 'section', title: 'Vegetación y Rocas' },
+          {
+            kind: 'toggle',
+            label: 'Vegetación 3D',
+            get: () => state.vegetation.enabled,
+            set: (v) => {
+              state.vegetation.enabled = v;
+              terrainActions.onVegetationRebuild();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Densidad vegetación',
+            min: 0.2,
+            max: 1.8,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.vegetation.density,
+            set: (v) => {
+              state.vegetation.density = v;
+            },
+            onCommit: () => terrainActions.onVegetationRebuild(),
+          },
+          {
+            kind: 'range',
+            label: 'Altura hierba',
+            min: 0.5,
+            max: 1.8,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.vegetation.heightScale,
+            set: (v) => {
+              state.vegetation.heightScale = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Viento vegetación',
+            min: 0,
+            max: 2.2,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.vegetation.windStrength,
+            set: (v) => {
+              state.vegetation.windStrength = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Rocas 3D orilla',
+            get: () => state.terrain.rocksEnabled,
+            set: (v) => {
+              state.terrain.rocksEnabled = v;
+              terrainActions.onRocksSettingsChange();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Densidad rocas',
+            min: 0.15,
+            max: 1.0,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.terrain.rockDensity,
+            set: (v) => {
+              state.terrain.rockDensity = v;
+              terrainActions.onRocksSettingsChange();
+            },
+          },
+          { kind: 'section', title: 'Presets de Mapa' },
+          {
+            kind: 'action',
+            label: 'Costa Asturiana',
+            btn: 'Cargar',
+            run: () => terrainActions.onPresetCala(),
+          },
+          {
+            kind: 'action',
+            label: 'Plano desde cero',
+            btn: 'Reset',
+            run: () => terrainActions.onPresetFlat(),
+          },
+        ];
 
-  // 1. Terreno & Pincel (Heightmap 2D)
-  const terrainFolder = gui.addFolder('Terreno & Pincel');
-  terrainFolder
-    .add(state.terrain, 'tool', BRUSH_TOOL_LABELS)
-    .name('Herramienta')
-    .onChange(() => {
-      syncToolHotbar();
-      terrainActions.onBrushSettingsChange();
-    });
-  terrainFolder
-    .add(state.terrain, 'radius', 6, 140, 1)
-    .name('Radio (m)')
-    .onChange(() => terrainActions.onBrushSettingsChange());
-  terrainFolder.add(state.terrain, 'strength', 0.1, 2.0, 0.05).name('Fuerza');
-  terrainFolder
-    .add(state.terrain, 'strataAngleDeg', 0, 180, 1)
-    .name('Ángulo estratos (°)')
-    .onChange(() => {
-      terrainActions.onBrushSettingsChange();
-      terrainActions.onRocksSettingsChange();
-    });
-  terrainFolder.add(state.terrain, 'strataDip', 0.3, 2.5, 0.05).name('Inclinación estratos');
-  terrainFolder
-    .add(state.terrain, 'showCursor')
-    .name('Mostrar cursor 3D')
-    .onChange(() => terrainActions.onBrushSettingsChange());
+      case 'formations':
+        return [
+          {
+            kind: 'select',
+            label: 'Formación activa',
+            options: recordToOptions(FORMATION_KIND_LABELS),
+            get: () => state.terrain.formationKind,
+            set: (v) => {
+              state.terrain.formationKind = v as FormationKind;
+              state.terrain.tool = 'formation';
+              syncToolHotbar();
+              terrainActions.onBrushSettingsChange();
+            },
+          },
+          { kind: 'section', title: 'Arcos de Piedra' },
+          {
+            kind: 'range',
+            label: 'Altura clave arco',
+            min: 4,
+            max: 46,
+            step: 1,
+            unit: 'm',
+            get: () => state.terrain.archHeight,
+            set: (v) => {
+              state.terrain.archHeight = v;
+              terrainActions.onLiveArchChange();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Grosor arco',
+            min: 0.55,
+            max: 2.1,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.terrain.archThickness,
+            set: (v) => {
+              state.terrain.archThickness = v;
+              terrainActions.onLiveArchChange();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Abertura túnel',
+            min: 0.45,
+            max: 1.55,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.terrain.archTunnelScale,
+            set: (v) => {
+              state.terrain.archTunnelScale = v;
+              terrainActions.onLiveArchChange();
+            },
+          },
+          {
+            kind: 'action',
+            label: 'Último arco',
+            btn: 'Deshacer',
+            run: () => terrainActions.onUndoArch(),
+          },
+          {
+            kind: 'action',
+            label: 'Todos los arcos',
+            btn: 'Borrar',
+            run: () => terrainActions.onClearArches(),
+          },
+          { kind: 'section', title: 'Farallones Procedurales' },
+          {
+            kind: 'range',
+            label: 'Altura farallón',
+            min: 8,
+            max: 64,
+            step: 2,
+            unit: 'm',
+            get: () => state.terrain.spireHeight,
+            set: (v) => {
+              state.terrain.spireHeight = v;
+              terrainActions.onLiveSpireChange();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Ancho farallón',
+            min: 4,
+            max: 24,
+            step: 0.5,
+            decimals: 1,
+            unit: 'm',
+            get: () => state.terrain.spireWidth,
+            set: (v) => {
+              state.terrain.spireWidth = v;
+              terrainActions.onLiveSpireChange();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Inclinación',
+            min: -35,
+            max: 35,
+            step: 2,
+            unit: '°',
+            get: () => state.terrain.spireTiltDeg,
+            set: (v) => {
+              state.terrain.spireTiltDeg = v;
+              terrainActions.onLiveSpireChange();
+            },
+          },
+          {
+            kind: 'action',
+            label: 'Último farallón',
+            btn: 'Deshacer',
+            run: () => terrainActions.onUndoSpire(),
+          },
+          { kind: 'section', title: 'Cuevas y Salientes 3D' },
+          {
+            kind: 'select',
+            label: 'Modo 3D',
+            options: recordToOptions(OVERHANG_MODE_LABELS),
+            get: () => state.terrain.overhangMode,
+            set: (v) => {
+              state.terrain.overhangMode = v as 'push' | 'carve';
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Altura vertical',
+            min: 0.25,
+            max: 1.15,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.terrain.overhangVerticalScale,
+            set: (v) => {
+              state.terrain.overhangVerticalScale = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Alcance empuje',
+            min: 0.4,
+            max: 2.2,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.terrain.overhangDepth,
+            set: (v) => {
+              state.terrain.overhangDepth = v;
+            },
+          },
+          {
+            kind: 'action',
+            label: 'Cuevas y salientes',
+            btn: 'Limpiar',
+            run: () => terrainActions.onClearOverhangs(),
+          },
+        ];
 
-  const actionsProxy = {
-    viewDiablo: () => terrainActions.onJumpView('diablo'),
-    viewSilencio: () => terrainActions.onJumpView('silencio'),
-    viewGulpiyuri: () => terrainActions.onJumpView('gulpiyuri'),
-    viewBufones: () => terrainActions.onJumpView('bufones'),
-    viewPradera: () => terrainActions.onJumpView('pradera'),
-    presetCala: terrainActions.onPresetCala,
-    presetFlat: terrainActions.onPresetFlat,
-    erodeBurst: terrainActions.onErodeBurst,
-    undoArch: terrainActions.onUndoArch,
-    clearArches: terrainActions.onClearArches,
-    undoSpire: terrainActions.onUndoSpire,
-    clearOverhangs: terrainActions.onClearOverhangs,
+      case 'atmo':
+        return [
+          {
+            kind: 'select',
+            label: 'Preset clima',
+            options: PRESET_NAMES.map((p) => ({ label: p, value: p })),
+            get: () => state.preset,
+            set: (v) => {
+              applyPresetToState(state, v as PresetName);
+              onCameraOrExposureChange();
+              renderActiveTab();
+            },
+          },
+          {
+            kind: 'select',
+            label: 'Tone Mapping',
+            options: recordToOptions(TONE_MAPPING_LABELS),
+            get: () => state.toneMapping,
+            set: (v) => {
+              state.toneMapping = v as 'aces' | 'agx';
+              onCameraOrExposureChange();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Exposición',
+            min: 0.4,
+            max: 2.2,
+            step: 0.04,
+            decimals: 2,
+            get: () => state.exposure,
+            set: (v) => {
+              state.exposure = v;
+              onCameraOrExposureChange();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Elevación solar',
+            min: -4,
+            max: 85,
+            step: 1,
+            unit: '°',
+            get: () => state.sunElevation,
+            set: (v) => {
+              state.sunElevation = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Azimut solar',
+            min: 0,
+            max: 360,
+            step: 5,
+            unit: '°',
+            get: () => state.sunAzimuth,
+            set: (v) => {
+              state.sunAzimuth = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Cobertura nubes',
+            min: 0,
+            max: 1,
+            step: 0.04,
+            decimals: 2,
+            get: () => state.cloudCoverage,
+            set: (v) => {
+              state.cloudCoverage = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Viento nubes',
+            min: 0,
+            max: 3,
+            step: 0.1,
+            decimals: 1,
+            get: () => state.cloudWindSpeed,
+            set: (v) => {
+              state.cloudWindSpeed = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Niebla marina',
+            min: 0,
+            max: 1,
+            step: 0.04,
+            decimals: 2,
+            get: () => state.seaMist,
+            set: (v) => {
+              state.seaMist = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Altura niebla',
+            min: 4,
+            max: 60,
+            step: 2,
+            unit: 'm',
+            get: () => state.seaMistHeight,
+            set: (v) => {
+              state.seaMistHeight = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Calima lejana',
+            min: 0.15,
+            max: 3.5,
+            step: 0.1,
+            decimals: 2,
+            get: () => state.haze,
+            set: (v) => {
+              state.haze = v;
+            },
+          },
+          { kind: 'section', title: 'Ciclo Día / Noche y Lente' },
+          {
+            kind: 'toggle',
+            label: 'Ciclo día activo',
+            get: () => state.dayCycle.enabled,
+            set: (v) => {
+              state.dayCycle.enabled = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Hora solar',
+            min: 0,
+            max: 24,
+            step: 0.25,
+            decimals: 1,
+            unit: 'h',
+            get: () => state.dayCycle.timeOfDay,
+            set: (v) => {
+              state.dayCycle.timeOfDay = v;
+              applyTimeOfDay(state);
+              renderActiveTab();
+            },
+          },
+          {
+            kind: 'range',
+            label: 'FOV lente',
+            min: 24,
+            max: 75,
+            step: 1,
+            unit: '°',
+            get: () => state.fov,
+            set: (v) => {
+              state.fov = v;
+              onCameraOrExposureChange();
+            },
+          },
+        ];
+
+      case 'water':
+        return [
+          {
+            kind: 'toggle',
+            label: 'Olas FFT (GPU)',
+            get: () => state.water.fftEnabled,
+            set: (v) => {
+              state.water.fftEnabled = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Reflejo planar',
+            get: () => state.water.planarReflections,
+            set: (v) => {
+              state.water.planarReflections = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Altura oleaje',
+            min: 0.3,
+            max: 1.8,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.water.waveHeight,
+            set: (v) => {
+              state.water.waveHeight = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Afilado crestas',
+            min: 0.25,
+            max: 1.8,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.water.choppiness,
+            set: (v) => {
+              state.water.choppiness = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Dirección oleaje',
+            min: 0,
+            max: 360,
+            step: 5,
+            unit: '°',
+            get: () => state.water.windAngleDeg,
+            set: (v) => {
+              state.water.windAngleDeg = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Intensidad espuma',
+            min: 0.3,
+            max: 1.6,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.water.foamIntensity,
+            set: (v) => {
+              state.water.foamIntensity = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Salpicaduras rocas',
+            get: () => state.water.spray,
+            set: (v) => {
+              state.water.spray = v;
+            },
+          },
+        ];
+
+      case 'optics':
+        return [
+          {
+            kind: 'toggle',
+            label: 'Postproceso activo',
+            get: () => state.postfx.enabled,
+            set: (v) => {
+              state.postfx.enabled = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Oclusión GTAO',
+            get: () => state.postfx.ao,
+            set: (v) => {
+              state.postfx.ao = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Antialiasing SMAA',
+            get: () => state.postfx.smaa,
+            set: (v) => {
+              state.postfx.smaa = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Bloom HDR',
+            get: () => state.postfx.bloom,
+            set: (v) => {
+              state.postfx.bloom = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Intensidad bloom',
+            min: 0,
+            max: 0.6,
+            step: 0.02,
+            decimals: 2,
+            get: () => state.postfx.bloomStrength,
+            set: (v) => {
+              state.postfx.bloomStrength = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Saturación',
+            min: 0.5,
+            max: 1.3,
+            step: 0.02,
+            decimals: 2,
+            get: () => state.postfx.saturation,
+            set: (v) => {
+              state.postfx.saturation = v;
+            },
+          },
+          { kind: 'section', title: 'Óptica y Sensor Fotográfico' },
+          {
+            kind: 'toggle',
+            label: 'Contraste AgX Punchy',
+            get: () => state.postfx.agxPunchy,
+            set: (v) => {
+              state.postfx.agxPunchy = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Auto-exposición cuevas',
+            get: () => state.postfx.autoExposure,
+            set: (v) => {
+              state.postfx.autoExposure = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Halation físico',
+            get: () => state.postfx.halation,
+            set: (v) => {
+              state.postfx.halation = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Velo solar (glare)',
+            get: () => state.postfx.veilingGlare,
+            set: (v) => {
+              state.postfx.veilingGlare = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Viñeteo óptico cos⁴',
+            get: () => state.postfx.vignette,
+            set: (v) => {
+              state.postfx.vignette = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Intensidad viñeteo',
+            min: 0,
+            max: 1,
+            step: 0.04,
+            decimals: 2,
+            get: () => state.postfx.vignetteStrength,
+            set: (v) => {
+              state.postfx.vignetteStrength = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Nitidez RCAS',
+            get: () => state.postfx.sharpen,
+            set: (v) => {
+              state.postfx.sharpen = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Fuerza nitidez',
+            min: 0,
+            max: 0.6,
+            step: 0.02,
+            decimals: 2,
+            get: () => state.postfx.sharpenStrength,
+            set: (v) => {
+              state.postfx.sharpenStrength = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Distorsión de barril',
+            get: () => state.postfx.lensDistortion,
+            set: (v) => {
+              state.postfx.lensDistortion = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Aberración cromática',
+            get: () => state.postfx.chromaticAberration,
+            set: (v) => {
+              state.postfx.chromaticAberration = v;
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Grano sensor + dither',
+            get: () => state.postfx.sensorGrain,
+            set: (v) => {
+              state.postfx.sensorGrain = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Intensidad grano',
+            min: 0,
+            max: 0.04,
+            step: 0.002,
+            decimals: 3,
+            get: () => state.postfx.grainStrength,
+            set: (v) => {
+              state.postfx.grainStrength = v;
+            },
+          },
+        ];
+
+      case 'system':
+        return [
+          { kind: 'section', title: 'Vistas del Mundo' },
+          { kind: 'action', label: 'Puente del Diablo', btn: 'Ir', run: () => terrainActions.onJumpView('diablo') },
+          { kind: 'action', label: 'Playa del Silencio', btn: 'Ir', run: () => terrainActions.onJumpView('silencio') },
+          { kind: 'action', label: 'Poza de Gulpiyuri', btn: 'Ir', run: () => terrainActions.onJumpView('gulpiyuri') },
+          { kind: 'action', label: 'Bufones de Pría', btn: 'Ir', run: () => terrainActions.onJumpView('bufones') },
+          { kind: 'action', label: 'Costa de Llanes', btn: 'Ir', run: () => terrainActions.onJumpView('pradera') },
+          { kind: 'section', title: 'Cámara y Rendimiento' },
+          {
+            kind: 'select',
+            label: 'Modo cámara',
+            options: recordToOptions(CAMERA_MODE_LABELS),
+            get: () => state.cameraMode,
+            set: (v) => {
+              state.cameraMode = v as 'wasd' | 'orbit';
+              pressedKeys.clear();
+              syncFromCamera();
+              const hint = document.getElementById('controls-hint');
+              if (hint) {
+                hint.textContent =
+                  state.cameraMode === 'wasd'
+                    ? 'WASD + Q/E: Mover cámara · Clic der: Mirar · Clic izq: Esculpir / Formaciones · Shift: Invertir / Nivel playa'
+                    : 'Clic izq: Esculpir / Formaciones · Shift: Invertir · Clic der: Orbitar · Rueda: Zoom';
+              }
+            },
+          },
+          {
+            kind: 'range',
+            label: 'Velocidad WASD',
+            min: 20,
+            max: 260,
+            step: 10,
+            get: () => state.moveSpeed,
+            set: (v) => {
+              state.moveSpeed = v;
+            },
+          },
+          {
+            kind: 'select',
+            label: 'Escala DPR',
+            options: [
+              { label: '1.0 (Máx FPS)', value: 1.0 },
+              { label: '1.5 (Equilibrado)', value: 1.5 },
+              { label: '2.0 (Nativo)', value: 2.0 },
+            ],
+            get: () => state.performance.maxPixelRatio,
+            set: (v) => {
+              state.performance.maxPixelRatio = Number(v);
+              terrainActions.onPerformanceChange();
+            },
+          },
+          {
+            kind: 'select',
+            label: 'Resolución render',
+            options: [
+              { label: 'Auto (< 60 FPS)', value: 'auto' },
+              { label: '100 %', value: 1 },
+              { label: '85 %', value: 0.85 },
+              { label: '70 %', value: 0.7 },
+              { label: '50 %', value: 0.5 },
+            ],
+            get: () => state.performance.renderScale,
+            set: (v) => {
+              state.performance.renderScale = v === 'auto' ? 'auto' : Number(v);
+              terrainActions.onPerformanceChange();
+            },
+          },
+          {
+            kind: 'toggle',
+            label: 'Sombras CSM',
+            get: () => state.performance.shadowsEnabled,
+            set: (v) => {
+              state.performance.shadowsEnabled = v;
+              terrainActions.onPerformanceChange();
+            },
+          },
+          ...(extraSystemItems.length > 0 ? [{ kind: 'section' as const, title: 'Escena (Archivo)' }, ...extraSystemItems] : []),
+        ];
+    }
   };
 
-  // 0b. Vistas Postales del Mundo Asturiano
-  const viewsFolder = gui.addFolder('Vistas del Mundo');
-  viewsFolder.add(actionsProxy, 'viewDiablo').name('1 · Puente del Diablo (Arco)');
-  viewsFolder.add(actionsProxy, 'viewSilencio').name('2 · Playa del Silencio (Cala)');
-  viewsFolder.add(actionsProxy, 'viewGulpiyuri').name('3 · Poza de Gulpiyuri');
-  viewsFolder.add(actionsProxy, 'viewBufones').name('4 · Bufones de Pría');
-  viewsFolder.add(actionsProxy, 'viewPradera').name('5 · Costa de Llanes (Islote)');
+  let activeTab: TabId = 'terrain';
 
-  terrainFolder.add(actionsProxy, 'erodeBurst').name('Erosionar Costa (E)');
-  terrainFolder.add(actionsProxy, 'presetCala').name('Preset: Costa Asturiana');
-  terrainFolder.add(actionsProxy, 'presetFlat').name('Plano (Desde cero)');
-  sdfFolder.close();
+  const renderActiveTab = (): void => {
+    if (!menuContentEl) return;
+    if (menuTitleEl) menuTitleEl.textContent = TAB_TITLES[activeTab];
+    if (menuPageEl) menuPageEl.textContent = `${TAB_ORDER.indexOf(activeTab) + 1} / ${TAB_ORDER.length}`;
 
-  // 2. Arcos (5), Farallones (6) & Cuevas/Voladizos (7) — edición en vivo!
-  const archOverhangFolder = gui.addFolder('Arcos, Farallones & Cuevas');
-  archOverhangFolder
-    .add(state.terrain, 'archHeight', 4, 46, 0.5)
-    .name('Altura clave arco (m)')
-    .onChange(() => terrainActions.onLiveArchChange());
-  archOverhangFolder
-    .add(state.terrain, 'archThickness', 0.55, 2.1, 0.05)
-    .name('Grosor arco')
-    .onChange(() => terrainActions.onLiveArchChange());
-  archOverhangFolder
-    .add(state.terrain, 'archTunnelScale', 0.45, 1.55, 0.05)
-    .name('Abertura túnel')
-    .onChange(() => terrainActions.onLiveArchChange());
-  archOverhangFolder.add(actionsProxy, 'undoArch').name('Deshacer último arco');
-  archOverhangFolder.add(actionsProxy, 'clearArches').name('Borrar todos los arcos');
-  archOverhangFolder
-    .add(state.terrain, 'spireHeight', 8, 64, 1)
-    .name('Altura farallón (6)')
-    .onChange(() => terrainActions.onLiveSpireChange());
-  archOverhangFolder
-    .add(state.terrain, 'spireWidth', 4, 24, 0.5)
-    .name('Ancho farallón (6)')
-    .onChange(() => terrainActions.onLiveSpireChange());
-  archOverhangFolder
-    .add(state.terrain, 'spireTiltDeg', -35, 35, 1)
-    .name('Inclinación farallón (°)')
-    .onChange(() => terrainActions.onLiveSpireChange());
-  archOverhangFolder.add(actionsProxy, 'undoSpire').name('Deshacer último farallón');
-  archOverhangFolder
-    .add(state.terrain, 'overhangMode', OVERHANG_MODE_LABELS)
-    .name('Modo cueva/vol. (7)');
-  archOverhangFolder
-    .add(state.terrain, 'overhangVerticalScale', 0.25, 1.15, 0.05)
-    .name('Altura vertical (7)');
-  archOverhangFolder
-    .add(state.terrain, 'overhangDepth', 0.4, 2.2, 0.05)
-    .name('Alcance empuje (7)');
-  archOverhangFolder.add(actionsProxy, 'clearOverhangs').name('Limpiar cuevas/voladizos');
+    menuContentEl.innerHTML = '';
+    const items = buildTabItems(activeTab);
 
-  // 3. Rocas de Orilla & Depuración
-  const rocksFolder = gui.addFolder('Rocas Orilla & Vista');
-  rocksFolder
-    .add(state.terrain, 'rocksEnabled')
-    .name('Rocas 3D Orilla')
-    .onChange(() => terrainActions.onRocksSettingsChange());
-  rocksFolder
-    .add(state.terrain, 'rockDensity', 0.15, 1.0, 0.05)
-    .name('Densidad rocas')
-    .onChange(() => terrainActions.onRocksSettingsChange());
-  rocksFolder
-    .add(state.terrain, 'debugRocksRed')
-    .name('Debug: Rocas en rojo')
-    .onChange(() => terrainActions.onRocksSettingsChange());
-  rocksFolder
-    .add(state.terrain, 'showTerrain')
-    .name('Mostrar terreno')
-    .onChange(() => terrainActions.onRocksSettingsChange());
-  rocksFolder.close();
-
-  // 3b. Vegetación 3D Procedural (Fase 4 · Paso 1: Pradera y Hierba Cantábrica)
-  const vegFolder = gui.addFolder('Vegetación');
-  vegFolder
-    .add(state.vegetation, 'enabled')
-    .name('Hierba 3D')
-    .onChange(() => terrainActions.onVegetationRebuild());
-  vegFolder
-    .add(state.vegetation, 'density', 0.2, 1.8, 0.05)
-    .name('Densidad')
-    .onFinishChange(() => terrainActions.onVegetationRebuild());
-  vegFolder
-    .add(state.vegetation, 'heightScale', 0.5, 1.8, 0.05)
-    .name('Escala de altura');
-  vegFolder
-    .add(state.vegetation, 'windStrength', 0.0, 2.2, 0.05)
-    .name('Intensidad viento');
-  vegFolder.close();
-
-  // 3. Atmósfera & Cielo (collapsed by default)
-  const atmoRoot = gui.addFolder('Atmósfera & Cielo');
-  atmoRoot
-    .add(state, 'preset', PRESET_NAMES)
-    .name('Preset')
-    .onChange((preset: PresetName) => {
-      applyPresetToState(state, preset);
-      onCameraOrExposureChange();
-      refreshGUI();
-    });
-
-  atmoRoot
-    .add(state, 'toneMapping', TONE_MAPPING_LABELS)
-    .name('Tone Mapping')
-    .onChange(onCameraOrExposureChange);
-  atmoRoot
-    .add(state, 'exposure', 0.4, 2.2, 0.02)
-    .name('Exposición')
-    .onChange(onCameraOrExposureChange);
-  atmoRoot.add(state, 'cloudCoverage', 0.0, 1.0, 0.02).name('Cobertura de nubes');
-  atmoRoot.add(state, 'cloudWindSpeed', 0.0, 3.0, 0.05).name('Velocidad viento nubes');
-  const cycleFolder = atmoRoot.addFolder('Ciclo día/noche');
-  cycleFolder.add(state.dayCycle, 'enabled').name('Ciclo activo');
-  cycleFolder
-    .add(state.dayCycle, 'timeOfDay', 0, 24, 0.05)
-    .name('Hora del día (solar)')
-    .listen()
-    .onChange(() => {
-      applyTimeOfDay(state);
-      refreshGUI();
-    });
-  cycleFolder.add(state.dayCycle, 'dayLengthMin', 1, 30, 0.5).name('Duración del día (min)');
-
-  atmoRoot.add(state, 'sunElevation', -4, 85, 0.2).name('Elevación solar (°)').listen();
-  atmoRoot.add(state, 'sunAzimuth', 0, 360, 1).name('Azimut solar (°)').listen();
-  atmoRoot.add(state, 'seaMist', 0, 1, 0.01).name('Niebla marina baja');
-  atmoRoot.add(state, 'seaMistHeight', 4, 60, 1).name('Altura niebla (m)');
-  atmoRoot.add(state, 'haze', 0.15, 3.5, 0.05).name('Calima lejana (aerosoles)');
-
-  const extraAtmoFolder = atmoRoot.addFolder('Cirros, Ozono & Cámara');
-  extraAtmoFolder.add(state, 'cirrusCoverage', 0.0, 1.0, 0.02).name('Cobertura cirros');
-  extraAtmoFolder.add(state, 'cirrusDensity', 0.0, 1.5, 0.02).name('Densidad cirros');
-  extraAtmoFolder.add(state, 'ozone', 0.0, 2.0, 0.05).name('Ozono');
-  extraAtmoFolder.add(state, 'windSpeed', 0.0, 3.0, 0.05).name('Viento oleaje');
-  extraAtmoFolder
-    .add(state, 'fov', 24, 75, 1)
-    .name('FOV (°)')
-    .onChange(onCameraOrExposureChange);
-  extraAtmoFolder.close();
-
-  atmoRoot.close();
-
-  // 4. Opciones de Mar (Paso 1 Óptico + conmutador Paso 2 FFT Espectral GPU)
-  const waterFolder = gui.addFolder('Opciones de Mar');
-  waterFolder
-    .add(state.water, 'fftEnabled')
-    .name('Paso 2: Olas FFT (GPU)');
-  waterFolder
-    .add(state.water, 'planarReflections')
-    .name('Reflejo planar');
-  waterFolder
-    .add(state.water, 'langmuirStreaks')
-    .name('Estelas Langmuir (sutil)');
-  waterFolder
-    .add(state.water, 'waveHeight', 0.3, 1.8, 0.05)
-    .name('Altura oleaje');
-  waterFolder
-    .add(state.water, 'choppiness', 0.25, 1.8, 0.05)
-    .name('Afilado crestas (FFT)');
-  waterFolder
-    .add(state.water, 'windAngleDeg', 0, 360, 2)
-    .name('Dirección oleaje (°)');
-  waterFolder
-    .add(state.water, 'foamIntensity', 0.3, 1.6, 0.05)
-    .name('Intensidad espuma');
-  waterFolder.add(state.water, 'spray').name('Salpicaduras en rocas');
-  waterFolder.close();
-
-  // 4b. Postproceso (realismo)
-  const postFolder = gui.addFolder('Postproceso (realismo)');
-  postFolder.add(state.postfx, 'enabled').name('Activado');
-  postFolder.add(state.postfx, 'ao').name('Oclusión ambiental (GTAO)');
-  postFolder.add(state.postfx, 'aoIntensity', 0, 1, 0.05).name('Intensidad oclusión');
-  postFolder.add(state.postfx, 'smaa').name('Antialiasing (SMAA)');
-  postFolder.add(state.postfx, 'bloom').name('Bloom');
-  postFolder.add(state.postfx, 'bloomStrength', 0, 0.6, 0.01).name('Intensidad bloom');
-  postFolder.add(state.postfx, 'saturation', 0.5, 1.3, 0.01).name('Saturación');
-  postFolder.add(state.postfx, 'warmth', 0, 1, 0.05).name('Tono cálido/frío');
-  postFolder.close();
-
-  // 4c. Cámara & Óptica Fotográfica (activar/desactivar cada efecto individualmente)
-  const cameraFxFolder = gui.addFolder('Cámara & Óptica');
-  cameraFxFolder.add(state.postfx, 'agxPunchy').name('Contraste AgX Punchy');
-  cameraFxFolder.add(state.postfx, 'autoExposure').name('Auto-exposición (cuevas)');
-  cameraFxFolder.add(state.postfx, 'autoExposureStrength', 0, 1, 0.05).name('Fuerza auto-exposición');
-  cameraFxFolder.add(state.postfx, 'halation').name('Halation físico (bloom)');
-  cameraFxFolder.add(state.postfx, 'veilingGlare').name('Velo solar (glare)');
-  cameraFxFolder.add(state.postfx, 'glareStrength', 0, 0.8, 0.02).name('Intensidad velo solar');
-  cameraFxFolder.add(state.postfx, 'vignette').name('Viñeteo óptico (cos⁴)');
-  cameraFxFolder.add(state.postfx, 'vignetteStrength', 0, 1.0, 0.02).name('Intensidad viñeteo');
-  cameraFxFolder.add(state.postfx, 'sharpen').name('Nitidez RCAS');
-  cameraFxFolder.add(state.postfx, 'sharpenStrength', 0, 0.6, 0.02).name('Fuerza nitidez');
-  cameraFxFolder.add(state.postfx, 'lensDistortion').name('Distorsión de barril');
-  cameraFxFolder.add(state.postfx, 'barrelStrength', 0, 0.05, 0.002).name('Curvatura lente');
-  cameraFxFolder.add(state.postfx, 'chromaticAberration').name('Aberración cromática');
-  cameraFxFolder.add(state.postfx, 'caStrength', 0, 0.004, 0.0002).name('Fuerza aberración');
-  cameraFxFolder.add(state.postfx, 'sensorGrain').name('Grano sensor + dither');
-  cameraFxFolder.add(state.postfx, 'grainStrength', 0, 0.04, 0.001).name('Intensidad grano');
-  cameraFxFolder.close();
-
-  // 5. Cámara & Rendimiento
-  const perfFolder = gui.addFolder('Cámara y Rendimiento');
-  perfFolder
-    .add(state, 'cameraMode', CAMERA_MODE_LABELS)
-    .name('Modo cámara')
-    .onChange(() => {
-      pressedKeys.clear();
-      syncFromCamera();
-      const hint = document.getElementById('controls-hint');
-      if (hint) {
-        hint.textContent =
-          state.cameraMode === 'wasd'
-            ? 'WASD + Q/E: Mover cámara · Clic der: Mirar · Clic izq: Esculpir / Farallón / Arco · Shift: Invertir · 1–7: Pincel'
-            : 'Clic izq: Esculpir / Farallón (1 clic) / Arco (2 clics) · Shift: Invertir · Clic der: Orbitar · Rueda: Zoom · 1–7: Pincel';
+    items.forEach((item, idx) => {
+      if (item.kind === 'section') {
+        const sec = document.createElement('div');
+        sec.className = 'lcd-section';
+        sec.textContent = item.title;
+        menuContentEl.appendChild(sec);
+        return;
       }
+
+      const row = document.createElement('div');
+      row.className = 'lcd-row' + (idx === 0 ? ' selected' : '');
+
+      const label = document.createElement('span');
+      label.className = 'lcd-label';
+      label.textContent = item.label;
+      row.appendChild(label);
+
+      if (item.kind === 'toggle') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'cam-btn';
+        btn.style.padding = '2px 11px';
+        btn.style.fontSize = '11.5px';
+        const sync = () => {
+          const on = item.get();
+          btn.textContent = on ? 'ON' : 'OFF';
+          btn.classList.toggle('active', on);
+        };
+        sync();
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          item.set(!item.get());
+          sync();
+          btn.blur();
+        });
+        row.appendChild(btn);
+      } else if (item.kind === 'range') {
+        const wrap = document.createElement('div');
+        wrap.className = 'seg-wrap';
+
+        const btnPrev = document.createElement('button');
+        btnPrev.type = 'button';
+        btnPrev.className = 'seg-arrow';
+        btnPrev.textContent = '◀';
+
+        const bar = document.createElement('div');
+        bar.className = 'seg-bar';
+
+        const btnNext = document.createElement('button');
+        btnNext.type = 'button';
+        btnNext.className = 'seg-arrow';
+        btnNext.textContent = '▶';
+
+        const valSpan = document.createElement('span');
+        valSpan.className = 'seg-val';
+
+        const cells: HTMLSpanElement[] = [];
+        for (let i = 0; i < 8; i++) {
+          const c = document.createElement('span');
+          c.className = 'seg-cell';
+          bar.appendChild(c);
+          cells.push(c);
+        }
+
+        const draw = () => {
+          const cur = item.get();
+          const pct = Math.max(0, Math.min(1, (cur - item.min) / Math.max(item.max - item.min, 1e-6)));
+          const lit = Math.round(pct * 8);
+          for (let i = 0; i < 8; i++) cells[i].classList.toggle('on', i < lit);
+          const dec = item.decimals ?? 0;
+          valSpan.textContent = (dec > 0 ? cur.toFixed(dec) : String(Math.round(cur))) + (item.unit ?? '');
+        };
+        draw();
+
+        const snapVal = (raw: number): number => {
+          const clamped = Math.max(item.min, Math.min(item.max, raw));
+          return Math.round(clamped / item.step) * item.step;
+        };
+
+        btnPrev.addEventListener('click', (e) => {
+          e.stopPropagation();
+          item.set(snapVal(item.get() - item.step));
+          item.onCommit?.();
+          draw();
+          btnPrev.blur();
+        });
+        btnNext.addEventListener('click', (e) => {
+          e.stopPropagation();
+          item.set(snapVal(item.get() + item.step));
+          item.onCommit?.();
+          draw();
+          btnNext.blur();
+        });
+
+        const setFromPointer = (ev: PointerEvent) => {
+          const rect = bar.getBoundingClientRect();
+          const p = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+          item.set(snapVal(item.min + p * (item.max - item.min)));
+          draw();
+        };
+        bar.addEventListener('pointerdown', (ev) => {
+          ev.stopPropagation();
+          setFromPointer(ev);
+          const onMove = (m: PointerEvent) => setFromPointer(m);
+          const onUp = () => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            item.onCommit?.();
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        });
+
+        wrap.appendChild(btnPrev);
+        wrap.appendChild(bar);
+        wrap.appendChild(btnNext);
+        wrap.appendChild(valSpan);
+        row.appendChild(wrap);
+      } else if (item.kind === 'select') {
+        const sel = document.createElement('select');
+        sel.className = 'lcd-select';
+        const curVal = String(item.get());
+        for (const opt of item.options) {
+          const o = document.createElement('option');
+          o.value = String(opt.value);
+          o.textContent = opt.label;
+          if (o.value === curVal) o.selected = true;
+          sel.appendChild(o);
+        }
+        sel.addEventListener('click', (e) => e.stopPropagation());
+        sel.addEventListener('change', () => {
+          const match = item.options.find((o) => String(o.value) === sel.value);
+          if (match) item.set(match.value);
+          sel.blur();
+        });
+        row.appendChild(sel);
+      } else if (item.kind === 'action') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'cam-btn';
+        btn.style.padding = '3px 11px';
+        btn.style.fontSize = '11.5px';
+        btn.textContent = item.btn;
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          item.run();
+          btn.blur();
+        });
+        row.appendChild(btn);
+      }
+
+      row.addEventListener('click', () => {
+        menuContentEl.querySelectorAll('.lcd-row').forEach((r) => r.classList.remove('selected'));
+        row.classList.add('selected');
+      });
+
+      menuContentEl.appendChild(row);
     });
-  perfFolder.add(state, 'moveSpeed', 20, 260, 5).name('Velocidad WASD');
-  perfFolder
-    .add(state.performance, 'maxPixelRatio', {
-      '1.0 (Máx FPS)': 1.0,
-      '1.5 (Equilibrado)': 1.5,
-      '2.0 (Nativo)': 2.0,
-    })
-    .name('Escala DPR')
-    .onChange(() => terrainActions.onPerformanceChange());
-  perfFolder
-    .add(state.performance, 'renderScale', {
-      'Auto (baja si < 60 FPS)': 'auto',
-      '100 %': 1,
-      '85 %': 0.85,
-      '70 %': 0.7,
-      '50 %': 0.5,
-    })
-    .name('Resolución de render')
-    .onChange(() => terrainActions.onPerformanceChange());
-  perfFolder
-    .add(state.performance, 'shadowsEnabled')
-    .name('Sombras')
-    .onChange(() => terrainActions.onPerformanceChange());
-  perfFolder.close();
+  };
+
+  for (const btn of tabButtons) {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.tab as TabId | undefined;
+      if (!tab) return;
+      activeTab = tab;
+      for (const b of tabButtons) b.classList.toggle('tab-active', b === btn);
+      renderActiveTab();
+      btn.blur();
+    });
+  }
+
+  menuToggleBtn?.addEventListener('click', () => {
+    if (!menuEl || !menuToggleBtn) return;
+    const hidden = menuEl.classList.toggle('hidden');
+    menuToggleBtn.textContent = hidden ? '▸ MENU' : '■ MENU';
+    menuToggleBtn.classList.toggle('active', !hidden);
+    menuToggleBtn.setAttribute('aria-expanded', String(!hidden));
+    menuToggleBtn.blur();
+  });
 
   const refreshGUI = (): void => {
     syncToolHotbar();
-    for (const controller of gui.controllersRecursive()) {
-      controller.updateDisplay();
-    }
+    renderActiveTab();
   };
 
   const selectTool = (tool: BrushTool): void => {
     state.terrain.tool = tool;
     terrainActions.onBrushSettingsChange();
-    refreshGUI();
+    syncToolHotbar();
   };
 
   for (const btn of toolButtons) {
@@ -524,9 +1302,51 @@ export function createSceneControls(
       btn.blur();
     });
   }
-  syncToolHotbar();
+  for (const btn of formationButtons) {
+    btn.addEventListener('click', () => {
+      const kind = btn.dataset.formation as FormationKind | undefined;
+      if (kind) {
+        state.terrain.formationKind = kind;
+        state.terrain.tool = 'formation';
+        terrainActions.onBrushSettingsChange();
+        syncToolHotbar();
+        if (activeTab === 'formations') renderActiveTab();
+      }
+      btn.blur();
+    });
+  }
 
-  // Keyboard shortcuts: WASD movement + Digit1..7 + brush radius '[' / ']' + G erode burst
+  const guiAdapter: GuiAdapter = {
+    addFolder: () => ({
+      add: (obj, key) => ({
+        name: (rawLabel: string) => {
+          const clean = rawLabel.replace(/^[^\p{L}\p{N}]+/u, '').trim();
+          extraSystemItems.push({
+            kind: 'action',
+            label: clean,
+            btn: 'Abrir',
+            run: () => {
+              obj[key]?.();
+            },
+          });
+          if (activeTab === 'system') renderActiveTab();
+        },
+      }),
+      close: () => {},
+    }),
+    hide: () => {
+      menuEl?.classList.add('hidden');
+      menuToggleBtn?.classList.add('hidden');
+    },
+    destroy: () => {
+      menuEl?.classList.add('hidden');
+    },
+  };
+
+  syncToolHotbar();
+  renderActiveTab();
+
+  // Keyboard shortcuts: WASD movement + Digit1..6 (silent hotkeys) + brush radius '[' / ']'
   const MOVE_CODES = new Set([
     'KeyW',
     'KeyA',
@@ -549,7 +1369,8 @@ export function createSceneControls(
       (e.target instanceof HTMLInputElement &&
         e.target.type !== 'checkbox' &&
         e.target.type !== 'range') ||
-      e.target instanceof HTMLTextAreaElement
+      e.target instanceof HTMLTextAreaElement ||
+      e.target instanceof HTMLSelectElement
     ) {
       return;
     }
@@ -565,10 +1386,10 @@ export function createSceneControls(
     let toolIdx = -1;
     if (e.code.startsWith('Digit') || e.code.startsWith('Numpad')) {
       const n = Number(e.code.slice(-1));
-      if (n >= 1 && n <= 7) {
+      if (n >= 1 && n <= TOOL_ORDER.length) {
         toolIdx = n - 1;
       }
-    } else if (e.key >= '1' && e.key <= '7') {
+    } else if (e.key >= '1' && e.key <= String(TOOL_ORDER.length)) {
       toolIdx = Number(e.key) - 1;
     }
 
@@ -582,18 +1403,12 @@ export function createSceneControls(
       e.preventDefault();
       state.terrain.radius = Math.max(6, state.terrain.radius - 4);
       terrainActions.onBrushSettingsChange();
-      refreshGUI();
+      if (activeTab === 'terrain') renderActiveTab();
     } else if (e.key === ']' || e.code === 'BracketRight') {
       e.preventDefault();
       state.terrain.radius = Math.min(140, state.terrain.radius + 4);
       terrainActions.onBrushSettingsChange();
-      refreshGUI();
-    } else if (
-      (state.cameraMode === 'orbit' && (e.key === 'e' || e.key === 'E' || e.code === 'KeyE')) ||
-      e.code === 'KeyG'
-    ) {
-      e.preventDefault();
-      terrainActions.onErodeBurst();
+      if (activeTab === 'terrain') renderActiveTab();
     }
   };
 
@@ -606,7 +1421,7 @@ export function createSceneControls(
 
   return {
     orbit,
-    gui,
+    gui: guiAdapter,
     refreshGUI,
     update: updateControls,
     syncFromCamera,
@@ -619,7 +1434,6 @@ export function createSceneControls(
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);
       orbit.dispose();
-      gui.destroy();
     },
   };
 }

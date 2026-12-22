@@ -17,33 +17,83 @@
       </div>
     </div>
 
-    <div id="hud" aria-live="polite">
-      <div class="hud-row">
-        <div class="hud-badge">
-          <span id="gpu-dot" class="gpu-dot" aria-hidden="true"></span>
-          <span id="gpu-status">WebGPU Inicializando...</span>
+    <div id="hud" class="worn-chassis" aria-live="polite">
+      <span class="edge-chip-tl" aria-hidden="true"></span>
+      <div class="lcd-cavity hud-inner">
+        <div class="hud-row">
+          <div class="hud-badge">
+            <span id="gpu-dot" class="gpu-dot" aria-hidden="true"></span>
+            <span id="gpu-status">WebGPU Inicializando...</span>
+          </div>
+          <div class="hud-metrics">
+            <span id="fps-value">-- FPS</span>
+            <span class="hud-sep">·</span>
+            <span id="ms-value">-- ms</span>
+          </div>
         </div>
-        <div class="hud-metrics">
-          <span id="fps-value">-- FPS</span>
-          <span class="hud-sep">·</span>
-          <span id="ms-value">-- ms</span>
-        </div>
+        <div id="hud-hw" class="hud-hw">Detectando hardware...</div>
       </div>
-      <div id="hud-hw" class="hud-hw">Detectando hardware...</div>
     </div>
 
-    <div id="tool-hotbar" role="toolbar" aria-label="Herramientas de terreno">
-      <button type="button" class="tool-btn active" data-tool="strata"><kbd>1</kbd> Acantilado</button>
-      <button type="button" class="tool-btn" data-tool="carve"><kbd>2</kbd> Cala/Playa</button>
-      <button type="button" class="tool-btn" data-tool="smooth"><kbd>3</kbd> Suavizar</button>
-      <button type="button" class="tool-btn" data-tool="erode"><kbd>4</kbd> Erosión</button>
-      <button type="button" class="tool-btn" data-tool="arch"><kbd>5</kbd> Arco</button>
-      <button type="button" class="tool-btn" data-tool="spire"><kbd>6</kbd> Farallón</button>
-      <button type="button" class="tool-btn" data-tool="overhang"><kbd>7</kbd> Cueva/Vol.</button>
+    <button type="button" id="menu-toggle-btn" class="cam-btn active" aria-expanded="true" aria-controls="cam-menu">
+      ■ MENU
+    </button>
+
+    <aside id="cam-menu" class="worn-chassis" aria-label="Menú de configuración">
+      <span class="edge-chip-tl" aria-hidden="true"></span>
+      <span class="edge-chip-br" aria-hidden="true"></span>
+      <span class="screw screw-tl" aria-hidden="true"></span>
+      <span class="screw screw-tr" aria-hidden="true"></span>
+      <span class="screw screw-bl" aria-hidden="true"></span>
+      <span class="screw screw-br" aria-hidden="true"></span>
+
+      <div class="lcd-cavity cam-menu-lcd">
+        <div class="lcd-titlebar cam-menu-head">
+          <span id="cam-menu-title">Terreno y Pincel</span>
+          <span id="cam-menu-page">1 / 6</span>
+        </div>
+        <div class="cam-menu-body">
+          <nav id="cam-menu-tabs" class="cam-tab-rail" aria-label="Categorías">
+            <button type="button" class="tab-btn tab-active" data-tab="terrain" title="Terreno y Pincel">PINC</button>
+            <button type="button" class="tab-btn" data-tab="formations" title="Formaciones y Cuevas">FORM</button>
+            <button type="button" class="tab-btn" data-tab="atmo" title="Atmósfera y Sol">SOL</button>
+            <button type="button" class="tab-btn" data-tab="water" title="Opciones de Mar">MAR</button>
+            <button type="button" class="tab-btn" data-tab="optics" title="Cámara y Óptica">ÓPT</button>
+            <button type="button" class="tab-btn" data-tab="system" title="Vistas y Sistema">SYS</button>
+          </nav>
+          <div id="cam-menu-content" class="cam-menu-list"></div>
+        </div>
+        <div class="lcd-titlebar cam-menu-foot">
+          <span>[ [ ] ] Radio · Shift: Invertir</span>
+          <span class="cam-foot-accent">WASD: Volar</span>
+        </div>
+      </div>
+      <div class="knurl-strip" aria-hidden="true"></div>
+    </aside>
+
+    <div id="formation-subbar" class="worn-chassis hidden" role="toolbar" aria-label="Tipo de formación">
+      <span class="edge-chip-tl" aria-hidden="true"></span>
+      <span class="subbar-label">Tipo:</span>
+      <button type="button" class="cam-btn sub-btn active" data-formation="arch">Arco (2 clics)</button>
+      <button type="button" class="cam-btn sub-btn" data-formation="spire">Farallón</button>
+      <button type="button" class="cam-btn sub-btn" data-formation="blowhole">Bufón / Sima</button>
+      <button type="button" class="cam-btn sub-btn" data-formation="islet">Islote</button>
+      <button type="button" class="cam-btn sub-btn" data-formation="grotto">Gruta</button>
+    </div>
+
+    <div id="tool-hotbar" class="worn-chassis" role="toolbar" aria-label="Herramientas de terreno">
+      <span class="edge-chip-tl" aria-hidden="true"></span>
+      <span class="edge-chip-br" aria-hidden="true"></span>
+      <button type="button" class="cam-btn tool-btn active" data-tool="strata" title="Dar masa · Levantar acantilados (Shift: Excavar)">Alzar</button>
+      <button type="button" class="cam-btn tool-btn" data-tool="carve" title="Quitar masa · Tajar calas y playas (Shift: Alzar)">Excavar</button>
+      <button type="button" class="cam-btn tool-btn" data-tool="smooth" title="Suavizado rápido multi-radio">Suavizar</button>
+      <button type="button" class="cam-btn tool-btn" data-tool="flatten" title="Aplanar mesetas o playas (Shift: Nivel playa)">Aplanar</button>
+      <button type="button" class="cam-btn tool-btn" data-tool="overhang" title="Esculpir voladizos 3D (Shift: Excavar cueva)">Cuevas / 3D</button>
+      <button type="button" class="cam-btn tool-btn" data-tool="formation" title="Colocar formaciones geológicas">Formaciones ▸</button>
     </div>
 
     <div id="controls-hint">
-      WASD + Q/E: Mover cámara · Clic der: Mirar · Clic izq: Esculpir / Farallón / Arco · Shift: Invertir · 1–7: Pincel
+      WASD + Q/E: Mover cámara · Clic der: Mirar · Clic izq: Esculpir / Formaciones · Shift: Invertir / Nivel playa
     </div>
 
     <div id="error-overlay" class="hidden" role="alert">
