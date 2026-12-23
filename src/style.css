@@ -15,14 +15,16 @@ body {
   color: #e8eef7;
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
   -webkit-font-smoothing: antialiased;
 }
 
 #app {
   position: fixed;
   inset: 0;
-  width: 100vw;
-  height: 100vh;
 }
 
 #app canvas {
@@ -278,7 +280,8 @@ body {
   display: none;
 }
 
-#sound-btn {
+#sound-btn,
+#full-btn {
   min-width: 34px;
   padding: 5px 9px;
   font-size: 14px;
@@ -394,6 +397,7 @@ body {
 
 .cam-menu-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 2px 0;
 }
@@ -537,7 +541,9 @@ body {
   background: linear-gradient(180deg, #ebca88 0%, #bd8938 100%);
 }
 .seg-val {
-  width: 46px;
+  flex: none;
+  min-width: 46px;
+  white-space: nowrap;
   text-align: right;
   font-size: 12px;
   font-weight: 700;
@@ -804,4 +810,357 @@ body {
 
 .error-card a {
   color: #7dd3fc;
+}
+
+/* ---- Fingers ---- */
+.tool-icon {
+  display: none;
+  width: 24px;
+  height: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#look-btn,
+#full-btn[hidden],
+#touch-pad,
+#touch-pad.hidden,
+#brush-bar.hidden {
+  display: none;
+}
+
+.touch {
+  --edge: 10px;
+  --top: max(var(--edge), env(safe-area-inset-top));
+  --right: max(var(--edge), env(safe-area-inset-right));
+  --bottom: max(var(--edge), env(safe-area-inset-bottom));
+  --left: max(var(--edge), env(safe-area-inset-left));
+}
+
+/* The scene has gestures of its own; everywhere else a double tap does not zoom. */
+.touch canvas {
+  touch-action: none;
+}
+.touch button,
+.touch .worn-chassis {
+  touch-action: manipulation;
+}
+
+.touch #hud {
+  top: var(--top);
+  left: var(--left);
+  padding: 3px;
+}
+.touch .hud-inner {
+  padding: 6px 10px;
+}
+.touch #gpu-status,
+.touch .hud-hw,
+.touch .hud-sep,
+.touch #ms-value,
+.touch .lang-switch {
+  display: none;
+}
+.touch .hud-metrics {
+  padding-left: 0;
+  border-left: none;
+}
+
+.touch #top-right-controls {
+  top: var(--top);
+  right: var(--right);
+}
+.touch #top-right-controls .cam-btn {
+  min-width: 44px;
+  height: 40px;
+}
+.touch #full-btn {
+  font-size: 18px;
+}
+
+/* Tools: drawings, seven across the narrowest phone */
+.touch .tool-icon {
+  display: block;
+}
+.touch .tool-name {
+  display: none;
+}
+.touch #look-btn {
+  display: inline-flex;
+}
+.touch #tool-hotbar {
+  left: 50%;
+  bottom: var(--bottom);
+  transform: translateX(-50%);
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 5px;
+}
+.touch #tool-hotbar .cam-btn {
+  width: 45px;
+  height: 45px;
+  padding: 0;
+}
+.touch #formation-subbar,
+.touch #brush-bar {
+  position: fixed;
+  z-index: 20;
+  left: 50%;
+  bottom: calc(var(--bottom) + 66px);
+  transform: translateX(-50%);
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 16px);
+  padding: 5px 8px;
+}
+.touch #formation-subbar {
+  gap: 4px;
+}
+.touch #formation-subbar.hidden,
+.touch #brush-bar.hidden {
+  display: none;
+}
+.touch #formation-subbar .subbar-label {
+  display: none;
+}
+.touch .sub-btn {
+  height: 40px;
+  padding: 0 9px;
+}
+.touch #brush-bar .seg-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.touch #brush-bar .seg-bar {
+  flex: 1 1 104px;
+  min-width: 44px;
+}
+.touch #brush-bar .subbar-label {
+  white-space: nowrap;
+}
+@media (max-width: 480px) {
+  /* The tool is lit just below: its name can go when there is something else to say. */
+  .touch #brush-bar .subbar-label:has(~ .cam-btn:not([style*='none'])) {
+    display: none;
+  }
+}
+.touch #brush-bar .cam-btn {
+  height: 38px;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+
+/* What fingers do: said once */
+.touch #controls-hint {
+  left: 50%;
+  bottom: auto;
+  top: calc(var(--top) + 50px);
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  transform: translateX(-50%);
+  text-align: center;
+  font-size: 12px;
+  color: var(--lcd-text);
+  transition: opacity 0.5s ease;
+}
+.touch #controls-hint.gone,
+.touch.menu-open #controls-hint {
+  opacity: 0;
+}
+
+/* Stick to fly, buttons to rise and sink */
+.touch #touch-pad {
+  display: block;
+}
+.touch #touch-pad.hidden {
+  display: none;
+}
+.stick {
+  position: fixed;
+  left: calc(var(--left) + 6px);
+  bottom: calc(var(--bottom) + 128px);
+  z-index: 18;
+  width: 122px;
+  height: 122px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(20, 26, 30, 0.2) 34%, rgba(20, 26, 30, 0.5) 100%);
+  border: 2px solid rgba(174, 184, 192, 0.5);
+  box-shadow: inset 0 0 0 1px rgba(8, 11, 14, 0.5), 0 2px 12px rgba(0, 0, 0, 0.35);
+  touch-action: none;
+}
+.stick-knob {
+  width: 50px;
+  height: 50px;
+  border-radius: 50%;
+  background:
+    radial-gradient(ellipse 70% 55% at 50% 25%, rgba(255, 242, 204, 0.4) 0%, transparent 72%),
+    linear-gradient(180deg, #dfb166 0%, #a9792f 100%);
+  border: 2px solid var(--lcd-accent-lo);
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.5);
+  opacity: 0.92;
+}
+.lift {
+  position: fixed;
+  right: calc(var(--right) + 4px);
+  bottom: calc(var(--bottom) + 132px);
+  z-index: 18;
+  display: grid;
+  gap: 10px;
+}
+.lift .cam-btn {
+  width: 54px;
+  height: 52px;
+  font-size: 17px;
+  opacity: 0.86;
+  touch-action: none;
+}
+
+/* The menu comes up from below and leaves the scene in sight */
+.touch #cam-menu {
+  top: auto;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: auto;
+  max-width: none;
+  height: 56%;
+  z-index: 28;
+  padding: 4px 4px max(4px, env(safe-area-inset-bottom));
+}
+.touch #cam-menu .screw,
+.touch #cam-menu .knurl-strip,
+.touch #cam-menu .cam-menu-foot {
+  display: none;
+}
+.touch .cam-menu-body {
+  flex-direction: column;
+}
+.touch .cam-tab-rail {
+  width: auto;
+  flex-direction: row;
+  gap: 2px;
+  padding: 4px 3px 0;
+  border-right: none;
+  border-bottom: 2px solid #0b0e11;
+}
+.touch .tab-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 42px;
+  padding: 0;
+  font-size: 10.5px;
+  letter-spacing: 0;
+}
+.touch .tab-btn.tab-active {
+  margin-right: 0;
+}
+.touch .cam-menu-list {
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
+.touch .lcd-section {
+  padding: 9px 12px 7px;
+}
+.touch .lcd-row {
+  min-height: 52px;
+}
+.touch .lcd-label {
+  font-size: 13.5px;
+}
+.touch .lcd-row.range {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+}
+.touch .lcd-row .cam-btn {
+  min-width: 62px;
+  height: 38px;
+}
+.touch .lcd-choice .cam-btn,
+.touch .lcd-main .cam-btn {
+  min-height: 42px;
+}
+.touch .seg-wrap {
+  gap: 6px;
+}
+.touch .seg-arrow {
+  width: 40px;
+  height: 36px;
+  font-size: 13px;
+}
+.touch .seg-bar {
+  flex: 1;
+  gap: 3px;
+  height: 36px;
+  padding: 7px 6px;
+  touch-action: pan-y;
+}
+.touch .seg-cell {
+  flex: 1;
+  width: auto;
+  height: auto;
+}
+.touch .lcd-select {
+  max-width: 58%;
+  height: 40px;
+  /* Under 16 px, iPhones zoom the page in when it opens. */
+  font-size: 16px;
+}
+.touch #toast {
+  top: calc(var(--top) + 50px);
+  width: max-content;
+}
+
+/* On its side there is no height to spare: the menu goes to the right, and the tools between the thumbs */
+@media (orientation: landscape) {
+  .touch .stick {
+    bottom: calc(var(--bottom) + 8px);
+  }
+  .touch .lift {
+    bottom: calc(var(--bottom) + 14px);
+  }
+  .touch #cam-menu {
+    top: calc(var(--top) + 48px);
+    left: auto;
+    right: 0;
+    bottom: 0;
+    width: min(430px, 54%);
+    height: auto;
+    padding-right: max(4px, env(safe-area-inset-right));
+  }
+  .touch .cam-menu-body {
+    flex-direction: row;
+  }
+  .touch .cam-tab-rail {
+    width: 58px;
+    flex-direction: column;
+    padding: 3px 0 3px 3px;
+    border-right: 2px solid #0b0e11;
+    border-bottom: none;
+  }
+  .touch .tab-btn {
+    height: auto;
+    min-height: 0;
+  }
+  .touch .cam-menu-head {
+    padding: 5px 12px;
+  }
+}
+
+/* Tablets have room for the menu as it is on a computer */
+@media (min-width: 700px) and (min-height: 600px) {
+  .touch #cam-menu {
+    top: calc(var(--top) + 48px);
+    left: auto;
+    right: var(--right);
+    bottom: calc(var(--bottom) + 8px);
+    width: 430px;
+    height: auto;
+  }
 }

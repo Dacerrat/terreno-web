@@ -4,7 +4,6 @@ import {
   BufferGeometry,
   ClampToEdgeWrapping,
   DoubleSide,
-  Group,
   InstancedBufferAttribute,
   type DirectionalLight,
   InstancedBufferGeometry,
@@ -69,6 +68,9 @@ import { NearGrass } from './NearGrass.js';
 import { moundSprays, uprightSprays } from './sprays.js';
 import { drawnAt, type PlantArrays, type Ranked, rankPlants, thinned, type Thinning, THINNING } from './thinning.js';
 import { flowerGroup, flowerPlant, hedgePlant, scrubPlant, UPRIGHT } from './wildScrub.js';
+import { LIGHT } from '../core/device.js';
+import { fitToDevice } from '../terrain/terrainTextures.js';
+import { StillGroup } from '../core/StillGroup.js';
 
 export interface GrassStats {
   activeChunks: number;
@@ -650,14 +652,16 @@ interface VegetationChunkEntry {
   planted: PlantedSpecies[];
 }
 
-const MEADOW_LOD_DIST = 48.0;
-const MEADOW_MAX_DIST = 185.0;
-const PLUME_MAX_DIST = 128.0;
+/** Phones draw plants less far; the ground is painted with them from there on. */
+const SEEN = LIGHT ? 0.6 : 1;
+const MEADOW_LOD_DIST = 48.0 * SEEN;
+const MEADOW_MAX_DIST = 185.0 * SEEN;
+const PLUME_MAX_DIST = 128.0 * SEEN;
 const GROUNDCOVER_MAX_DIST = 44.0; // Ultra-dense close-up carpet ring ONLY (< 44 m)
-const SHRUB_LOD_DIST = 76.0; // Cap shadow-casting shrub LOD0 at 76 m -> +10-15 FPS in wide views!
-const SHRUB_MAX_DIST = 460.0; // Extended to 460 m -> distant islands keep real 3D scrub volume!
-const FERN_MAX_DIST = 96.0;
-const FLOWER_MAX_DIST = 110.0;
+const SHRUB_LOD_DIST = 76.0 * SEEN; // Cap shadow-casting shrub LOD0 at 76 m -> +10-15 FPS in wide views!
+const SHRUB_MAX_DIST = 460.0 * SEEN; // Extended to 460 m -> distant islands keep real 3D scrub volume!
+const FERN_MAX_DIST = 96.0 * SEEN;
+const FLOWER_MAX_DIST = 110.0 * SEEN;
 const LOD_HYSTERESIS = 5.0;
 
 /**
@@ -705,7 +709,7 @@ function scrubPicture(
 }
 
 export class ProceduralGrass {
-  public readonly group = new Group();
+  public readonly group = new StillGroup();
   /** Set on real maps: closed scrub in patches (see landCover.ts), also on slopes of up to ~50 degrees, and fields. */
   private land: RealLand | null = null;
   /** Reflection of the sky on leaves. Full strength veils plants with grey when the light comes from behind them. */
@@ -785,14 +789,14 @@ export class ProceduralGrass {
       this.createBotanicalMaterial(kind, uSunDir, uTime, uWindSpeed, uWindDir, skyShader, atlas, far, sprays);
 
     const loader = new TextureLoader();
-    this.atlasAlbedo = loader.load(`${import.meta.env.BASE_URL}textures/foliage/atlas_albedo.png`);
+    this.atlasAlbedo = loader.load(`${import.meta.env.BASE_URL}textures/foliage/atlas_albedo.png`, fitToDevice);
     this.atlasAlbedo.colorSpace = SRGBColorSpace;
     this.atlasAlbedo.wrapS = ClampToEdgeWrapping;
     this.atlasAlbedo.wrapT = ClampToEdgeWrapping;
     this.atlasAlbedo.minFilter = LinearMipmapLinearFilter;
     this.atlasAlbedo.anisotropy = 4;
 
-    this.atlasNormal = loader.load(`${import.meta.env.BASE_URL}textures/foliage/atlas_normal.png`);
+    this.atlasNormal = loader.load(`${import.meta.env.BASE_URL}textures/foliage/atlas_normal.png`, fitToDevice);
     this.atlasNormal.colorSpace = NoColorSpace;
     this.atlasNormal.wrapS = ClampToEdgeWrapping;
     this.atlasNormal.wrapT = ClampToEdgeWrapping;
@@ -2162,6 +2166,7 @@ export class ProceduralGrass {
     const loader = new TextureLoader();
     const load = async (name: string, colorSpace: typeof SRGBColorSpace | typeof NoColorSpace): Promise<Texture> => {
       const t = await loader.loadAsync(`${import.meta.env.BASE_URL}textures/foliage/${name}.webp`);
+      fitToDevice(t);
       t.colorSpace = colorSpace;
       t.minFilter = LinearMipmapLinearFilter;
       t.anisotropy = 4;

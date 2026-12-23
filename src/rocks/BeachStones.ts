@@ -1,6 +1,5 @@
 import {
   type BufferGeometry,
-  Group,
   InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
@@ -16,6 +15,7 @@ import { Driftline } from './Driftline.js';
 import { FallenBlocks } from './FallenBlocks.js';
 import type { RockAssetKey, RockAssetMap } from './rockAssets.js';
 import { FLAT, random, type StoneLook, stoneMaterial, wearRound } from './stoneMaterial.js';
+import { StillGroup } from '../core/StillGroup.js';
 
 const CELL = 8; // metres
 const DETAIL_REACH = 9;
@@ -59,8 +59,8 @@ const emptySet = (): StoneSet => ({ matrix: SHAPES.map(() => []), colour: SHAPES
  * where storms heap them up, so there is no pattern to find.
  */
 export class BeachStones {
-  public readonly group = new Group();
-  private readonly stones = new Group();
+  public readonly group = new StillGroup();
+  private readonly stones = new StillGroup();
   private readonly blocks: FallenBlocks;
   private readonly driftline = new Driftline();
   private readonly cells = new Map<string, StoneCell>();

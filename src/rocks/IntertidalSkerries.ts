@@ -1,4 +1,4 @@
-import { Group, Mesh } from 'three';
+import { Mesh } from 'three';
 import {
   abs,
   clamp,
@@ -25,6 +25,7 @@ import type { TerrainTextures } from '../terrain/terrainTextures.js';
 import type { RockAssetKey, RockAssetMap } from './rockAssets.js';
 
 import { skyVisibilityVertex } from '../lighting/skyVisibility.js';
+import { StillGroup } from '../core/StillGroup.js';
 const SKERRY_KEYS: RockAssetKey[] = ['cragRock', 'angularBlock', 'cliffBlockA'];
 
 /**
@@ -33,7 +34,7 @@ const SKERRY_KEYS: RockAssetKey[] = ['cragRock', 'angularBlock', 'cliffBlockA'];
  * Uses real scanned Poly Haven .glb rock meshes with soaked algae/kelp intertidal PBR (roughness ~0.18).
  */
 export class IntertidalSkerries {
-  public readonly group = new Group();
+  public readonly group = new StillGroup();
   private readonly material: MeshStandardNodeMaterial;
   private readonly assets: RockAssetMap;
   private meshes: Mesh[] = [];

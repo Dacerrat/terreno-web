@@ -43,6 +43,7 @@ import {
   wildCoverNode,
   uBladeReach,
 } from './landCover.js';
+import { DETAIL } from '../core/device.js';
 
 /** Real width of the photographed surfaces, metres. Sampling them at any other size makes the cliff look like a model. */
 export const PALE_ROCK_SIZE = 4.3;
@@ -444,7 +445,7 @@ function paintPlants(o: CanopyView & { pasture: Node<'float'>; scan: Node<'vec3'
   const relief = mix(float(0.75), float(0.34), open).mul(near.oneMinus());
   const towardsSun = o.sunDir.mul(smoothstep(0.0, 0.2, o.sunDir.y));
   // Among real blades of grass the ground is what one sees between them: old leaves in their shade.
-  const under = smoothstep(uBladeReach, uBladeReach.mul(0.7), camDist).mul(planted).mul(mix(cover.glade.mul(0.5).add(0.5), float(0.8), pasture));
+  const under = smoothstep(uBladeReach.div(DETAIL), uBladeReach.mul(0.7 / DETAIL), camDist).mul(planted).mul(mix(cover.glade.mul(0.5).add(0.5), float(0.8), pasture));
   return [
     mix(wild, mix(sward, bushes, field.hedge), pasture).mul(mix(vec3(1.0), vec3(0.56, 0.52, 0.48), under)),
     // Leaves let light through, so the plants look a little towards the sun wherever they stand. The ground must do the

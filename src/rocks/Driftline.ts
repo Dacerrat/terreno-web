@@ -3,7 +3,6 @@ import {
   BufferGeometry,
   DoubleSide,
   Euler,
-  Group,
   InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
@@ -18,6 +17,7 @@ import { valueNoise2D } from '../terrain/cliffGeology.js';
 import { wrackLine } from '../terrain/landCover.js';
 import { CellSweep } from './CellSweep.js';
 import { random } from './stoneMaterial.js';
+import { StillGroup } from '../core/StillGroup.js';
 
 const WEED_REACH = 46; // metres; beyond, the painted line stands in for it
 const WOOD_REACH = 260;
@@ -36,7 +36,7 @@ interface Kind {
  * trunk bleached by sun and salt.
  */
 export class Driftline {
-  public readonly group = new Group();
+  public readonly group = new StillGroup();
   private world: KarstSDFWorld | null = null;
   private readonly kinds: Kind[];
   private readonly sweep = new CellSweep(CELL, 320, 41);

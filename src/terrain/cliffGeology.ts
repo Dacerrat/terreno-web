@@ -28,6 +28,7 @@ import {
 import type Node from 'three/src/nodes/core/Node.js';
 import { NOISE_LATTICE_SIZE, noiseLatticeTexture } from './noiseLattice.js';
 import { waveSize } from '../scene/CoastalWaves.js';
+import { DETAIL } from '../core/device.js';
 
 export const hash21 = Fn(([p]: [Node<'vec2'>]) => {
   const p3 = fract(vec3(p.x, p.y, p.x).mul(0.1031)).toVar();
@@ -297,7 +298,7 @@ export function evaluateCliffGeology(
   // Limestone beds ~3-5 m thick: each bed is a near-flat tread ending in a short steep riser, with a
   // dark undercut seam where the softer marl between beds has weathered back. Drawn as a normal
   // perturbation (so ledges catch the sun) plus an albedo seam, both faded with distance (anti-aliasing).
-  const camDistGeo = length(wPos.sub(cameraPosition));
+  const camDistGeo = length(wPos.sub(cameraPosition)).div(DETAIL);
   const reliefFade = smoothstep(320.0, 70.0, camDistGeo);
   const seamFade = smoothstep(220.0, 45.0, camDistGeo);
   // Direction across the beds (strata-plane normal, tilted by the regional fold).

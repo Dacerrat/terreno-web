@@ -115,6 +115,10 @@ export class ScenePersistence {
 
   start(): void {
     setInterval(() => void this.autosaveTick(), 1000);
+    // A phone may close the page for good once one looks at something else.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && !this.d.isBusy()) void this.flush();
+    });
     this.buildGui();
     this.enableDrop();
   }

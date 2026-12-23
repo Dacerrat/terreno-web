@@ -1,3 +1,5 @@
+import { LIGHT } from '../core/device.js';
+
 /** Files of public/sounds, cut out of field recordings by scripts/build-sounds.py. */
 export type SoundName =
   | 'roar' | 'surf' | 'wash' | 'breakerSmall' | 'breakerMedium' | 'breakerBig' | 'sandUp' | 'stonesUp' | 'stonesBack' | 'lap'
@@ -83,7 +85,7 @@ export class SoundBank {
       try {
         const file = await this.fetched(`${name}.ogg`);
         // Needs no permission to play, so the sounds are ready by the time the page is first clicked.
-        const buffer = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await file.arrayBuffer());
+        const buffer = await new OfflineAudioContext(1, 1, LIGHT ? 32000 : RATE).decodeAudioData(await file.arrayBuffer());
         this.kits.set(name, index[name].takes.map((t) => ({ buffer, at: t.at / RATE, for: t.for / RATE, gain: t.gain, lead: t.lead ?? 0 })));
       } catch (e) {
         console.warn(`[TerrenoWeb] Falta el sonido ${name}:`, e);

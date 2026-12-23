@@ -189,6 +189,10 @@ export class HorizonWater {
     });
     planarReflection.target.rotateX(-Math.PI / 2);
     this.planarReflection = planarReflection;
+    // The mirrored scene is a second picture to draw: not at all while nobody looks at it.
+    const mirror = planarReflection.reflector;
+    const draw = mirror.updateBefore.bind(mirror);
+    mirror.updateBefore = (frame) => ((this.uPlanarReflEnabled.value as number) > 0 ? draw(frame) : false);
 
     const material = new MeshStandardNodeMaterial({
       fog: true,

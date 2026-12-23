@@ -3,7 +3,6 @@ import {
   BufferGeometry,
   type Camera,
   Frustum,
-  Group,
   InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
@@ -17,6 +16,7 @@ import { TERRAIN_HALF_WORLD } from '../terrain/TerrainGPU.js';
 import type { TerrainTextures } from '../terrain/terrainTextures.js';
 import type { RockAssetKey, RockAssetMap } from './rockAssets.js';
 import { createCliffRockMaterial } from './rockMaterial.js';
+import { StillGroup } from '../core/StillGroup.js';
 
 // Compact CPU-packed hierarchical shoreline talus & beach debris clusters:
 // - Packs ONLY active valid rocks (typically ~250-550 total!) and sets exact `mesh.count = activeCount`
@@ -114,7 +114,7 @@ interface CompactRockLayer {
 }
 
 export class CliffRocksGPU {
-  public readonly group = new Group();
+  public readonly group = new StillGroup();
   public readonly materials: Record<RockAssetKey, MeshStandardNodeMaterial>;
   private readonly layers: CompactRockLayer[] = [];
   private readonly coreLayer: CompactRockLayer;

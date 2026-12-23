@@ -1,4 +1,4 @@
-import { BufferAttribute, BufferGeometry, Group, Mesh, PlaneGeometry, Texture, Vector3 } from 'three';
+import { BufferAttribute, BufferGeometry, Mesh, PlaneGeometry, Texture, Vector3 } from 'three';
 import {
   abs,
   attribute,
@@ -66,6 +66,7 @@ import {
   rotateUV2D,
   samplePrecomputedTriplanarNormalOffset,
 } from '../terrain/cliffGeology.js';
+import { DETAIL, LIGHT } from '../core/device.js';
 import { loadTurf, type TerrainTextures, type TurfTextures } from '../terrain/terrainTextures.js';
 import {
   KarstSDFWorld,
@@ -86,12 +87,15 @@ import { MeshFarm } from './MeshFarm.js';
 import type { RealMap } from './realMap.js';
 
 import { skyVisibilityVertex, uBounceLight } from '../lighting/skyVisibility.js';
+import { StillGroup } from '../core/StillGroup.js';
 export interface KarstBuildStats {
   activeChunks: number;
   totalTriangles: number;
   buildMs: number;
 }
 
+/** Phones get the coarser mesh everywhere: a quarter of the triangles. */
+const restLod = (world: KarstSDFWorld, cx: number, cz: number): ChunkGeoLOD => (LIGHT ? 1 : chunkRestLod(world, cx, cz));
 const WATERLINE_COARSE = 384; // 384x384 (~2.4 m/cell across 920 m) crisp shoreline & skerry surf contour!
 const MIN_INLAND_POOL_AREA_M2 = 12.0; // Allows small rock pools/charcas (~4 m across); closes only minuscule puddles!
 const MIN_INLAND_POOL_DEPTH_M = 0.16;
@@ -103,7 +107,7 @@ export interface RockMaterials {
 }
 
 export class KarstTerrainMesh {
-  public readonly group = new Group();
+  public readonly group = new StillGroup();
   /** Rock materials of the current map: chunks near the camera / beyond 180 m. */
   public get material(): MeshStandardNodeMaterial {
     return this.materials.near;
@@ -286,7 +290,8 @@ export class KarstTerrainMesh {
     const triWeights = powN.div(max(powN.x.add(powN.y).add(powN.z), 0.0001));
 
     const toCam = cameraPosition.sub(wPos);
-    const camDist = length(toCam);
+    // On phones every detail fades out nearer.
+    const camDist = length(toCam).div(DETAIL);
 
     const verticalTexAngle = layered ? float(0.2) : this.uStrataAngleRad.sub(Math.PI * 0.5);
     const cRot = cos(verticalTexAngle);
@@ -760,8 +765,8 @@ export class KarstTerrainMesh {
    * the transition at 180 m (166 m hysteresis) is 100% visually seamless!
    */
   public updateChunkMaterialLOD(camPos: Vector3): void {
-    const farDistSq = 180.0 * 180.0;
-    const nearDistSq = 166.0 * 166.0;
+    const farDistSq = (180.0 * DETAIL) ** 2;
+    const nearDistSq = (166.0 * DETAIL) ** 2;
     const list = this.activeMeshList;
     for (let i = 0; i < list.length; i++) {
       const mesh = list[i];
@@ -997,7 +1002,7 @@ export class KarstTerrainMesh {
           const slot = next++;
           const cz = Math.floor(slot / CHUNK_COUNT_XZ);
           const cx = slot - cz * CHUNK_COUNT_XZ;
-          const lod = chunkRestLod(world, cx, cz);
+          const lod = restLod(world, cx, cz);
           const geometry = await farm.build(world, cx, cz, params, lod);
           this.chunkGeoLOD[slot] = lod;
           this.swapChunkGeometry(slot, cx, cz, geometry);
@@ -1019,7 +1024,7 @@ export class KarstTerrainMesh {
     for (let slot = 0; slot < total; slot++) {
       const cz = Math.floor(slot / CHUNK_COUNT_XZ);
       const cx = slot - cz * CHUNK_COUNT_XZ;
-      this.rebuildSingleChunk(world, cx, cz, params, false, chunkRestLod(world, cx, cz));
+      this.rebuildSingleChunk(world, cx, cz, params, false, restLod(world, cx, cz));
       if (performance.now() - pausedAt > 100) {
         await onProgress((slot + 1) / total);
         pausedAt = performance.now();
@@ -1045,7 +1050,7 @@ export class KarstTerrainMesh {
 
     for (let cz = 0; cz < CHUNK_COUNT_XZ; cz++) {
       for (let cx = 0; cx < CHUNK_COUNT_XZ; cx++) {
-        this.rebuildSingleChunk(world, cx, cz, params, false, chunkRestLod(world, cx, cz));
+        this.rebuildSingleChunk(world, cx, cz, params, false, restLod(world, cx, cz));
       }
     }
 
@@ -1180,7 +1185,7 @@ export class KarstTerrainMesh {
       const cx = slot - cz * CHUNK_COUNT_XZ;
       // Quick and coarse first; the chunk settles at its own detail later, on another thread if there is one.
       const quick = fastDragAO || this.threads !== null;
-      const lod = quick ? 1 : chunkRestLod(world, cx, cz);
+      const lod = quick ? 1 : restLod(world, cx, cz);
       if (quick && this.finalFlags[slot] === 0) {
         this.finalFlags[slot] = 1;
         this.finalQueue.push(slot);
@@ -1257,7 +1262,7 @@ export class KarstTerrainMesh {
       this.finalFlags[slot] = 0;
       const cz = Math.floor(slot / CHUNK_COUNT_XZ);
       const cx = slot - cz * CHUNK_COUNT_XZ;
-      const lod = chunkRestLod(world, cx, cz);
+      const lod = restLod(world, cx, cz);
       const stamp = this.stamps[slot];
       this.underWay++;
       farm

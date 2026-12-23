@@ -1,4 +1,4 @@
-import { BufferAttribute, BufferGeometry, Group, type Material, Mesh, type Vector3 } from 'three';
+import { BufferAttribute, BufferGeometry, type Material, Mesh, type Vector3 } from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   cameraPosition,
@@ -31,6 +31,7 @@ import { valueNoise2D } from '../terrain/cliffGeology.js';
 import { fieldColour, fieldNode, meadowColour, PLANTED_BELT, scrubColour, wildCoverNode } from '../terrain/landCover.js';
 import { canopyAt, type CanopyView } from '../terrain/layeredRock.js';
 import { PlantedMaterial } from '../terrain/PlantedMaterial.js';
+import { StillGroup } from '../core/StillGroup.js';
 
 const CHUNK = (SDF_HALF_XZ * 2) / CHUNK_COUNT_XZ; // 48 m
 const TILE = 4; // chunks per side of one mesh
@@ -47,7 +48,7 @@ const DETAIL_OFF = 145;
  * mesh. None of it can be sculpted.
  */
 export class SurroundingTerrain {
-  public readonly group = new Group();
+  public readonly group = new StillGroup();
   private shown: RealMap | null = null;
   private rock: RockMaterials | null = null;
   private readonly ring: Mesh[] = [];

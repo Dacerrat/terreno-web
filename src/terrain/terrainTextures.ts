@@ -9,6 +9,7 @@ import {
   Texture,
   TextureLoader,
 } from 'three';
+import { LIGHT } from '../core/device.js';
 
 export interface PBRTextureSet {
   diff: Texture;
@@ -29,6 +30,20 @@ export interface TerrainTextures {
   sand: PBRHeightTextureSet;
   beach: PBRTextureSet;
   grass: PBRHeightTextureSet;
+}
+
+/** On phones, pictures of more than 1024 px are halved: a quarter of the memory, on a screen where nobody can tell. */
+export function fitToDevice(tex: Texture): void {
+  const img = tex.image as HTMLImageElement;
+  if (!LIGHT || Math.max(img.width, img.height) <= 1024) return;
+  const canvas = document.createElement('canvas');
+  canvas.width = img.width / 2;
+  canvas.height = img.height / 2;
+  const ctx = canvas.getContext('2d')!;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  tex.image = canvas;
+  tex.needsUpdate = true;
 }
 
 function configureTexture(tex: Texture, isColor: boolean): void {

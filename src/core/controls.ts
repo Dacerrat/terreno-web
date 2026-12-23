@@ -1,10 +1,12 @@
-import { Euler, MOUSE, PerspectiveCamera, Vector3 } from 'three';
+import { Euler, MOUSE, PerspectiveCamera, TOUCH, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { formatHour } from '../atmosphere/solarPosition.js';
 import type { AtmosphereState, BrushTool, FormationKind, WeatherName } from './state.js';
 import { applyGale, applyTimeOfDay, applyWeather, WEATHER_NAMES } from './state.js';
-import { getControlsHint, getLang, L, onLangChange, setLang, type Lang } from './i18n.js';
+import { getQuality, isHandheld, type Quality, setQuality } from './device.js';
+import { getControlsHint, getLang, getTouchHint, L, onLangChange, setLang, type Lang } from './i18n.js';
 import { isRealMap, type MapId, REAL_MAPS, type RealMapId } from './maps.js';
+import { type Brush, TouchControls } from './touchControls.js';
 import type { SoundSettings } from '../audio/soundSettings.js';
 
 /** Minimal adapter compatible with ScenePersistence.ts (`gui.addFolder().add().name()`). */
@@ -23,6 +25,8 @@ export interface SceneControls {
   gui: GuiAdapter;
   refreshGUI: () => void;
   update: (dtSec: number) => boolean;
+  /** What a finger holds when it is not looking around. */
+  setBrush: (brush: Brush) => void;
   syncFromCamera: (lookTarget?: Vector3) => void;
   dispose: () => void;
 }
@@ -55,25 +59,31 @@ export interface TerrainActions {
   onClearOverhangs: () => void;
   onJumpView: (view: WorldViewId) => void;
   onPerformanceChange: () => void;
+  /** Distance from a point to the ground, below zero inside it. */
+  distanceToGround: (x: number, y: number, z: number) => number;
+  /** Saves the scene and loads the page again. */
+  onReload: () => void;
 }
 
 type TabId = 'terrain' | 'formations' | 'map' | 'atmo' | 'water' | 'sound' | 'optics' | 'system';
 
+interface RangeItem {
+  kind: 'range';
+  label: string;
+  get: () => number;
+  set: (v: number) => void;
+  min: number;
+  max: number;
+  step: number;
+  unit?: string;
+  decimals?: number;
+  format?: (v: number) => string;
+  onCommit?: () => void;
+}
+
 type MenuItem =
   | { kind: 'section'; title: string }
-  | {
-      kind: 'range';
-      label: string;
-      get: () => number;
-      set: (v: number) => void;
-      min: number;
-      max: number;
-      step: number;
-      unit?: string;
-      decimals?: number;
-      format?: (v: number) => string;
-      onCommit?: () => void;
-    }
+  | RangeItem
   | {
       kind: 'toggle';
       label: string;
@@ -218,6 +228,15 @@ export function createSceneControls(
     orbit.target.copy(camera.position).addScaledVector(flyFwd, 80.0);
   };
 
+  const turn = (right: number, down: number): void => {
+    flyEuler.setFromQuaternion(camera.quaternion, 'YXZ');
+    flyEuler.y -= right;
+    flyEuler.x = Math.max(-1.42, Math.min(1.42, flyEuler.x - down));
+    flyEuler.z = 0;
+    camera.quaternion.setFromEuler(flyEuler);
+    syncOrbitTargetAhead();
+  };
+
   const onCanvasPointerDown = (e: PointerEvent): void => {
     if (state.cameraMode !== 'wasd' || e.button !== 2) return;
     isRightLooking = true;
@@ -236,12 +255,7 @@ export function createSceneControls(
     if (Math.abs(dx) + Math.abs(dy) > 0) {
       rightDragMoved = true;
     }
-    const sensitivity = 0.0034;
-    flyEuler.y -= dx * sensitivity;
-    flyEuler.x = Math.max(-1.42, Math.min(1.42, flyEuler.x - dy * sensitivity));
-    flyEuler.z = 0;
-    camera.quaternion.setFromEuler(flyEuler);
-    syncOrbitTargetAhead();
+    turn(dx * 0.0034, dy * 0.0034);
   };
 
   const onWindowPointerUp = (e: PointerEvent): void => {
@@ -271,6 +285,72 @@ export function createSceneControls(
   window.addEventListener('pointerup', onWindowPointerUp);
   window.addEventListener('blur', onWindowBlur);
 
+  // ---- Fingers ----
+  /** Room kept between the camera and the ground, metres. */
+  const ROOM = 1.6;
+  const away = new Vector3();
+  /** Goes along the ground instead of through it: the stick is steered by eye, and it is easy to go too low. */
+  const flyBy = (step: Vector3): void => {
+    const p = camera.position;
+    const gap = terrainActions.distanceToGround;
+    const was = gap(p.x, p.y, p.z);
+    p.add(step);
+    if (p.y < 2.5) p.y = 2.5;
+    const now = gap(p.x, p.y, p.z);
+    // One who is already inside the rock is let out, not held in.
+    if (now < ROOM && was > -0.5) {
+      const e = 0.6;
+      away.set(
+        gap(p.x + e, p.y, p.z) - gap(p.x - e, p.y, p.z),
+        gap(p.x, p.y + e, p.z) - gap(p.x, p.y - e, p.z),
+        gap(p.x, p.y, p.z + e) - gap(p.x, p.y, p.z - e),
+      );
+      if (away.lengthSq() > 1e-6) p.addScaledVector(away.normalize(), ROOM - now);
+      if (gap(p.x, p.y, p.z) < 0) p.sub(step).addScaledVector(away, ROOM - now);
+    }
+    syncOrbitTargetAhead();
+  };
+
+  /** Fingers look around until a tool is taken. */
+  let lookingAround = true;
+  let turned = false;
+  /** Second thing that the tool in hand does. */
+  let other = false;
+  const touch = new TouchControls({
+    scene: domElement,
+    flying: () => state.cameraMode === 'wasd',
+    holding: () => (lookingAround ? 'nothing' : ['formation', 'arch', 'spire'].includes(state.terrain.tool) ? 'stamp' : 'brush'),
+    other: () => other,
+    turn: (dx, dy) => {
+      // The same swipe turns as much on any screen.
+      const k = 2.3 / Math.max(420, Math.min(window.innerWidth, 900));
+      turn(dx * k, dy * k);
+      turned = true;
+    },
+    advance: (px) => {
+      camera.getWorldDirection(flyFwd);
+      flyBy(flyMove.copy(flyFwd).multiplyScalar(px * state.moveSpeed * 0.0034));
+      turned = true;
+    },
+  });
+  const syncTouchMode = (): void => {
+    const on = document.body.classList.contains('touch');
+    touch.padVisible = on && state.cameraMode === 'wasd';
+    orbit.touches = { ONE: lookingAround ? TOUCH.ROTATE : null, TWO: lookingAround ? TOUCH.DOLLY_PAN : TOUCH.DOLLY_ROTATE };
+  };
+  // Laptops with a touch screen change from one way to the other.
+  window.addEventListener(
+    'pointerdown',
+    (e) => {
+      const on = e.pointerType === 'touch';
+      if (e.pointerType === 'pen' || document.body.classList.contains('touch') === on) return;
+      document.body.classList.toggle('touch', on);
+      refreshGUI();
+    },
+    { capture: true },
+  );
+  document.body.classList.toggle('touch', isHandheld);
+
   let sinceSync = 0;
   const updateControls = (dtSec: number): boolean => {
     // The hour, and what hangs from it, moves on by itself.
@@ -285,8 +365,21 @@ export function createSceneControls(
       return false;
     }
     orbit.enabled = false;
+    const looked = turned;
+    turned = false;
+    if (touch.moving) {
+      camera.getWorldDirection(flyFwd);
+      flyRight.crossVectors(flyFwd, camera.up).normalize();
+      // Barely pushed it creeps, all the way it flies.
+      const push = Math.hypot(touch.stick.x, touch.stick.y);
+      const speed = state.moveSpeed * dtSec;
+      flyMove.set(0, touch.lift * 0.45 * speed, 0);
+      flyMove.addScaledVector(flyFwd, touch.stick.y * push * speed).addScaledVector(flyRight, touch.stick.x * push * speed);
+      flyBy(flyMove);
+      return true;
+    }
     if (pressedKeys.size === 0) {
-      return rightDragMoved && isRightLooking;
+      return looked || (rightDragMoved && isRightLooking);
     }
 
     camera.getWorldDirection(flyFwd);
@@ -317,6 +410,13 @@ export function createSceneControls(
   const toolButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>('#tool-hotbar .tool-btn'),
   );
+  const lookButton = document.getElementById('look-btn') as HTMLButtonElement | null;
+  lookButton?.addEventListener('click', () => {
+    lookButton.blur();
+    lookingAround = true;
+    terrainActions.onBrushSettingsChange();
+    syncToolHotbar();
+  });
   const formationSubbar = document.getElementById('formation-subbar');
   const formationButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>('#formation-subbar .sub-btn'),
@@ -340,6 +440,25 @@ export function createSceneControls(
     menuEl?.classList.add('hidden');
     topRightControls?.classList.add('hidden');
   }
+
+  let hintTimer = 0;
+  let hintShown = '';
+  /** What fingers do now. It is said once, and goes away by itself. */
+  const syncTouchHint = (): void => {
+    const hint = document.getElementById('controls-hint');
+    if (!hint) return;
+    if (!onTouch()) {
+      hint.classList.remove('gone');
+      return;
+    }
+    const text = getTouchHint(state.cameraMode, lookingAround ? null : state.terrain.tool, state.terrain.formationKind);
+    hint.textContent = text;
+    if (text === hintShown) return;
+    hintShown = text;
+    hint.classList.remove('gone');
+    window.clearTimeout(hintTimer);
+    hintTimer = window.setTimeout(() => hint.classList.add('gone'), 6000);
+  };
 
   const syncStaticLabels = (): void => {
     const lang = getLang();
@@ -376,15 +495,25 @@ export function createSceneControls(
     for (const btn of toolButtons) {
       const tool = btn.dataset.tool as BrushTool | undefined;
       if (tool && toolLabels[tool]) {
-        btn.textContent = toolLabels[tool][0];
-        btn.title = toolLabels[tool][1];
+        const [name, title] = toolLabels[tool];
+        const face = btn.querySelector('.tool-name');
+        if (face) face.textContent = name;
+        btn.dataset.name = name.replace(' ▸', '');
+        btn.setAttribute('aria-label', btn.dataset.name);
+        btn.title = title;
       }
+    }
+    if (lookButton) {
+      const name = L('Look', 'Mirar');
+      const face = lookButton.querySelector('.tool-name');
+      if (face) face.textContent = name;
+      lookButton.setAttribute('aria-label', name);
     }
 
     const formationLabels: Record<FormationKind, string> = {
-      arch: L('Arch (2 clicks)', 'Arco (2 clics)'),
+      arch: onTouch() ? L('Arch', 'Arco') : L('Arch (2 clicks)', 'Arco (2 clics)'),
       spire: L('Sea Stack', 'Farallón'),
-      blowhole: L('Blowhole', 'Bufón / Sima'),
+      blowhole: onTouch() ? L('Blowhole', 'Bufón') : L('Blowhole', 'Bufón / Sima'),
       islet: L('Islet', 'Islote'),
       grotto: L('Sea Cave', 'Gruta'),
     };
@@ -399,6 +528,7 @@ export function createSceneControls(
     if (hint) {
       hint.textContent = getControlsHint(state.cameraMode);
     }
+    syncTouchHint();
   };
 
   for (const btn of langButtons) {
@@ -428,13 +558,162 @@ export function createSceneControls(
     setSound(!terrainActions.sound.on);
   });
 
+  /** Arrows, bar and value of something that goes from least to most. */
+  const makeRange = (item: RangeItem): { el: HTMLElement; draw: () => void } => {
+    const wrap = document.createElement('div');
+    wrap.className = 'seg-wrap';
+
+    const btnPrev = document.createElement('button');
+    btnPrev.type = 'button';
+    btnPrev.className = 'seg-arrow';
+    btnPrev.textContent = '◀';
+
+    const bar = document.createElement('div');
+    bar.className = 'seg-bar';
+
+    const btnNext = document.createElement('button');
+    btnNext.type = 'button';
+    btnNext.className = 'seg-arrow';
+    btnNext.textContent = '▶';
+
+    const valSpan = document.createElement('span');
+    valSpan.className = 'seg-val';
+
+    const cells: HTMLSpanElement[] = [];
+    for (let i = 0; i < 8; i++) {
+      const c = document.createElement('span');
+      c.className = 'seg-cell';
+      bar.appendChild(c);
+      cells.push(c);
+    }
+
+    const draw = () => {
+      const cur = item.get();
+      const pct = Math.max(0, Math.min(1, (cur - item.min) / Math.max(item.max - item.min, 1e-6)));
+      const lit = Math.round(pct * 8);
+      for (let i = 0; i < 8; i++) cells[i].classList.toggle('on', i < lit);
+      const dec = item.decimals ?? 0;
+      valSpan.textContent = item.format?.(cur) ?? (dec > 0 ? cur.toFixed(dec) : String(Math.round(cur))) + (item.unit ?? '');
+    };
+    draw();
+
+    const snapVal = (raw: number): number => {
+      const clamped = Math.max(item.min, Math.min(item.max, raw));
+      return Math.round(clamped / item.step) * item.step;
+    };
+
+    btnPrev.addEventListener('click', (e) => {
+      e.stopPropagation();
+      item.set(snapVal(item.get() - item.step));
+      item.onCommit?.();
+      draw();
+      btnPrev.blur();
+    });
+    btnNext.addEventListener('click', (e) => {
+      e.stopPropagation();
+      item.set(snapVal(item.get() + item.step));
+      item.onCommit?.();
+      draw();
+      btnNext.blur();
+    });
+
+    const setFromPointer = (ev: PointerEvent) => {
+      const rect = bar.getBoundingClientRect();
+      const p = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      item.set(snapVal(item.min + p * (item.max - item.min)));
+      draw();
+    };
+    bar.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      // A finger may be about to scroll the list: it counts once it goes sideways, or when it is lifted.
+      let sure = ev.pointerType !== 'touch';
+      const startX = ev.clientX;
+      if (sure) setFromPointer(ev);
+      const onMove = (m: PointerEvent) => {
+        if (m.pointerId !== ev.pointerId) return;
+        sure ||= Math.abs(m.clientX - startX) > 5;
+        if (sure) setFromPointer(m);
+      };
+      const done = (m: PointerEvent) => {
+        if (m.pointerId !== ev.pointerId) return;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', done);
+        window.removeEventListener('pointercancel', done);
+        if (m.type === 'pointerup' && !sure) setFromPointer(m);
+        if (m.type === 'pointerup' || sure) item.onCommit?.();
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', done);
+      window.addEventListener('pointercancel', done);
+    });
+
+    wrap.appendChild(btnPrev);
+    wrap.appendChild(bar);
+    wrap.appendChild(btnNext);
+    wrap.appendChild(valSpan);
+    return { el: wrap, draw };
+  };
+
+  const onTouch = (): boolean => document.body.classList.contains('touch');
+
+  // The size of the brush and what else it does, within reach of the thumb.
+  const brushBar = document.createElement('div');
+  brushBar.id = 'brush-bar';
+  brushBar.className = 'worn-chassis hidden';
+  const brushName = document.createElement('span');
+  brushName.className = 'subbar-label';
+  const brushRadius = makeRange({
+    kind: 'range',
+    label: '',
+    min: 6,
+    max: 140,
+    step: 2,
+    unit: ' m',
+    get: () => state.terrain.radius,
+    set: (v) => {
+      state.terrain.radius = v;
+      terrainActions.onBrushSettingsChange();
+      if (activeTab === 'terrain') syncRows();
+    },
+  });
+  const brushOther = document.createElement('button');
+  brushOther.type = 'button';
+  brushOther.className = 'cam-btn';
+  brushOther.addEventListener('click', () => {
+    brushOther.blur();
+    if (state.terrain.tool === 'overhang') state.terrain.overhangMode = state.terrain.overhangMode === 'carve' ? 'push' : 'carve';
+    else other = !other;
+    syncToolHotbar();
+    syncRows();
+  });
+  brushBar.append(brushName, brushRadius.el, brushOther);
+  document.getElementById('tool-hotbar')?.before(brushBar);
+
   const syncToolHotbar = (): void => {
+    const fingers = onTouch();
+    const resting = fingers && lookingAround;
+    const { tool } = state.terrain;
+    lookButton?.classList.toggle('active', resting);
     for (const btn of toolButtons) {
-      btn.classList.toggle('active', btn.dataset.tool === state.terrain.tool);
+      btn.classList.toggle('active', !resting && btn.dataset.tool === tool);
     }
     if (formationSubbar) {
-      formationSubbar.classList.toggle('hidden', state.terrain.tool !== 'formation');
+      formationSubbar.classList.toggle('hidden', resting || tool !== 'formation');
     }
+    brushBar.classList.toggle('hidden', !fingers || resting || tool === 'formation');
+    brushName.textContent = toolButtons.find((b) => b.dataset.tool === tool)?.dataset.name ?? '';
+    brushRadius.draw();
+    brushOther.style.display = tool === 'overhang' || tool === 'flatten' ? '' : 'none';
+    if (tool === 'overhang') {
+      const carving = state.terrain.overhangMode === 'carve';
+      brushOther.textContent = carving ? L('Carving', 'Excavando') : L('Adding', 'Añadiendo');
+      brushOther.classList.toggle('active', carving);
+    } else {
+      brushOther.textContent = L('Beach level', 'Nivel de playa');
+      brushOther.classList.toggle('active', other);
+    }
+    syncTouchMode();
+    syncTouchHint();
     for (const btn of formationButtons) {
       btn.classList.toggle('active', btn.dataset.formation === state.terrain.formationKind);
     }
@@ -1307,23 +1586,21 @@ export function createSceneControls(
             kind: 'select',
             label: L('Camera mode', 'Modo cámara'),
             options: [
-              { label: L('WASD Free-fly (Right-click look)', 'WASD Libre (Clic der: mirar)'), value: 'wasd' },
-              { label: L('Classic Orbit (Right-click)', 'Órbita clásica (Clic der)'), value: 'orbit' },
+              { label: onTouch() ? L('Free flight', 'Vuelo libre') : L('WASD Free-fly (Right-click look)', 'WASD Libre (Clic der: mirar)'), value: 'wasd' },
+              { label: onTouch() ? L('Orbit', 'Órbita') : L('Classic Orbit (Right-click)', 'Órbita clásica (Clic der)'), value: 'orbit' },
             ],
             get: () => state.cameraMode,
             set: (v) => {
               state.cameraMode = v as 'wasd' | 'orbit';
               pressedKeys.clear();
               syncFromCamera();
-              const hint = document.getElementById('controls-hint');
-              if (hint) {
-                hint.textContent = getControlsHint(state.cameraMode);
-              }
+              syncStaticLabels();
+              syncTouchMode();
             },
           },
           {
             kind: 'range',
-            label: L('WASD speed', 'Velocidad WASD'),
+            label: L('Flight speed', 'Velocidad de vuelo'),
             min: 20,
             max: 260,
             step: 10,
@@ -1334,9 +1611,24 @@ export function createSceneControls(
           },
           {
             kind: 'select',
+            label: L('Quality (reloads)', 'Calidad (recarga)'),
+            options: [
+              { label: L('Automatic', 'Automática'), value: 'auto' },
+              { label: L('High', 'Alta'), value: 'full' },
+              { label: L('Light (phones)', 'Ligera (móviles)'), value: 'light' },
+            ],
+            get: () => getQuality(),
+            set: (v) => {
+              setQuality(v as Quality);
+              terrainActions.onReload();
+            },
+          },
+          {
+            kind: 'select',
             label: L('DPR scale', 'Escala DPR'),
             options: [
               { label: L('1.0 (Max FPS)', '1.0 (Máx FPS)'), value: 1.0 },
+              { label: L('1.25 (Phones)', '1.25 (Móviles)'), value: 1.25 },
               { label: L('1.5 (Balanced)', '1.5 (Equilibrado)'), value: 1.5 },
               { label: L('2.0 (Native)', '2.0 (Nativo)'), value: 2.0 },
             ],
@@ -1350,7 +1642,7 @@ export function createSceneControls(
             kind: 'select',
             label: L('Render scale', 'Resolución render'),
             options: [
-              { label: 'Auto (< 60 FPS)', value: 'auto' },
+              { label: L('Automatic', 'Automática'), value: 'auto' },
               { label: '100 %', value: 1 },
               { label: '85 %', value: 0.85 },
               { label: '70 %', value: 0.7 },
@@ -1448,7 +1740,7 @@ export function createSceneControls(
       }
 
       const row = document.createElement('div');
-      row.className = 'lcd-row' + (idx === 0 ? ' selected' : '');
+      row.className = `lcd-row ${item.kind}${idx === 0 ? ' selected' : ''}`;
 
       const label = document.createElement('span');
       label.className = 'lcd-label';
@@ -1476,88 +1768,9 @@ export function createSceneControls(
         });
         row.appendChild(btn);
       } else if (item.kind === 'range') {
-        const wrap = document.createElement('div');
-        wrap.className = 'seg-wrap';
-
-        const btnPrev = document.createElement('button');
-        btnPrev.type = 'button';
-        btnPrev.className = 'seg-arrow';
-        btnPrev.textContent = '◀';
-
-        const bar = document.createElement('div');
-        bar.className = 'seg-bar';
-
-        const btnNext = document.createElement('button');
-        btnNext.type = 'button';
-        btnNext.className = 'seg-arrow';
-        btnNext.textContent = '▶';
-
-        const valSpan = document.createElement('span');
-        valSpan.className = 'seg-val';
-
-        const cells: HTMLSpanElement[] = [];
-        for (let i = 0; i < 8; i++) {
-          const c = document.createElement('span');
-          c.className = 'seg-cell';
-          bar.appendChild(c);
-          cells.push(c);
-        }
-
-        const draw = () => {
-          const cur = item.get();
-          const pct = Math.max(0, Math.min(1, (cur - item.min) / Math.max(item.max - item.min, 1e-6)));
-          const lit = Math.round(pct * 8);
-          for (let i = 0; i < 8; i++) cells[i].classList.toggle('on', i < lit);
-          const dec = item.decimals ?? 0;
-          valSpan.textContent = item.format?.(cur) ?? (dec > 0 ? cur.toFixed(dec) : String(Math.round(cur))) + (item.unit ?? '');
-        };
-        draw();
+        const { el, draw } = makeRange(item);
         rowSyncs.push(draw);
-
-        const snapVal = (raw: number): number => {
-          const clamped = Math.max(item.min, Math.min(item.max, raw));
-          return Math.round(clamped / item.step) * item.step;
-        };
-
-        btnPrev.addEventListener('click', (e) => {
-          e.stopPropagation();
-          item.set(snapVal(item.get() - item.step));
-          item.onCommit?.();
-          draw();
-          btnPrev.blur();
-        });
-        btnNext.addEventListener('click', (e) => {
-          e.stopPropagation();
-          item.set(snapVal(item.get() + item.step));
-          item.onCommit?.();
-          draw();
-          btnNext.blur();
-        });
-
-        const setFromPointer = (ev: PointerEvent) => {
-          const rect = bar.getBoundingClientRect();
-          const p = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-          item.set(snapVal(item.min + p * (item.max - item.min)));
-          draw();
-        };
-        bar.addEventListener('pointerdown', (ev) => {
-          ev.stopPropagation();
-          setFromPointer(ev);
-          const onMove = (m: PointerEvent) => setFromPointer(m);
-          const onUp = () => {
-            window.removeEventListener('pointermove', onMove);
-            window.removeEventListener('pointerup', onUp);
-            item.onCommit?.();
-          };
-          window.addEventListener('pointermove', onMove);
-          window.addEventListener('pointerup', onUp);
-        });
-
-        wrap.appendChild(btnPrev);
-        wrap.appendChild(bar);
-        wrap.appendChild(btnNext);
-        wrap.appendChild(valSpan);
-        row.appendChild(wrap);
+        row.appendChild(el);
       } else if (item.kind === 'select') {
         const sel = document.createElement('select');
         sel.className = 'lcd-select';
@@ -1613,14 +1826,31 @@ export function createSceneControls(
     });
   }
 
-  menuToggleBtn?.addEventListener('click', () => {
+  const showMenu = (on: boolean): void => {
     if (!menuEl || !menuToggleBtn) return;
-    const hidden = menuEl.classList.toggle('hidden');
-    menuToggleBtn.textContent = hidden ? '▸ MENU' : '■ MENU';
-    menuToggleBtn.classList.toggle('active', !hidden);
-    menuToggleBtn.setAttribute('aria-expanded', String(!hidden));
+    menuEl.classList.toggle('hidden', !on);
+    document.body.classList.toggle('menu-open', on);
+    menuToggleBtn.textContent = on ? '■ MENU' : '▸ MENU';
+    menuToggleBtn.classList.toggle('active', on);
+    menuToggleBtn.setAttribute('aria-expanded', String(on));
+  };
+  menuToggleBtn?.addEventListener('click', () => {
+    showMenu(!!menuEl?.classList.contains('hidden'));
     menuToggleBtn.blur();
   });
+  if (!isBenchMode) showMenu(!isHandheld);
+
+  const fullButton = document.getElementById('full-btn') as HTMLButtonElement | null;
+  if (fullButton) {
+    // iPhones have no full screen for pages: added to the home screen, it opens without bars.
+    fullButton.hidden = !document.fullscreenEnabled;
+    fullButton.addEventListener('click', () => {
+      fullButton.blur();
+      const done = document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+      void done.catch(() => undefined);
+    });
+    document.addEventListener('fullscreenchange', () => fullButton.classList.toggle('active', !!document.fullscreenElement));
+  }
 
   const refreshGUI = (): void => {
     syncStaticLabels();
@@ -1629,6 +1859,9 @@ export function createSceneControls(
   };
 
   const selectTool = (tool: BrushTool): void => {
+    // On a phone, the tool in hand is put away by touching it again.
+    lookingAround = onTouch() && !lookingAround && state.terrain.tool === tool;
+    other = false;
     state.terrain.tool = tool;
     terrainActions.onBrushSettingsChange();
     syncToolHotbar();
@@ -1649,6 +1882,7 @@ export function createSceneControls(
       if (kind) {
         state.terrain.formationKind = kind;
         state.terrain.tool = 'formation';
+        lookingAround = false;
         terrainActions.onBrushSettingsChange();
         syncToolHotbar();
         if (activeTab === 'formations') renderActiveTab();
@@ -1775,6 +2009,9 @@ export function createSceneControls(
     gui: guiAdapter,
     refreshGUI,
     update: updateControls,
+    setBrush: (brush) => {
+      touch.brush = brush;
+    },
     syncFromCamera,
     dispose: () => {
       unsubLang();

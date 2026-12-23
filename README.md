@@ -47,6 +47,18 @@ Editor de costa kárstica asturiana en tiempo real, en el navegador: esculpe aca
 | Cancelar arco (2 clics) | **Esc** o clic derecho |
 | Silenciar | **M** |
 
+En móviles y tabletas:
+
+| Acción | Dedos |
+|---|---|
+| Mirar | Arrastrar un dedo, con el ojo elegido en la barra |
+| Volar | Palanca de la izquierda; **▲** y **▼** suben y bajan |
+| Esculpir / colocar | Elegir herramienta y usar un dedo; volver a tocarla la suelta |
+| Mirar y avanzar con una herramienta en la mano | Dos dedos: arrastrar y pellizcar |
+| Radio, nivel de playa, añadir o excavar | Barra que aparece sobre las herramientas |
+
+Hace falta un navegador con WebGPU ([situación actual](https://web.dev/blog/webgpu-supported-major-browsers)): Chrome 121 con Android 12, o iOS 26, o posteriores. Los móviles usan una versión ligera (menos sombras, sin reflejo de la costa en el mar, detalle más cercano); se cambia en `SYS › Calidad` o con `?quality=light|full`.
+
 ### Parámetros de URL
 
 - `?view=` abre directamente una vista: `diablo`, `silencio`, `gulpiyuri`, `bufones` o `pradera` (p. ej. <https://dacerrat.github.io/terreno-web/?view=gulpiyuri>).

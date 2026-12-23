@@ -1,4 +1,5 @@
 import { Box3, BufferAttribute, BufferGeometry, Sphere, Vector3 } from 'three';
+import { LIGHT } from '../core/device.js';
 import type { KarstSDFWorld } from './KarstSDF.js';
 import type { KarstSDFParams } from './karstTypes.js';
 import type { MeshReply, MeshRequest } from './meshWorker.js';
@@ -40,7 +41,7 @@ export class MeshFarm {
   /** Null where the browser gives no threads: the caller meshes on its own then. */
   public static create(): MeshFarm | null {
     try {
-      const count = Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 4) - 2));
+      const count = Math.min(LIGHT ? 2 : 4, Math.max(1, (navigator.hardwareConcurrency || 4) - 2));
       return new MeshFarm(
         Array.from({ length: count }, () => new Worker(new URL('./meshWorker.ts', import.meta.url), { type: 'module' })),
       );

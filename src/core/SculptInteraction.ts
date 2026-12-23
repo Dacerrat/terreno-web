@@ -86,16 +86,23 @@ export class SculptInteraction {
         this.cancelArchPlacement();
       }
     });
-    domEl.addEventListener('pointermove', (e) => this.onPointerMove(e));
-    domEl.addEventListener('pointerleave', () => {
-      this.pointerInside = false;
-      this.rayPickDirty = true;
-      this.d.karstTerrain.uPickActive.value = 0.0;
-      this.isSculpting = false;
-      this.captureStrokePending = false;
-    });
-    domEl.addEventListener('pointerdown', (e) => this.onPointerDown(e));
-    window.addEventListener('pointerup', (e) => this.onPointerUp(e));
+    // Fingers come through `touchControls.ts`, which knows whether they are looking around or sculpting.
+    const mouse = (f: (e: PointerEvent) => void) => (e: PointerEvent): void => {
+      if (e.pointerType !== 'touch') f(e);
+    };
+    domEl.addEventListener('pointermove', mouse((e) => this.aim(e.clientX, e.clientY, e.shiftKey)));
+    domEl.addEventListener('pointerleave', mouse(() => this.leave()));
+    domEl.addEventListener('pointerdown', mouse((e) => this.onPointerDown(e)));
+    window.addEventListener('pointerup', mouse((e) => this.onPointerUp(e)));
+  }
+
+  /** Nothing is being pointed at any more. */
+  leave(): void {
+    this.pointerInside = false;
+    this.rayPickDirty = true;
+    this.d.karstTerrain.uPickActive.value = 0.0;
+    this.isSculpting = false;
+    this.captureStrokePending = false;
   }
 
   private updatePointerNDC(clientX: number, clientY: number): void {
@@ -156,11 +163,12 @@ export class SculptInteraction {
     }
   }
 
-  private onPointerMove(e: PointerEvent): void {
+  /** Shows where the tool would work. `other`: the second thing it does (Shift). */
+  aim(x: number, y: number, other = this.karstCarveUndercut): void {
     this.pointerInside = true;
     this.rayPickDirty = true;
-    this.karstCarveUndercut = e.shiftKey;
-    this.updatePointerNDC(e.clientX, e.clientY);
+    this.karstCarveUndercut = other;
+    this.updatePointerNDC(x, y);
 
     if (this.isDrawingArch && this.archStartPoint) {
       if (this.isSDF) {
@@ -201,12 +209,15 @@ export class SculptInteraction {
     }
     orbit.mouseButtons.LEFT = null;
 
-    if (e.button !== 0) return;
+    if (e.button === 0) this.press(e.clientX, e.clientY, e.shiftKey);
+  }
 
+  /** Uses the tool: one that sculpts goes on until `release`. */
+  press(x: number, y: number, other: boolean): void {
     this.pointerInside = true;
     this.rayPickDirty = true;
-    this.karstCarveUndercut = e.shiftKey;
-    this.updatePointerNDC(e.clientX, e.clientY);
+    this.karstCarveUndercut = other;
+    this.updatePointerNDC(x, y);
 
     const tool = this.d.state.terrain.tool;
     if (this.isSDF) {
@@ -220,7 +231,7 @@ export class SculptInteraction {
       } else {
         this.isSculpting = true;
         // Tool 4 (Aplanar): Shift+Click snaps directly to flat sandy beach level (+0.65 m)!
-        if (tool === 'flatten' && e.shiftKey) {
+        if (tool === 'flatten' && other) {
           this.karstFlattenTargetY = 0.65;
         } else {
           this.karstFlattenTargetY = hit ? this.lastKarstPickPoint.y : 2.0;
@@ -354,8 +365,10 @@ export class SculptInteraction {
       }
       return;
     }
-    if (e.button !== 0) return;
+    if (e.button === 0) this.release();
+  }
 
+  release(): void {
     if (this.isSculpting) {
       this.isSculpting = false;
       this.captureStrokePending = false;

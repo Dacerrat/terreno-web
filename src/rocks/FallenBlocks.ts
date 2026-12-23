@@ -1,7 +1,6 @@
 import {
   type BufferGeometry,
   Euler,
-  Group,
   InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
@@ -15,6 +14,7 @@ import { valueNoiseAt } from '../terrain/landCover.js';
 import { CellSweep } from './CellSweep.js';
 import type { RockAssetKey, RockAssetMap } from './rockAssets.js';
 import { FLAT, type StoneLook, stoneMaterial, wearRound } from './stoneMaterial.js';
+import { StillGroup } from '../core/StillGroup.js';
 
 const CELL = 10; // metres
 const MAX_PER_SHAPE = 2200;
@@ -66,7 +66,7 @@ const ramp = (a: number, b: number, x: number): number => Math.min(1, Math.max(0
  * bottom, where they rolled to, and loose ones around. They lie under cliffs, sculpted arches included, and nowhere else.
  */
 export class FallenBlocks {
-  public readonly group = new Group();
+  public readonly group = new StillGroup();
   private readonly meshes: InstancedMesh[][] = SHAPES.map(() => []);
   private world: KarstSDFWorld | null = null;
   private laid = SHAPES.map(emptyBlocks);

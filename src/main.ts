@@ -21,6 +21,7 @@ import { SkyEnvironmentIBL } from './atmosphere/SkyEnvironmentIBL.js';
 import { SunLighting } from './atmosphere/SunLighting.js';
 import { applyGrassBenchmarkCamera, resolveInitialCamera, WORLD_VIEWS } from './core/cameraViews.js';
 import { createSceneControls, type SceneControls, type WorldViewId } from './core/controls.js';
+import { isHandheld, LIGHT } from './core/device.js';
 import { Hud, hideOverlaysForBenchmark, setGpuStatus, showError } from './core/hud.js';
 import { L } from './core/i18n.js';
 import { createAssetLoadingManager, hideLoading, loadingSteps, nextPaint, setLoading, showLoading } from './core/loadingScreen.js';
@@ -61,7 +62,17 @@ async function bootstrap(): Promise<void> {
 
   if (!('gpu' in navigator) || !navigator.gpu) {
     showError(
-      'Tu navegador no expone navigator.gpu. Usa Chrome, Edge o Firefox recientes con WebGPU habilitado.',
+      !window.isSecureContext
+        ? L('WebGPU only works on https pages (or on localhost).', 'WebGPU solo funciona en páginas https (o en localhost).')
+        : isHandheld
+          ? L(
+              'This browser has no WebGPU. On Android use Chrome 121 or later with Android 12 or later; on iPhone and iPad, iOS 26 or later.',
+              'Este navegador no tiene WebGPU. En Android usa Chrome 121 o posterior con Android 12 o posterior; en iPhone y iPad, iOS 26 o posterior.',
+            )
+          : L(
+              'This browser has no WebGPU. Use a recent Chrome, Edge, Firefox or Safari.',
+              'Este navegador no tiene WebGPU. Usa Chrome, Edge, Firefox o Safari recientes.',
+            ),
     );
     return;
   }
@@ -109,7 +120,8 @@ async function bootstrap(): Promise<void> {
   }
 
   const renderer = new WebGPURenderer({
-    antialias: true,
+    // The picture is smoothed afterwards; phones do without a second time.
+    antialias: !LIGHT,
     powerPreference: 'high-performance',
   });
   renderer.toneMapping = state.toneMapping === 'agx' ? AgXToneMapping : ACESFilmicToneMapping;
@@ -117,7 +129,7 @@ async function bootstrap(): Promise<void> {
   renderer.shadowMap.enabled = state.performance.shadowsEnabled;
   // Render resolution: device pixel ratio (capped) times a fixed or automatic scale. Captures always
   // render at full scale so they stay comparable.
-  const dynamicResolution = new DynamicResolution(60, 0.6);
+  const dynamicResolution = LIGHT ? new DynamicResolution(40, 0.5) : new DynamicResolution(60, 0.6);
   const applyPixelRatio = (): void => {
     const setting = state.performance.renderScale;
     const scale = isBenchmarkMode ? 1 : setting === 'auto' ? dynamicResolution.scale : setting;
@@ -475,7 +487,8 @@ async function bootstrap(): Promise<void> {
     soundSettings,
   );
   if (!isBenchmarkMode) {
-    for (const gesture of ['pointerdown', 'keydown'] as const) window.addEventListener(gesture, () => sound.wake(), { capture: true });
+    // A finger only counts as permission once it is lifted.
+    for (const gesture of ['pointerdown', 'pointerup', 'keydown'] as const) window.addEventListener(gesture, () => sound.wake(), { capture: true });
   }
 
   controls = createSceneControls(camera, renderer.domElement, state, syncCameraAndExposure, {
@@ -601,6 +614,8 @@ async function bootstrap(): Promise<void> {
       interaction.rayPickDirty = true;
     },
     onPerformanceChange: syncPerformance,
+    distanceToGround: (x, y, z) => (isSDF() ? karstWorld.evalMacroSDF(x, y, z, 0) : 1e3),
+    onReload: () => void persistence.flush().finally(() => window.location.reload()),
   });
 
   // Frame the natural stone arch, leaning fin & cove cleanly on startup
@@ -618,6 +633,7 @@ async function bootstrap(): Promise<void> {
     interaction.rayPickDirty = true;
   });
   interaction.attach();
+  controls.setBrush(interaction);
 
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;

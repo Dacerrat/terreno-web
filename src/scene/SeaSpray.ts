@@ -51,8 +51,9 @@ import { type CoastField, SWELL_PERIOD, waveSize, waveSizeAt } from './CoastalWa
 import type { HorizonWater } from './HorizonWater.js';
 
 import { seaSunVisibilityAt, skyVisibilityAt } from '../lighting/skyVisibility.js';
+import { LIGHT } from '../core/device.js';
 const MAX_SITES = 260;
-const MAX_PARTICLES = 24000;
+const MAX_PARTICLES = LIGHT ? 9000 : 24000;
 /** Those of one rock: all there are room for, and not more than it takes to look like water. */
 const perSite = (sites: number): number => Math.min(320, Math.floor(MAX_PARTICLES / Math.max(1, sites)));
 const SCAN_STEP = 2.5; // metres between coastline probes

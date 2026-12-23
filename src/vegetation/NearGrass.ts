@@ -1,8 +1,9 @@
-import { Box3, type BufferGeometry, Color, type DirectionalLight, Frustum, Group, Matrix4, Mesh, type PerspectiveCamera, Vector3 } from 'three';
+import { Box3, type BufferGeometry, Color, type DirectionalLight, Frustum, Matrix4, Mesh, type PerspectiveCamera, Vector3 } from 'three';
 import { atomicAdd, atomicStore, bool, float, Fn, If, instanceIndex, length, storage, uint, uniform, vec4 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { type ComputeNode, IndirectStorageBufferAttribute, StorageBufferAttribute, type WebGPURenderer } from 'three/webgpu';
 import { ROCK_DETAIL_LAYER } from '../rocks/CliffRocksGPU.js';
+import { LIGHT } from '../core/device.js';
 import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
 import type { RealLand } from '../sdf/realMap.js';
 import { uBladeReach } from '../terrain/landCover.js';
@@ -22,15 +23,16 @@ import {
   stalkShape,
 } from './grassBlades.js';
 import { CELL, type Ground, growPage, PAGE, PAGES, readSoil, type Soil, sortTriangles, type Suitability } from './grassCells.js';
+import { StillGroup } from '../core/StillGroup.js';
 
 const CHUNK = 48;
 const SIDE = CHUNK / CELL;
 /** Cells along one side of the editable square. */
 const ACROSS = Math.round((SDF_HALF_XZ * 2) / CELL);
 /** Metres to the last blade; the painted tufts of ProceduralGrass start before it and go on from there. */
-const REACH = 92;
+const REACH = LIGHT ? 66 : 92;
 /** Pages the GPU has room for, 8 KB each. Clump numbers have to fit in CLUMP_BITS. */
-const POOL = 2900;
+const POOL = LIGHT ? 1550 : 2900;
 /** Milliseconds a frame may spend on new grass, and while there is none around the camera. */
 const BUDGET = 2.2;
 const BUDGET_EMPTY = 7;
@@ -60,7 +62,7 @@ interface Cell {
  * through the clumps, keeps those in view, fewer and wider with distance, and draws them with one of three shapes.
  */
 export class NearGrass {
-  public readonly group = new Group();
+  public readonly group = new StillGroup();
   /** Metres to where the blades end now: less than REACH while cells are still being planted. */
   public readonly uReach = uBladeReach;
   private readonly uDensity = uniform(1);
@@ -290,7 +292,8 @@ export class NearGrass {
   }
 
   private plant(eye: Vector3, dt: number): void {
-    const until = performance.now() + (this.uReach.value < REACH * 0.5 ? BUDGET_EMPTY : BUDGET);
+    // Frames that take longer can spare longer.
+    const until = performance.now() + (this.uReach.value < REACH * 0.5 ? BUDGET_EMPTY : BUDGET * Math.min(3, Math.max(1, dt * 60)));
     let bare = REACH;
     let waiting = false;
     for (const round of [0, 1]) {

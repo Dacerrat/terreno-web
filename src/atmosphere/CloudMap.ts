@@ -2,13 +2,14 @@ import { ClampToEdgeWrapping, HalfFloatType, LinearFilter, RepeatWrapping, Rende
 import { asin, atan, clamp, cos, float, Fn, max, mix, normalize, pow, sin, texture, uniform, uv, vec2, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshBasicNodeMaterial, QuadMesh, type WebGPURenderer } from 'three/webgpu';
+import { LIGHT } from '../core/device.js';
 
-const WIDTH = 3072;
-const HEIGHT = 768;
+const WIDTH = LIGHT ? 1536 : 3072;
+const HEIGHT = WIDTH / 4;
 /** Rows drawn per frame at 60 a second, more when frames are longer: a whole sky takes about a second. */
-const ROWS = 12;
+const ROWS = HEIGHT / 64;
 /** The same when the weather has just been changed and one is looking at the result. */
-const ROWS_IN_A_HURRY = 96;
+const ROWS_IN_A_HURRY = HEIGHT / 8;
 /** How far the sun may move (height of its direction, about 2 degrees) before skies have to come faster. */
 const SUN_MOVED = 0.035;
 /** Seconds after which a sky is too old to be carried along with the wind. */

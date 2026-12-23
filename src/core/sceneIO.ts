@@ -1,3 +1,4 @@
+import { LIGHT } from './device.js';
 import {
   BufferGeometry,
   DoubleSide,
@@ -122,7 +123,8 @@ export function applySettings(state: AtmosphereState, s: PersistedSettings): voi
   applyWeather(state, named ?? (preset === 'Nublado Costero' ? 'overcast' : 'fair'));
   Object.assign(state, top);
   Object.assign(state.terrain, terrain, { terrainMode: 'sdf' });
-  Object.assign(state.water, water);
+  // Reflections cost too much for a phone, whatever machine the scene comes from.
+  Object.assign(state.water, water, LIGHT ? { planarReflections: state.water.planarReflections } : null);
   Object.assign(state.vegetation, vegetation);
 }
 

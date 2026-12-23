@@ -1,4 +1,5 @@
 import { type PerspectiveCamera, type Vector2, Vector3 } from 'three';
+import { LIGHT } from '../core/device.js';
 import { type AtmosphereState, rainFor, seaSettings } from '../core/state.js';
 import { breakingAt, type CoastalWaves, SWELL_PERIOD, waveSizeAt } from '../scene/CoastalWaves.js';
 import type { SeaSpray, SpraySite } from '../scene/SeaSpray.js';
@@ -9,6 +10,8 @@ import { breakerLoudness, coastPower, type SeaState, shoreNear, type ShorePlace 
 import { SoundBank, type SoundName, type Take } from './SoundBank.js';
 import type { SoundSettings } from './soundSettings.js';
 
+/** Ears hear height and what is behind; it costs too much for a phone. */
+const PANNING: PanningModelType = LIGHT ? 'equalpower' : 'HRTF';
 /** The longest that any recording of a wave takes to get to its strongest moment, seconds. */
 const LEAD = 3.4;
 /** Loudness at the ears, decibels, that takes up the whole range. Everything is mixed in decibels at a distance. */
@@ -75,7 +78,7 @@ class Spot {
     this.input = new GainNode(ctx, { gain: 0 });
     this.dull = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 8000, Q: 0.4 });
     // Distance is worked out here: the panner only gives direction.
-    this.pan = new PannerNode(ctx, { panningModel: 'HRTF', rolloffFactor: 0, positionX: x, positionY: y, positionZ: z });
+    this.pan = new PannerNode(ctx, { panningModel: PANNING, rolloffFactor: 0, positionX: x, positionY: y, positionZ: z });
     this.input.connect(this.dull).connect(this.pan).connect(to);
   }
 
@@ -320,7 +323,7 @@ export class SoundScape {
   private furnish(ctx: AudioContext, bank: SoundBank): void {
     if (this.roar.length === 0 && bank.get('roar') && bank.get('surf')) {
       [[1, 0], [0, 1], [-1, 0], [0, -1]].forEach(([x, z], i) => {
-        const spot = new PannerNode(ctx, { panningModel: 'HRTF', rolloffFactor: 0, positionX: x * 300, positionZ: z * 300 });
+        const spot = new PannerNode(ctx, { panningModel: PANNING, rolloffFactor: 0, positionX: x * 300, positionZ: z * 300 });
         const dull = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 2500, Q: 0.3 });
         dull.connect(spot).connect(this.sea);
         this.roar.push({ spot, calm: this.loop(ctx, bank.get('roar', i)!, dull).gain, heavy: this.loop(ctx, bank.get('surf', i)!, dull).gain, dull, loud: -40 });
@@ -602,7 +605,7 @@ export class SoundScape {
       if (wet <= 0 || names.some((n) => !bank.get(n))) return 0;
       for (let i = 0; i < 3; i++) {
         const angle = 0.9 + (i * Math.PI * 2) / 3;
-        const spot = new PannerNode(ctx, { panningModel: 'HRTF', rolloffFactor: 0 });
+        const spot = new PannerNode(ctx, { panningModel: PANNING, rolloffFactor: 0 });
         const dull = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 16000, Q: 0.3 });
         dull.connect(spot).connect(this.storm);
         const gains = names.map((n) => {
@@ -644,7 +647,7 @@ export class SoundScape {
     for (const [turn, share, late] of [[0, 0.8, 0], [0.9, 0.42, 0.031], [-0.9, 0.42, 0.047]]) {
       const [c, s] = [Math.cos(turn), Math.sin(turn)];
       const pan = new PannerNode(ctx, {
-        panningModel: 'HRTF', rolloffFactor: 0,
+        panningModel: PANNING, rolloffFactor: 0,
         positionX: this.ear.x + (px * c - pz * s) * 100, positionY: this.ear.y + 45, positionZ: this.ear.z + (px * s + pz * c) * 100,
       });
       const part = new GainNode(ctx, { gain: share });

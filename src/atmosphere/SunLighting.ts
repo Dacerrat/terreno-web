@@ -1,5 +1,6 @@
 import { type Camera, Color, DirectionalLight, HemisphereLight, Matrix4, Scene, Vector3 } from 'three';
 import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
+import { LIGHT } from '../core/device.js';
 import type { AtmosphereState } from '../core/state.js';
 import { sunDirectionFromAngles } from '../core/state.js';
 import { computeSkyAmbientCPU, computeSunTransmittanceCPU, gloomFor, overcastFor } from './atmosphereParams.js';
@@ -37,11 +38,11 @@ export class SunLighting {
     this.sunLight.castShadow = true;
     this.sunLight.shadow.autoUpdate = false;
     this.sunLight.shadow.needsUpdate = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.mapSize.setScalar(LIGHT ? 1024 : 2048);
     this.sunLight.shadow.camera.near = 1;
     this.sunLight.shadow.camera.far = 2400;
     this.sunLight.shadow.bias = -0.00025;
-    this.sunLight.shadow.normalBias = 0.08;
+    this.sunLight.shadow.normalBias = LIGHT ? 0.16 : 0.08;
     scene.add(this.sunLight);
     scene.add(this.sunLight.target);
 
@@ -105,7 +106,7 @@ export class SunLighting {
     for (let i = 0; i < lights.length; i++) {
       const shadow = lights[i].shadow;
       if (!shadow || !this.cascadePending[i]) continue;
-      const period = i === 0 ? 1 : i === 1 ? 2 : 4;
+      const period = (i === 0 ? 1 : i === 1 ? 2 : 4) * (LIGHT ? 2 : 1);
       if ((this.cascadeFrame + i) % period !== 0) continue;
       shadow.needsUpdate = true;
       this.cascadePending[i] = false;

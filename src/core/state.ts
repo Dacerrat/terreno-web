@@ -1,3 +1,4 @@
+import { LIGHT } from './device.js';
 import { Vector3 } from 'three';
 import { DEFAULT_POSTFX, type PostFXSettings } from '../render/PostFX.js';
 import { DEFAULT_TIME_OF_DAY, NIGHT_FLOOR_DEG, solarAnglesForHour } from '../atmosphere/solarPosition.js';
@@ -284,7 +285,7 @@ export function createInitialState(): AtmosphereState {
     },
     water: {
       fftEnabled: true,
-      planarReflections: true,
+      planarReflections: !LIGHT,
       langmuirStreaks: false,
       waveHeight: 1.0,
       choppiness: 1.05,
@@ -299,11 +300,11 @@ export function createInitialState(): AtmosphereState {
       windStrength: 1.0,
     },
     performance: {
-      maxPixelRatio: 1.5,
+      maxPixelRatio: LIGHT ? 1.25 : 1.5,
       shadowsEnabled: true,
       renderScale: 'auto',
     },
-    postfx: { ...DEFAULT_POSTFX },
+    postfx: { ...DEFAULT_POSTFX, ao: !LIGHT, bloom: !LIGHT, sharpen: !LIGHT },
   };
 }
 

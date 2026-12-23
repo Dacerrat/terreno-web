@@ -40,6 +40,21 @@ export function L(en: string, es: string): string {
   return currentLang === 'en' ? en : es;
 }
 
+/** What fingers do with `tool` in hand; null while they only look around. */
+export function getTouchHint(cameraMode: 'wasd' | 'orbit', tool: string | null, formation: string): string {
+  if (!tool) {
+    return cameraMode === 'wasd'
+      ? L('Drag to look · Left stick to move · Pinch to go forward', 'Arrastra para mirar · Palanca para moverte · Pellizca para avanzar')
+      : L('Drag to orbit · Pinch to zoom', 'Arrastra para orbitar · Pellizca para acercarte');
+  }
+  if (tool === 'formation') {
+    return formation === 'arch'
+      ? L('Tap where the arch starts, then where it ends', 'Toca donde empieza el arco y luego donde acaba')
+      : L('Tap where you want it', 'Toca donde lo quieras');
+  }
+  return L('One finger sculpts · Two fingers look and move', 'Un dedo esculpe · Dos dedos miran y avanzan');
+}
+
 export function getControlsHint(cameraMode: 'wasd' | 'orbit'): string {
   if (cameraMode === 'wasd') {
     return L(
