@@ -29,6 +29,7 @@ import {
   hash21,
   sampleRotatedTriplanar,
 } from '../terrain/cliffGeology.js';
+import { GREY_ROCK_SIZE, PALE_ROCK_SIZE, toShingleGrey } from '../terrain/layeredRock.js';
 import type { TerrainTextures } from '../terrain/terrainTextures.js';
 import type { RockAsset } from './rockAssets.js';
 
@@ -42,6 +43,8 @@ export function createCliffRockMaterial(
   bakedTerrainInfoNode?: Node<'vec4'>,
   /** Stable per-rock seed for colour variation (instanceIndex changes when rocks are re-sorted by LOD). */
   instanceSeedNode?: Node<'float'>,
+  /** 1 on real maps: stones broken off layered grey cliffs instead of the island's limestone. */
+  uLayeredRock: Node<'float'> = float(0.0),
 ): MeshStandardNodeMaterial {
   const material = new MeshStandardNodeMaterial({
     fog: true,
@@ -89,14 +92,14 @@ export function createCliffRockMaterial(
     terrainTextures.cliffPale.diff,
     wPos,
     triWeights,
-    0.052,
+    mix(float(0.052), float(1 / PALE_ROCK_SIZE), uLayeredRock),
     verticalTexAngle,
   );
   const cliffSlateRaw = sampleRotatedTriplanar(
     terrainTextures.cliffSlate.diff,
     wPos,
     triWeights,
-    0.084,
+    mix(float(0.084), float(1 / GREY_ROCK_SIZE), uLayeredRock),
     verticalTexAngle,
   );
   const geology = evaluateCliffGeology(
@@ -108,7 +111,9 @@ export function createCliffRockMaterial(
     float(1.0),
   );
   const cliffLuma = geology.cliffLuma;
-  const terrainCliffAlbedo = geology.albedo;
+  const paleLuma = dot(cliffPaleRaw, vec3(0.299, 0.587, 0.114));
+  const layeredAlbedo = cliffSlateRaw.mul(clamp(paleLuma.div(0.42), 0.4, 1.45)).mul(vec3(0.8, 0.79, 0.77));
+  const terrainCliffAlbedo = mix(geology.albedo, layeredAlbedo, uLayeredRock);
 
   const sandUV = wPos.xz.mul(0.085);
   const sandRaw = texture(terrainTextures.sand.diff, sandUV).xyz;
@@ -127,9 +132,10 @@ export function createCliffRockMaterial(
     grassHeight,
   );
 
+  const beachAlbedo = mix(surface.sandAlbedo, toShingleGrey(surface.sandAlbedo), uLayeredRock);
   const terrainSurfaceAlbedo = terrainCliffAlbedo
     .mul(surface.wCliff)
-    .add(surface.sandAlbedo.mul(surface.wSand))
+    .add(beachAlbedo.mul(surface.wSand))
     .add(surface.rimDirtAlbedo.mul(surface.wRimDirt))
     .add(surface.grassAlbedo.mul(surface.wGrass));
 
@@ -143,7 +149,7 @@ export function createCliffRockMaterial(
 
   const harmonizedRock = isBeachCobbles
     ? mix(
-        surface.sandAlbedo,
+        beachAlbedo,
         terrainCliffAlbedo.mul(scanNormalized).mul(instTint),
         smoothstep(0.94, 0.74, rockGeomN.y),
       )
@@ -181,7 +187,10 @@ export function createCliffRockMaterial(
     wPos,
     isBeachCobbles ? surface.wSand.mul(0.7) : beachDryEase,
   );
-  const finalAlbedo = mix(tidal.albedo, vec3(0.95, 0.14, 0.14), clamp(uDebugRed, 0.0, 1.0));
+  // Weed on real shores is a dull film, not bright green.
+  const film = vec3(1.0, 0.985, 0.92).mul(dot(tidal.albedo, vec3(0.299, 0.587, 0.114)));
+  const shoreAlbedo = mix(tidal.albedo, film, uLayeredRock.mul(0.72));
+  const finalAlbedo = mix(shoreAlbedo, vec3(0.95, 0.14, 0.14), clamp(uDebugRed, 0.0, 1.0));
 
   material.colorNode = finalAlbedo;
   material.roughnessNode = tidal.roughness;

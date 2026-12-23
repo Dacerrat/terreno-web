@@ -1,10 +1,13 @@
-import { BufferAttribute, BufferGeometry, DynamicDrawUsage, Group, Mesh, PlaneGeometry, Texture, Vector3 } from 'three';
+import { BufferAttribute, BufferGeometry, Group, Mesh, PlaneGeometry, Texture, Vector3 } from 'three';
 import {
   abs,
   attribute,
   cameraPosition,
   clamp,
   cos,
+  cross,
+  dFdx,
+  dFdy,
   dot,
   exp2,
   float,
@@ -18,7 +21,9 @@ import {
   positionWorld,
   pow,
   reflect,
+  sign,
   sin,
+  step,
   smoothstep,
   texture,
   transformNormalToView,
@@ -27,6 +32,7 @@ import {
   varying,
   vec2,
   vec3,
+  vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import {
@@ -35,6 +41,18 @@ import {
   MeshStandardNodeMaterial,
 } from 'three/webgpu';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
+import {
+  GRASS_SIZE,
+  GREY_ROCK_SIZE,
+  type CanopyView,
+  layeredRock,
+  PALE_ROCK_FAR_SIZE,
+  PALE_ROCK_SIZE,
+  plantedGround,
+  SAND_SIZE,
+  shingleBeach,
+} from '../terrain/layeredRock.js';
+import { PlantedMaterial } from '../terrain/PlantedMaterial.js';
 import { landInReflectionVertex, swashClockVertex } from '../scene/CoastalWaves.js';
 import {
   applyIntertidalZone,
@@ -42,10 +60,12 @@ import {
   valueNoise3D,
   evaluateCliffGeology,
   evaluateCoastalSurfaceBlend,
+  plantSlope,
+  REAL_SALT_DROP,
   rotateUV2D,
   samplePrecomputedTriplanarNormalOffset,
 } from '../terrain/cliffGeology.js';
-import type { TerrainTextures } from '../terrain/terrainTextures.js';
+import { loadTurf, type TerrainTextures, type TurfTextures } from '../terrain/terrainTextures.js';
 import {
   KarstSDFWorld,
   SDF_HALF_XZ,
@@ -55,11 +75,14 @@ import {
 } from './KarstSDF.js';
 import {
   buildSurfaceNetsChunk,
+  chunkRestLod,
   type ChunkGeoLOD,
   CHUNK_CELLS_XZ,
   CHUNK_COUNT_XZ,
   VOXEL_SIZE,
 } from './SurfaceNetsMesher.js';
+import { MeshFarm } from './MeshFarm.js';
+import type { RealMap } from './realMap.js';
 
 import { skyVisibilityVertex, uBounceLight } from '../lighting/skyVisibility.js';
 export interface KarstBuildStats {
@@ -72,10 +95,27 @@ const WATERLINE_COARSE = 384; // 384x384 (~2.4 m/cell across 920 m) crisp shorel
 const MIN_INLAND_POOL_AREA_M2 = 12.0; // Allows small rock pools/charcas (~4 m across); closes only minuscule puddles!
 const MIN_INLAND_POOL_DEPTH_M = 0.16;
 
+export interface RockMaterials {
+  /** Full detail, up to `NEAR_ROCK_DISTANCE`. */
+  near: MeshStandardNodeMaterial;
+  far: MeshStandardNodeMaterial;
+}
+
 export class KarstTerrainMesh {
   public readonly group = new Group();
-  public readonly material: MeshPhysicalNodeMaterial;
-  public readonly farMaterial: MeshStandardNodeMaterial;
+  /** Rock materials of the current map: chunks near the camera / beyond 180 m. */
+  public get material(): MeshStandardNodeMaterial {
+    return this.materials.near;
+  }
+  public get farMaterial(): MeshStandardNodeMaterial {
+    return this.materials.far;
+  }
+  private materials: RockMaterials;
+  private readonly karstMaterials: RockMaterials;
+  private layeredMaterials: RockMaterials | null = null;
+  /** Null until a real map is opened. */
+  private turf: TurfTextures | null = null;
+  private readonly makeMaterials: (layered: boolean) => RockMaterials;
   public readonly uStrataAngleRad = uniform((68 * Math.PI) / 180);
   public readonly uPickPos = uniform(new Vector3(0, 0, 0));
   public readonly uPickActive = uniform(0.0);
@@ -95,10 +135,24 @@ export class KarstTerrainMesh {
   private readonly dirtyFlags = new Uint8Array(CHUNK_COUNT_XZ * CHUNK_COUNT_XZ);
   private readonly dirtyQueue: number[] = [];
   private dirtyCount = 0;
+
+  /** Threads for the detailed meshes; undefined until first needed, null if there are none. */
+  private farm: MeshFarm | null | undefined;
+  private map: RealMap | null = null;
+  /** Chunks showing a quick mesh that wait for their detailed one. */
+  private readonly finalQueue: number[] = [];
+  private readonly finalFlags = new Uint8Array(CHUNK_COUNT_XZ * CHUNK_COUNT_XZ);
+  private readonly finished: { slot: number; stamp: number; lod: ChunkGeoLOD; geometry: BufferGeometry | null }[] = [];
+  private underWay = 0;
+  /** Goes up whenever a chunk has to be meshed again: a detailed mesh asked for earlier is out of date. */
+  private readonly stamps = new Uint32Array(CHUNK_COUNT_XZ * CHUNK_COUNT_XZ);
   private focusX = 0;
   private focusZ = 0;
   private readonly coarseWaterline = new Float32Array(WATERLINE_COARSE * WATERLINE_COARSE);
   private readonly coarseGround = new Float32Array(WATERLINE_COARSE * WATERLINE_COARSE);
+  /** `coarseWaterline` before small puddles are taken out of it, and the notch depth it was made with. */
+  private readonly rawWaterline = new Float32Array(WATERLINE_COARSE * WATERLINE_COARSE);
+  private rawNotchDepth = NaN;
   private readonly bfsVisited = new Uint8Array(WATERLINE_COARSE * WATERLINE_COARSE);
   private readonly bfsQueue = new Int32Array(WATERLINE_COARSE * WATERLINE_COARSE);
   private waterlineOut: Float32Array | null = null;
@@ -109,7 +163,7 @@ export class KarstTerrainMesh {
 
   constructor(
     textures: TerrainTextures,
-    uSunDir: Node<'vec3'>,
+    private readonly uSunDir: Node<'vec3'>,
     uTime: Node<'float'>,
     uWindSpeed: Node<'float'>,
     uWindDir: Node<'vec2'>,
@@ -135,26 +189,54 @@ export class KarstTerrainMesh {
     // - `material` (near, MeshPhysicalNodeMaterial): includes wet-sand/intertidal mirror clearcoat reflecting PMREM
     //   sky+clouds, dual-scale crisp sand grain (< 40 m), 4x rock micro-normal & 1-tap sun crevice shadow
     // - `farMaterial` (chunks > 180 m, MeshStandardNodeMaterial): omits clearcoat & close-up taps -> high FPS!
-    this.material = this.createKarstMaterial(
-      textures,
-      uSunDir,
-      uTime,
-      uWindSpeed,
-      uWindDir,
-      skyShader,
-      foamTex,
-      true,
-    ) as MeshPhysicalNodeMaterial;
-    this.farMaterial = this.createKarstMaterial(
-      textures,
-      uSunDir,
-      uTime,
-      uWindSpeed,
-      uWindDir,
-      skyShader,
-      foamTex,
-      false,
-    );
+    this.makeMaterials = (layered) => {
+      const make = (highDetail: boolean) =>
+        this.createKarstMaterial(textures, uSunDir, uTime, uWindSpeed, uWindDir, skyShader, foamTex, highDetail, layered);
+      return { near: make(true), far: make(false) };
+    };
+    this.karstMaterials = this.makeMaterials(false);
+    this.materials = this.karstMaterials;
+  }
+
+  /** What the ground of real maps needs besides the island's textures. Call before `setLayeredRock(true)`. */
+  public async loadTurf(): Promise<void> {
+    this.turf ??= await loadTurf();
+  }
+
+  /** Switches between the island's karst and the layered rock of real maps. Drops the current mesh. */
+  public setLayeredRock(layered: boolean): void {
+    if (layered) this.layeredMaterials ??= this.makeMaterials(true);
+    const next = layered ? this.layeredMaterials! : this.karstMaterials;
+    if (next === this.materials) return;
+    this.materials = next;
+    this.clearStagedGeometries();
+    for (let slot = 0; slot < this.chunkSlots.length; slot++) this.swapChunkGeometry(slot, 0, 0, null);
+    this.refreshMeshListAndStats(0);
+  }
+
+  /** The real place the world stands in, or null on the island. */
+  public setMap(map: RealMap | null): void {
+    this.map = map;
+    this.farm?.setMap(map);
+  }
+
+  private get threads(): MeshFarm | null {
+    if (this.farm === undefined) {
+      this.farm = MeshFarm.create();
+      this.farm?.setMap(this.map);
+    }
+    return this.farm;
+  }
+
+  /** Rock and grass of real maps, for the land around the editable square. */
+  public getLayeredMaterials(): RockMaterials {
+    this.layeredMaterials ??= this.makeMaterials(true);
+    return this.layeredMaterials;
+  }
+
+  /** Plants seen from afar, for the land beyond the detailed ring. After `loadTurf`. */
+  public canopy(): Pick<CanopyView, 'cover' | 'sunDir'> {
+    return { cover: this.turf!.cover, sunDir: this.uSunDir };
   }
 
   private createKarstMaterial(
@@ -166,12 +248,13 @@ export class KarstTerrainMesh {
     skyShader: SkyShaderNodes,
     foamTex: Texture,
     highDetail: boolean,
+    layered: boolean,
   ): MeshStandardNodeMaterial {
     const material = highDetail
       ? new MeshPhysicalNodeMaterial({
           fog: true,
         })
-      : new MeshStandardNodeMaterial({
+      : new PlantedMaterial({
           fog: true,
         });
     material.metalnessNode = float(0.0);
@@ -183,7 +266,14 @@ export class KarstTerrainMesh {
     const vKarstNormal = varying(normalGeometry, 'vKarstNormal');
     const vKarstAO = varying(attribute('aCavityAO', 'float'), 'vKarstAO');
     const vKarstCurv = varying(attribute('aCurvature', 'float'), 'vKarstCurv');
-    const baseNormal = normalize(vKarstNormal);
+    const smoothNormal = normalize(vKarstNormal);
+    let baseNormal: Node<'vec3'> = smoothNormal;
+    if (layered) {
+      // Shade cliffs by the plane of each facet: broken rock has edges, not curves.
+      const facet = normalize(cross(dFdx(positionWorld), dFdy(positionWorld)));
+      const outward = facet.mul(sign(dot(facet, smoothNormal)));
+      baseNormal = normalize(mix(smoothNormal, outward, smoothstep(0.92, 0.72, smoothNormal.y).mul(0.8)));
+    }
     const sdfAO = vKarstAO;
     const curvature = vKarstCurv;
 
@@ -195,12 +285,13 @@ export class KarstTerrainMesh {
     const toCam = cameraPosition.sub(wPos);
     const camDist = length(toCam);
 
-    const verticalTexAngle = this.uStrataAngleRad.sub(Math.PI * 0.5);
+    const verticalTexAngle = layered ? float(0.2) : this.uStrataAngleRad.sub(Math.PI * 0.5);
     const cRot = cos(verticalTexAngle);
     const sRot = sin(verticalTexAngle);
 
-    const paleScale = 0.056;
-    const slateScale = 0.09;
+    // Far away the cracks of the close-up scan are lost: the distant material reads it three times larger.
+    const paleScale = layered ? 1 / (highDetail ? PALE_ROCK_SIZE : PALE_ROCK_FAR_SIZE) : 0.056;
+    const slateScale = layered ? 1 / GREY_ROCK_SIZE : 0.09;
     const slateScaleRatio = slateScale / paleScale;
 
     const uvXBase = rotateUV2D(wPos.zy.mul(paleScale), cRot, sRot);
@@ -297,11 +388,16 @@ export class KarstTerrainMesh {
       false,
     );
 
+    const strata = varying(layered ? attribute('aStrata', 'vec4') : vec4(0.0), 'vStrata');
+    const wall = max(smoothstep(0.92, 0.7, smoothNormal.y), smoothstep(5.0, 2.0, wPos.y));
+    const scanDetail = highDetail
+      ? smoothstep(75.0, 12.0, camDist).mul(0.7)
+      : smoothstep(170.0, 260.0, camDist).mul(0.6);
     const overhangMask = smoothstep(-0.05, -0.65, baseNormal.y);
-    const cliffAlbedo = geology.albedo.mul(mix(float(1.0), float(0.82), overhangMask));
+    const cliffShade = mix(float(1.0), float(0.82), overhangMask);
     // Calibrated dry-limestone (0.88-0.95) vs dark/damp (0.55-0.70) modulated by texture micro-roughness
     const cliffRough = clamp(
-      geology.roughTarget.add(cliffRoughTex.sub(0.75).mul(0.24)),
+      (layered ? float(0.9) : geology.roughTarget).add(cliffRoughTex.sub(0.75).mul(0.24)),
       0.52,
       0.96,
     );
@@ -325,7 +421,9 @@ export class KarstTerrainMesh {
       sRot,
     );
 
-    let cliffNor = mix(cliffNorPale, cliffNorSlate, geology.rockMix).add(geology.strataBump);
+    let cliffNor: Node<'vec3'> = layered
+      ? cliffNorSlate.mul(1.2).add(cliffNorPale.mul(scanDetail.mul(1.2).add(0.1)))
+      : mix(cliffNorPale, cliffNorSlate, geology.rockMix).add(geology.strataBump);
     let nearRockGrainContrast: Node<'float'> = float(1.0);
     if (highDetail) {
       // Close-range (< 80 m) crisp limestone 4x micro-normal + dry mineral grain contrast (fades cleanly to 0 before farMaterial!)
@@ -358,7 +456,7 @@ export class KarstTerrainMesh {
       );
     }
 
-    const sandUV = wPos.xz.mul(0.085);
+    const sandUV = wPos.xz.mul(layered ? 1 / SAND_SIZE : 0.085);
     const sandRaw = texture(textures.sand.diff, sandUV).xyz;
     const sandRough = float(0.88);
     const sandHeight = clamp(sandRaw.x.mul(0.5).add(sandRaw.y.mul(0.5)), 0.15, 0.95);
@@ -389,18 +487,24 @@ export class KarstTerrainMesh {
       );
     }
 
-    const grassUV = wPos.xz.mul(0.11);
-    const grassRaw = texture(textures.grass.diff, grassUV).xyz;
+    const grass = layered ? { diff: this.turf!.diff, nor: this.turf!.cover } : textures.grass;
+    const grassUV = wPos.xz.mul(layered ? 1 / GRASS_SIZE : 0.11);
+    let grassRaw: Node<'vec3'> = texture(grass.diff, grassUV).xyz;
+    if (layered) {
+      const turned = vec2(grassUV.x.mul(0.59).sub(grassUV.y.mul(0.38)), grassUV.x.mul(0.38).add(grassUV.y.mul(0.59)));
+      const pick = smoothstep(0.35, 0.65, valueNoise2D(wPos.xz.mul(0.23).add(vec2(6.6, 3.1))));
+      grassRaw = mix(grassRaw, texture(grass.diff, turned).xyz, pick);
+    }
     const grassRoughBase = float(0.86);
     const grassHeight = clamp(grassRaw.y.mul(1.25).add(grassRaw.x.mul(0.35)), 0.08, 0.96);
-    const grassNorSample = texture(textures.grass.nor, grassUV).xyz.mul(2.0).sub(1.0);
+    const grassNorSample = texture(grass.nor, grassUV).xyz.mul(2.0).sub(1.0);
     let grassNor: Node<'vec3'> = vec3(grassNorSample.x, float(0.0), grassNorSample.y);
     let nearGrassGrainContrast: Node<'float'> = float(1.0);
     if (highDetail) {
       // Close-range (< 75 m) crisp turf blade/clump grain with ONLY 1 extra grass.nor tap (0 cost in farMaterial!)
       const grassMicroFade = smoothstep(88.0, 18.0, camDist);
       const grassMicroUV = grassUV.mul(3.4);
-      const gMicroNorS = texture(textures.grass.nor, grassMicroUV).xyz.mul(2.0).sub(1.0);
+      const gMicroNorS = texture(grass.nor, grassMicroUV).xyz.mul(2.0).sub(1.0);
       grassNor = grassNor.add(
         vec3(gMicroNorS.x, float(0.0), gMicroNorS.y).mul(grassMicroFade.mul(0.55)),
       );
@@ -422,11 +526,34 @@ export class KarstTerrainMesh {
       curvature,
       this.uStrataAngleRad,
       sdfAO,
+      // The rock's own relief frays the patches, or they would end in straight lines along the mesh.
+      layered ? plantSlope(smoothNormal.y.add(rockHeight.sub(0.5).mul(0.24))) : undefined,
+      layered ? REAL_SALT_DROP : 0,
     );
     const wGrass = surface.wGrass;
-    const wSand = surface.wSand;
+    // Real maps know where the shore is loose beach; elsewhere low ground is bare rock.
+    const wSand = layered ? surface.wSand.mul(smoothstep(0.3, 0.6, strata.w.add(rockHeight.sub(0.5).mul(0.3)))) : surface.wSand;
     const wRimDirt = surface.wRimDirt;
-    const wCliff = surface.wCliff;
+    const wCliff = layered ? max(float(1.0).sub(wGrass).sub(wRimDirt).sub(wSand), 0.0) : surface.wCliff;
+    const rock = layered
+      ? layeredRock({
+          shown: wCliff,
+          normal: baseNormal,
+          sunDir: uSunDir,
+          close: highDetail,
+          look: {
+            face: cliffSlateRaw.mul(vec3(0.98, 0.94, 0.87)),
+            detail: cliffPaleRaw,
+            strata: strata.xyz,
+            wPos,
+            wall,
+            camDist,
+            detailWeight: scanDetail,
+            sunCrevice: creviceSunShadow,
+          },
+        })
+      : null;
+    const cliffAlbedo = (rock ? rock.albedo : geology.albedo).mul(cliffShade);
     const grassRough = clamp(grassRoughBase.add(surface.clumpTuft.sub(0.5).mul(0.18)), 0.65, 0.98);
 
     // Large-scale tonal variation (tens of metres) so 1k textures don't read as tiled wallpaper:
@@ -440,13 +567,32 @@ export class KarstTerrainMesh {
       smoothstep(0.35, 0.8, macroB.mul(0.6).add(macroA.mul(0.4))),
     );
 
+    // The beach of real maps is grey shingle.
+    const stoneScan = texture(textures.cliffPale.diffHeight, wPos.xz.mul(1.45)).xyz;
+    const stoneGrain = clamp(dot(stoneScan, vec3(0.299, 0.587, 0.114)).div(0.324), 0.55, 1.35);
+    const shingle = layered ? shingleBeach({ shown: wSand, sand: surface.sandAlbedo, grain: stoneGrain, wPos, camDist }) : null;
+    let turfAlbedo: Node<'vec3'> = surface.grassAlbedo.mul(grassMacro).mul(nearGrassGrainContrast);
+    if (layered) {
+      const pasture = strata.w.mul(smoothstep(18.0, 26.0, wPos.y));
+      const planted = plantedGround({
+        shown: wGrass,
+        xz: wPos.xz,
+        pasture,
+        scan: grassRaw,
+        cover: this.turf!.cover,
+        sunDir: uSunDir,
+        camDist,
+      });
+      turfAlbedo = planted.albedo;
+      grassNor = grassNor.mul(0.5).add(planted.tilt);
+    }
     const baseAlbedo = cliffAlbedo
       .mul(rockMacro)
       .mul(nearRockGrainContrast)
       .mul(wCliff)
-      .add(surface.sandAlbedo.mul(nearSandGrainContrast).mul(wSand))
+      .add((shingle ? shingle.albedo : surface.sandAlbedo.mul(nearSandGrainContrast)).mul(wSand))
       .add(surface.rimDirtAlbedo.mul(nearRockGrainContrast).mul(wRimDirt))
-      .add(surface.grassAlbedo.mul(grassMacro).mul(nearGrassGrainContrast).mul(wGrass));
+      .add(turfAlbedo.mul(wGrass));
 
     const baseRough = cliffRough
       .mul(wCliff)
@@ -479,7 +625,9 @@ export class KarstTerrainMesh {
       float(0.03),
       tidal.swashSmoothMask,
     );
-    const shingleNor = mix(sandNor.mul(beachNorScale), cliffNor.mul(0.45), surface.gravelMask.mul(0.72));
+    // Stones stay round even where the swash leaves sand as smooth as a mirror.
+    const looseNor = shingle ? sandNor.mul(0.12).add(shingle.normal) : sandNor.mul(beachNorScale);
+    const shingleNor = mix(looseNor, cliffNor.mul(0.45), surface.gravelMask.mul(shingle ? 0.0 : 0.72));
     // CRITICAL: wRimDirt uses rocky cliff/turf normal (NEVER sandNor beach-wave ripples on high cliff rims!)
     const rimDirtNor = cliffNor.mul(0.55).add(grassNor.mul(0.45));
     const detailNormal = cliffNor
@@ -488,27 +636,41 @@ export class KarstTerrainMesh {
       .add(rimDirtNor.mul(wRimDirt))
       .add(grassNor.mul(wGrass));
     const bumpScale = mix(0.84, 0.52, wGrass);
-    const worldNormal = normalize(baseNormal.add(detailNormal.mul(bumpScale)));
+    let shaped: Node<'vec3'> = baseNormal.add(detailNormal.mul(bumpScale));
+    if (rock) shaped = shaped.add(rock.tilt.mul(wCliff));
+    const worldNormal = normalize(shaped);
 
     material.colorNode = tidal.albedo;
     material.roughnessNode = tidal.roughness;
     // Large-scale sky visibility (caves, arches, gullies) on top of the short-range SDF AO.
-    const skyVis = skyVisibilityVertex(positionWorld, normalWorld);
+    const baked = skyVisibilityVertex(positionWorld, normalWorld);
+    // The bake only covers the editable square; the land around it lies in the open.
+    const skyVis = layered
+      ? mix(baked, float(1.0), step(SDF_HALF_XZ, max(abs(wPos.x), abs(wPos.z))))
+      : baked;
     material.aoNode = tidal.ao.mul(skyVis);
     material.normalNode = transformNormalToView(worldNormal);
 
     // Cloud Shadows projected along sunDir directly modulate directional sunlight (1 cheap 2D fetch!)
-    const terrainCloudShadowFn = Fn(([shadow]: [Node<'vec3'>]) =>
-      shadow.mul(skyShader.computeCloudShadow(positionWorld)),
-    );
+    const terrainCloudShadowFn = Fn(([shadow]: [Node<'vec3'>]) => {
+      const sun = shadow.mul(skyShader.computeCloudShadow(positionWorld));
+      return rock ? sun.mul(mix(float(1.0), rock.sun, wCliff)) : sun;
+    });
     material.receivedShadowNode =
       terrainCloudShadowFn as unknown as typeof material.receivedShadowNode;
+    // What gets the light is the plants, which stand above the ground.
+    if (layered) {
+      const stands = smoothstep(20.0, 160.0, camDist).mul(1.4).add(0.3).mul(wGrass);
+      material.receivedShadowPositionNode = positionWorld.add(uSunDir.mul(stands));
+    }
 
     // Physical Lagarde Specular Occlusion + clearcoat water film on nearMaterial:
     // - Attenuates IBL/Fresnel sky glare inside crevices, overhangs & shadowed cliff faces (eliminates milky wash!)
     // - Preserves mirror-wet beach sand & soaked intertidal rock reflections cleanly (0 cost on farMaterial!)
     const landReflection = highDetail ? landInReflectionVertex(positionWorld) : float(0.0);
     const wetSandSky = float(1.0).sub(landReflection.mul(tidal.wetMirrorMask).mul(0.9));
+    const shine = layered ? wGrass.mul(-0.82).add(1.0) : null;
+    if (material instanceof PlantedMaterial) material.shineNode = shine;
     if (highDetail && material instanceof MeshPhysicalNodeMaterial) {
       const toCamNorm = normalize(cameraPosition.sub(wPos));
       const nDotV = clamp(dot(worldNormal, toCamNorm), 0.0, 1.0);
@@ -523,7 +685,7 @@ export class KarstTerrainMesh {
         lagardeSpecOcc,
         float(1.0),
         tidal.wetMirrorMask.mul(0.92),
-      ).mul(wetSandSky);
+      ).mul(shine ? wetSandSky.mul(shine) : wetSandSky);
       material.clearcoatNode = clamp(
         tidal.wetMirrorMask.mul(wetSandSky).add(tidal.tidalWetRock.mul(0.55).mul(lagardeSpecOcc)),
         0.0,
@@ -702,54 +864,33 @@ export class KarstTerrainMesh {
     }
 
     // Zero-GPUBuffer-churn in-place update: when existing chunk buffers have enough capacity,
-    // copy directly into existing DynamicDrawUsage attributes + setDrawRange -> ZERO dispose/GPUBuffer stalls!
+    // copy directly into its attributes + setDrawRange -> ZERO dispose/GPUBuffer stalls!
+    // Never mark them DynamicDrawUsage: three.js uploads such buffers whole in EVERY frame, edited or not, and each
+    // edited chunk would slow the scene down for good. `needsUpdate` uploads them once.
     if (prev) {
       const oldGeo = prev.geometry;
-      const oldPos = oldGeo.getAttribute('position') as BufferAttribute | undefined;
-      const oldNorm = oldGeo.getAttribute('normal') as BufferAttribute | undefined;
-      const oldAO = oldGeo.getAttribute('aCavityAO') as BufferAttribute | undefined;
-      const oldCurv = oldGeo.getAttribute('aCurvature') as BufferAttribute | undefined;
       const oldIdx = oldGeo.getIndex() as BufferAttribute | null;
-
-      const newPos = geom.getAttribute('position') as BufferAttribute;
-      const newNorm = geom.getAttribute('normal') as BufferAttribute;
-      const newAO = geom.getAttribute('aCavityAO') as BufferAttribute;
-      const newCurv = geom.getAttribute('aCurvature') as BufferAttribute;
       const newIdx = geom.getIndex() as BufferAttribute;
-
-      if (
-        oldPos &&
-        oldNorm &&
-        oldAO &&
-        oldCurv &&
+      const names = Object.keys(geom.attributes);
+      const fits =
         oldIdx &&
-        oldPos.array.length >= newPos.array.length &&
-        oldIdx.array.length >= newIdx.array.length
-      ) {
-        (oldPos.array as Float32Array).set(newPos.array as Float32Array);
-        oldPos.clearUpdateRanges();
-        oldPos.addUpdateRange(0, newPos.array.length);
-        oldPos.needsUpdate = true;
+        oldIdx.array.length >= newIdx.array.length &&
+        names.every((n) => {
+          const o = oldGeo.getAttribute(n) as BufferAttribute | undefined;
+          return o && o.array.length >= (geom.getAttribute(n) as BufferAttribute).array.length;
+        });
 
-        (oldNorm.array as Float32Array).set(newNorm.array as Float32Array);
-        oldNorm.clearUpdateRanges();
-        oldNorm.addUpdateRange(0, newNorm.array.length);
-        oldNorm.needsUpdate = true;
-
-        (oldAO.array as Float32Array).set(newAO.array as Float32Array);
-        oldAO.clearUpdateRanges();
-        oldAO.addUpdateRange(0, newAO.array.length);
-        oldAO.needsUpdate = true;
-
-        (oldCurv.array as Float32Array).set(newCurv.array as Float32Array);
-        oldCurv.clearUpdateRanges();
-        oldCurv.addUpdateRange(0, newCurv.array.length);
-        oldCurv.needsUpdate = true;
-
-        (oldIdx.array as Uint32Array).set(newIdx.array as Uint32Array);
-        oldIdx.clearUpdateRanges();
-        oldIdx.addUpdateRange(0, newIdx.array.length);
-        oldIdx.needsUpdate = true;
+      if (fits) {
+        const copy = (to: BufferAttribute, from: BufferAttribute): void => {
+          to.array.set(from.array);
+          to.clearUpdateRanges();
+          to.addUpdateRange(0, from.array.length);
+          to.needsUpdate = true;
+        };
+        for (const n of names) {
+          copy(oldGeo.getAttribute(n) as BufferAttribute, geom.getAttribute(n) as BufferAttribute);
+        }
+        copy(oldIdx, newIdx);
 
         oldGeo.setDrawRange(0, newIdx.count);
         if (geom.boundingBox) oldGeo.boundingBox = geom.boundingBox.clone();
@@ -759,30 +900,16 @@ export class KarstTerrainMesh {
       }
 
       // Capacity grew: allocate with 1.35x headroom so future strokes update in-place without reallocating!
-      const vCap = Math.ceil(newPos.count * 1.35);
-      const iCap = Math.ceil(newIdx.count * 1.35);
       const padded = new BufferGeometry();
-      const pArr = new Float32Array(vCap * 3);
-      pArr.set(newPos.array as Float32Array);
-      const nArr = new Float32Array(vCap * 3);
-      nArr.set(newNorm.array as Float32Array);
-      const aArr = new Float32Array(vCap);
-      aArr.set(newAO.array as Float32Array);
-      const cArr = new Float32Array(vCap);
-      cArr.set(newCurv.array as Float32Array);
-      const iArr = new Uint32Array(iCap);
-      iArr.set(newIdx.array as Uint32Array);
-
-      const pAttr = new BufferAttribute(pArr, 3).setUsage(DynamicDrawUsage);
-      const nAttr = new BufferAttribute(nArr, 3).setUsage(DynamicDrawUsage);
-      const aAttr = new BufferAttribute(aArr, 1).setUsage(DynamicDrawUsage);
-      const cAttr = new BufferAttribute(cArr, 1).setUsage(DynamicDrawUsage);
-      const iAttr = new BufferAttribute(iArr, 1).setUsage(DynamicDrawUsage);
-      padded.setAttribute('position', pAttr);
-      padded.setAttribute('normal', nAttr);
-      padded.setAttribute('aCavityAO', aAttr);
-      padded.setAttribute('aCurvature', cAttr);
-      padded.setIndex(iAttr);
+      for (const n of names) {
+        const from = geom.getAttribute(n) as BufferAttribute;
+        const arr = new Float32Array(Math.ceil(from.count * 1.35) * from.itemSize);
+        arr.set(from.array);
+        padded.setAttribute(n, new BufferAttribute(arr, from.itemSize));
+      }
+      const iArr = new Uint32Array(Math.ceil(newIdx.count * 1.35));
+      iArr.set(newIdx.array);
+      padded.setIndex(new BufferAttribute(iArr, 1));
       padded.setDrawRange(0, newIdx.count);
       if (geom.boundingBox) padded.boundingBox = geom.boundingBox.clone();
       if (geom.boundingSphere) padded.boundingSphere = geom.boundingSphere.clone();
@@ -840,19 +967,74 @@ export class KarstTerrainMesh {
     this.swapChunkGeometry(slot, cx, cz, geom);
   }
 
-  public rebuildAllChunks(world: KarstSDFWorld, params: KarstSDFParams): KarstBuildStats {
+  /** Meshes the whole square, pausing every ~100 ms so a progress bar can move. */
+  public async rebuildAllChunksInSteps(
+    world: KarstSDFWorld,
+    params: KarstSDFParams,
+    onProgress: (fraction: number) => Promise<void>,
+  ): Promise<void> {
+    this.beginFullRebuild(params);
+    const total = CHUNK_COUNT_XZ * CHUNK_COUNT_XZ;
     const t0 = performance.now();
+    let pausedAt = t0;
+    const farm = this.threads;
+    if (farm) {
+      let next = 0;
+      let done = 0;
+      const lane = async (): Promise<void> => {
+        while (next < total) {
+          const slot = next++;
+          const cz = Math.floor(slot / CHUNK_COUNT_XZ);
+          const cx = slot - cz * CHUNK_COUNT_XZ;
+          const lod = chunkRestLod(world, cx, cz);
+          const geometry = await farm.build(world, cx, cz, params, lod);
+          this.chunkGeoLOD[slot] = lod;
+          this.swapChunkGeometry(slot, cx, cz, geometry);
+          done++;
+          if (performance.now() - pausedAt > 100) {
+            pausedAt = performance.now();
+            await onProgress(done / total);
+          }
+        }
+      };
+      try {
+        await Promise.all(Array.from({ length: farm.capacity }, lane));
+        this.refreshMeshListAndStats(performance.now() - t0);
+        return;
+      } catch (err) {
+        this.dropThreads(err);
+      }
+    }
+    for (let slot = 0; slot < total; slot++) {
+      const cz = Math.floor(slot / CHUNK_COUNT_XZ);
+      const cx = slot - cz * CHUNK_COUNT_XZ;
+      this.rebuildSingleChunk(world, cx, cz, params, false, chunkRestLod(world, cx, cz));
+      if (performance.now() - pausedAt > 100) {
+        await onProgress((slot + 1) / total);
+        pausedAt = performance.now();
+      }
+    }
+    this.refreshMeshListAndStats(performance.now() - t0);
+  }
+
+  private beginFullRebuild(params: KarstSDFParams): void {
     this.uStrataAngleRad.value = params.strataAngleRad;
     this.clearStagedGeometries();
     this.dirtyFlags.fill(0);
+    this.forgetFinals();
     this.chunkGeoLOD.fill(1);
     this.dirtyQueue.length = 0;
     this.dirtyCount = 0;
     this.batchAtomic = false;
+  }
+
+  public rebuildAllChunks(world: KarstSDFWorld, params: KarstSDFParams): KarstBuildStats {
+    const t0 = performance.now();
+    this.beginFullRebuild(params);
 
     for (let cz = 0; cz < CHUNK_COUNT_XZ; cz++) {
       for (let cx = 0; cx < CHUNK_COUNT_XZ; cx++) {
-        this.rebuildSingleChunk(world, cx, cz, params);
+        this.rebuildSingleChunk(world, cx, cz, params, false, chunkRestLod(world, cx, cz));
       }
     }
 
@@ -888,6 +1070,7 @@ export class KarstTerrainMesh {
     for (let cz = minCz; cz <= maxCz; cz++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const slot = cz * CHUNK_COUNT_XZ + cx;
+        this.stamps[slot]++;
         if (this.dirtyFlags[slot] === 0) {
           this.dirtyFlags[slot] = 1;
           this.dirtyCount++;
@@ -927,6 +1110,7 @@ export class KarstTerrainMesh {
     this.focusX = focusX;
     this.focusZ = focusZ;
     this.dirtyFlags.fill(1);
+    this.forgetFinals();
     this.dirtyQueue.length = 0;
 
     const chunkSpan = CHUNK_CELLS_XZ * VOXEL_SIZE;
@@ -983,16 +1167,22 @@ export class KarstTerrainMesh {
 
       const cz = Math.floor(slot / CHUNK_COUNT_XZ);
       const cx = slot - cz * CHUNK_COUNT_XZ;
+      // Quick and coarse first; the chunk settles at its own detail later, on another thread if there is one.
+      const quick = fastDragAO || this.threads !== null;
+      const lod = quick ? 1 : chunkRestLod(world, cx, cz);
+      if (quick && this.finalFlags[slot] === 0) {
+        this.finalFlags[slot] = 1;
+        this.finalQueue.push(slot);
+      }
 
       if (this.batchAtomic) {
         const prevStaged = this.stagedGeometries[slot];
         if (prevStaged) prevStaged.dispose();
         else if (prevStaged === undefined) this.stagedCount++;
-        // Sculpting drags always mesh at fast LOD1 (1.5 m); updateChunkGeoLOD upgrades back to 0.75 m after pointerup!
-        this.chunkGeoLOD[slot] = 1;
-        this.stagedGeometries[slot] = buildSurfaceNetsChunk(world, cx, cz, params, fastDragAO, 1);
+        this.chunkGeoLOD[slot] = lod;
+        this.stagedGeometries[slot] = buildSurfaceNetsChunk(world, cx, cz, params, quick, lod);
       } else {
-        this.rebuildSingleChunk(world, cx, cz, params, fastDragAO, 1);
+        this.rebuildSingleChunk(world, cx, cz, params, quick, lod);
         visibleChanged = true;
       }
       rebuilt++;
@@ -1012,6 +1202,87 @@ export class KarstTerrainMesh {
     return false;
   }
 
+  /** The brush was lifted: its chunks need their detailed mesh. With threads they already wait for it. */
+  public finishStroke(bounds: DirtyBoundsXZ): void {
+    if (!this.threads) this.markBoundsDirty(bounds);
+  }
+
+  /** Some chunk still shows its quick mesh. */
+  public isSettling(): boolean {
+    return this.finalQueue.length > 0 || this.underWay > 0 || this.finished.length > 0;
+  }
+
+  /**
+   * Once per frame while nobody sculpts: puts the detailed meshes that are ready in place and asks for more.
+   * Returns the area that changed, if any.
+   */
+  public settle(world: KarstSDFWorld, params: KarstSDFParams, maxMs = 3.0): DirtyBoundsXZ | null {
+    if (!this.isSettling()) return null;
+    const farm = this.threads;
+    const t0 = performance.now();
+    const chunkSpan = CHUNK_CELLS_XZ * VOXEL_SIZE;
+    let area: DirtyBoundsXZ | null = null;
+    while (this.finished.length > 0 && (!area || performance.now() - t0 < maxMs)) {
+      const { slot, stamp, lod, geometry } = this.finished.shift()!;
+      if (stamp !== this.stamps[slot]) {
+        geometry?.dispose();
+        continue;
+      }
+      const cz = Math.floor(slot / CHUNK_COUNT_XZ);
+      const cx = slot - cz * CHUNK_COUNT_XZ;
+      this.chunkGeoLOD[slot] = lod;
+      this.swapChunkGeometry(slot, cx, cz, geometry);
+      const x = -SDF_HALF_XZ + cx * chunkSpan;
+      const z = -SDF_HALF_XZ + cz * chunkSpan;
+      area ??= { minX: x, maxX: x + chunkSpan, minZ: z, maxZ: z + chunkSpan };
+      area.minX = Math.min(area.minX, x);
+      area.maxX = Math.max(area.maxX, x + chunkSpan);
+      area.minZ = Math.min(area.minZ, z);
+      area.maxZ = Math.max(area.maxZ, z + chunkSpan);
+    }
+    while (farm && this.underWay < farm.capacity && this.finalQueue.length > 0) {
+      const slot = this.finalQueue.shift()!;
+      if (this.finalFlags[slot] === 0) continue;
+      this.finalFlags[slot] = 0;
+      const cz = Math.floor(slot / CHUNK_COUNT_XZ);
+      const cx = slot - cz * CHUNK_COUNT_XZ;
+      const lod = chunkRestLod(world, cx, cz);
+      const stamp = this.stamps[slot];
+      this.underWay++;
+      farm
+        .build(world, cx, cz, params, lod)
+        .then((geometry) => this.finished.push({ slot, stamp, lod, geometry }))
+        .catch((err: unknown) => {
+          this.finalQueue.push(slot);
+          this.finalFlags[slot] = 1;
+          this.dropThreads(err);
+        })
+        .finally(() => this.underWay--);
+    }
+    if (area) this.refreshMeshListAndStats(performance.now() - t0);
+    return area;
+  }
+
+  /** From here on the main thread makes the detailed meshes, starting with the ones that were still waiting. */
+  private dropThreads(err: unknown): void {
+    if (this.farm) console.warn('[TerrenoWeb] Falló un hilo de mallado; sigue el principal.', err);
+    this.farm = null;
+    const chunkSpan = CHUNK_CELLS_XZ * VOXEL_SIZE;
+    for (const slot of this.finalQueue.splice(0)) {
+      if (this.finalFlags[slot] === 0) continue;
+      this.finalFlags[slot] = 0;
+      const x = -SDF_HALF_XZ + ((slot % CHUNK_COUNT_XZ) + 0.5) * chunkSpan;
+      const z = -SDF_HALF_XZ + (Math.floor(slot / CHUNK_COUNT_XZ) + 0.5) * chunkSpan;
+      this.markBoundsDirty({ minX: x, maxX: x, minZ: z, maxZ: z });
+    }
+  }
+
+  private forgetFinals(): void {
+    for (let i = 0; i < this.stamps.length; i++) this.stamps[i]++;
+    this.finalFlags.fill(0);
+    this.finalQueue.length = 0;
+  }
+
   public rebuildChunksInBounds(
     world: KarstSDFWorld,
     bounds: DirtyBoundsXZ,
@@ -1027,6 +1298,8 @@ export class KarstTerrainMesh {
    *    that keeps open ocean + small inland pools (>= 12 m² & >= 0.16 m deep) and closes ONLY minuscule puddles.
    * 2) `ground`: TRUE unmodified 3D SDF terrain surface height for CliffRocksGPU & rockMaterial
    *    so boulders, stones & cobbles ALWAYS sit embedded in real ground and NEVER float over dry hollows!
+   *
+   * `area`: all that has changed since the last call. Leave it out when anything may have.
    */
   public buildWaterlineAndGroundHeightmaps(
     world: KarstSDFWorld,
@@ -1034,26 +1307,37 @@ export class KarstTerrainMesh {
     worldSize: number,
     halfWorld: number,
     notchDepth: number,
+    area: DirtyBoundsXZ | null = null,
   ): { waterline: Float32Array; ground: Float32Array } {
     const W = WATERLINE_COARSE;
     const cStep = worldSize / (W - 1);
     const cellAreaM2 = cStep * cStep;
 
-    for (let iz = 0; iz < W; iz++) {
+    // Evaluating all of it takes several frames' worth of time: after an edit, only what lies in or beside it.
+    const part = area !== null && this.rawNotchDepth === notchDepth;
+    const cell = (v: number): number => Math.max(0, Math.min(W - 1, Math.round((v + halfWorld) / cStep)));
+    const x0 = part ? cell(area.minX - 10.0) : 0;
+    const x1 = part ? cell(area.maxX + 10.0) : W - 1;
+    const z0 = part ? cell(area.minZ - 10.0) : 0;
+    const z1 = part ? cell(area.maxZ + 10.0) : W - 1;
+    this.rawNotchDepth = notchDepth;
+    for (let iz = z0; iz <= z1; iz++) {
       const z = -halfWorld + iz * cStep;
       const row = iz * W;
       const absZ = Math.abs(z);
-      for (let ix = 0; ix < W; ix++) {
+      for (let ix = x0; ix <= x1; ix++) {
         const x = -halfWorld + ix * cStep;
         if (absZ > SDF_HALF_XZ + 4.0 || Math.abs(x) > SDF_HALF_XZ + 4.0) {
-          this.coarseWaterline[row + ix] = -20.0;
-          this.coarseGround[row + ix] = -20.0;
+          const h = world.land ? world.land.height(x, z) : -20.0;
+          this.rawWaterline[row + ix] = h;
+          this.coarseGround[row + ix] = h;
         } else {
-          this.coarseWaterline[row + ix] = world.evalSmoothWaterlineHeight(x, z, notchDepth);
+          this.rawWaterline[row + ix] = world.evalSmoothWaterlineHeight(x, z, notchDepth);
           this.coarseGround[row + ix] = world.evalTrueGroundHeight(x, z, notchDepth);
         }
       }
     }
+    this.coarseWaterline.set(this.rawWaterline);
 
     // 2D BFS connected-component water filter on `coarseWaterline` ONLY (NEVER modifies `coarseGround`!):
     // - Open ocean (connected to map edges): always kept
@@ -1261,7 +1545,7 @@ export class KarstTerrainMesh {
         for (let ix = minCx; ix <= maxCx; ix++) {
           const x = -halfWorld + ix * cStep;
           if (absZ > SDF_HALF_XZ + 4.0 || Math.abs(x) > SDF_HALF_XZ + 4.0) {
-            this.coarseWaterline[row + ix] = -20.0;
+            this.coarseWaterline[row + ix] = world.land ? world.land.height(x, z) : -20.0;
           } else {
             this.coarseWaterline[row + ix] = world.evalSmoothWaterlineHeight(x, z, notchDepth);
           }
@@ -1307,6 +1591,7 @@ export class KarstTerrainMesh {
   }
 
   public dispose(): void {
+    this.farm?.dispose();
     this.clearStagedGeometries();
     for (let i = 0; i < this.chunkSlots.length; i++) {
       const m = this.chunkSlots[i];
@@ -1317,7 +1602,9 @@ export class KarstTerrainMesh {
       }
     }
     this.activeMeshList = [];
-    this.material.dispose();
-    this.farMaterial.dispose();
+    for (const m of [this.karstMaterials, this.layeredMaterials]) {
+      m?.near.dispose();
+      m?.far.dispose();
+    }
   }
 }

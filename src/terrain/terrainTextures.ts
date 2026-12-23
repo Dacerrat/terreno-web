@@ -77,16 +77,26 @@ async function loadHeightTextureSet(
   return { diff, nor, rough, disp };
 }
 
+function pixels(tex: Texture): ImageData {
+  const img = tex.image as HTMLImageElement;
+  const canvas = document.createElement('canvas');
+  canvas.width = img.width;
+  canvas.height = img.height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(img, 0, 0);
+  return ctx.getImageData(0, 0, img.width, img.height);
+}
+
+function packed(out: Uint8Array, w: number, h: number, isColor: boolean): Texture {
+  const tex = new DataTexture(out, w, h);
+  configureTexture(tex, isColor);
+  tex.magFilter = LinearFilter;
+  tex.minFilter = LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  return tex;
+}
+
 function packHeightInAlpha(color: Texture, height: Texture): Texture {
-  const pixels = (tex: Texture) => {
-    const img = tex.image as HTMLImageElement;
-    const canvas = document.createElement('canvas');
-    canvas.width = img.width;
-    canvas.height = img.height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-    ctx.drawImage(img, 0, 0);
-    return ctx.getImageData(0, 0, img.width, img.height);
-  };
   const c = pixels(color);
   const h = pixels(height);
   if (c.width !== h.width || c.height !== h.height) {
@@ -105,12 +115,37 @@ function packHeightInAlpha(color: Texture, height: Texture): Texture {
       out[o + 3] = h.data[src + i];
     }
   }
-  const packed = new DataTexture(out, w, c.height);
-  configureTexture(packed, true);
-  packed.magFilter = LinearFilter;
-  packed.minFilter = LinearMipmapLinearFilter;
-  packed.generateMipmaps = true;
-  return packed;
+  return packed(out, w, c.height, true);
+}
+
+export interface TurfTextures {
+  diff: Texture;
+  /** Red, green: normal of the turf. Blue, alpha: scrub seen from the air, its light and its height. */
+  cover: Texture;
+}
+
+/** Ground of the real maps (scripts/paint-turf.py, paint-canopy.py); the island's grass scan is littered with leaves. */
+export async function loadTurf(): Promise<TurfTextures> {
+  const loader = new TextureLoader();
+  const load = (name: string): Promise<Texture> => loader.loadAsync(`${import.meta.env.BASE_URL}textures/grass/${name}.webp`);
+  const [diff, nor, canopy] = await Promise.all([load('turf_diff'), load('turf_nor'), load('canopy')]);
+  configureTexture(diff, true);
+  const n = pixels(nor);
+  const c = pixels(canopy); // light and height side by side
+  const w = n.width;
+  const out = new Uint8Array(w * w * 4);
+  for (let y = 0; y < w; y++) {
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      const turf = ((w - 1 - y) * w + x) * 4; // images are uploaded flipped, raw data is not
+      const top = (y * w * 2 + x) * 4;
+      out[o] = n.data[turf];
+      out[o + 1] = n.data[turf + 1];
+      out[o + 2] = c.data[top];
+      out[o + 3] = c.data[top + w * 4];
+    }
+  }
+  return { diff, cover: packed(out, w, w, false) };
 }
 
 export async function loadTerrainTextures(manager?: LoadingManager): Promise<TerrainTextures> {

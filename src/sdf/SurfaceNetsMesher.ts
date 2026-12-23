@@ -7,6 +7,9 @@ import {
   type KarstSDFParams,
 } from './KarstSDF.js';
 
+import { dropCrumbs } from './looseRock.js';
+import { groundMask } from './realMap.js';
+
 export const VOXEL_SIZE = 1.5; // 1.50 m base (LOD1) voxel resolution
 export const LOD0_VOXEL_SIZE = 0.75; // 0.75 m high-detail (LOD0) near-camera voxel resolution (8x volumetric density!)
 export const CHUNK_CELLS_XZ = 32; // 32 * 1.50 m = 48.0 m per chunk (LOD0 uses 64 * 0.75 m = exact 48.0 m!)
@@ -149,6 +152,13 @@ function estimateChunkYRange(
     }
   }
 
+  if (world.layeredRock) {
+    // Real cliffs rise tens of metres between probes: use the exact extremes.
+    const r = world.heightRange(originX - voxelSize, originX + span + voxelSize, originZ - voxelSize, originZ + span + voxelSize);
+    if (r.min < minSolidY) minSolidY = r.min;
+    if (r.max > maxSolidY) maxSolidY = r.max;
+  }
+
   for (let gz = 0; gz <= 4; gz++) {
     const wz = originZ - voxelSize + (gz / 4) * (span + voxelSize * 2);
     for (let gx = 0; gx <= 4; gx++) {
@@ -186,6 +196,25 @@ function estimateChunkYRange(
   return { yStart, yEnd };
 }
 
+/** Detail level a chunk settles at: cliffs of layered rock get the fine mesh their edges need. */
+export function chunkRestLod(world: KarstSDFWorld, cx: number, cz: number): ChunkGeoLOD {
+  if (!world.layeredRock) return 1;
+  const span = CHUNK_CELLS_XZ * VOXEL_SIZE;
+  const step = 3.0;
+  for (let z = 0; z < span; z += step) {
+    for (let x = 0; x < span; x += step) {
+      const wx = -SDF_HALF_XZ + cx * span + x;
+      const wz = -SDF_HALF_XZ + cz * span + z;
+      const h = world.sampleBaseHeight2D(wx, wz);
+      const hx = world.sampleBaseHeight2D(wx + step, wz);
+      const hz = world.sampleBaseHeight2D(wx, wz + step);
+      if (Math.max(h, hx, hz) > 1.5 && Math.hypot(hx - h, hz - h) > step * 0.85) return 0;
+      if (h > -0.6 && h < 3.0 && world.land && world.land.beach(wx, wz) < 0.4) return 0;
+    }
+  }
+  return 1;
+}
+
 /**
  * Dual Contouring (QEF) + Multi-LOD Chunk Extractor (`0.75 m` LOD0 near camera, `1.50 m` LOD1 mid/far):
  * - Solves a regularized 3x3 symmetric QEF per active cell using exact SDF gradients from `sdfGrid`
@@ -217,7 +246,13 @@ export function buildSurfaceNetsChunk(
   }
 
   // LOD0 adds 2 overlap cells (1.50 m = 1 full LOD1 cell) on all 4 sides -> 100% watertight LOD0 <-> LOD1 seams!
-  const overlap = isLod0 ? 2 : 0;
+  // Layered rock also laps coarse chunks, so they close against the plain land around the square; and so do carved
+  // ones, where the light behind would shine through the finest crack between two of them.
+  const x0 = -SDF_HALF_XZ + cx * cw * voxelSize;
+  const z0 = -SDF_HALF_XZ + cz * cw * voxelSize;
+  const span = cw * voxelSize;
+  const carved = world.hasDeltaNearBounds(x0 - 1.0, x0 + span + 1.0, z0 - 1.0, z0 + span + 1.0, true);
+  const overlap = isLod0 ? 2 : world.layeredRock || carved ? 1 : 0;
   const sxCount = cw + 2 + overlap * 2;
   const syCount = yCells + 1;
   const szCount = cw + 2 + overlap * 2;
@@ -248,6 +283,10 @@ export function buildSurfaceNetsChunk(
   }
   const aoMods = fillResult.chunkMods;
   const aoHasDelta = fillResult.chunkHasDelta;
+  if (aoHasDelta || world.layeredRock) {
+    const size = { x: sxCount, y: syCount, z: szCount };
+    dropCrumbs(world, sdfGrid, size, { x: globalStartX, y: yStart, z: globalStartZ }, voxelSize, params, fastDragAO);
+  }
 
   const cellXCount = sxCount - 1;
   const cellYCount = yCells;
@@ -568,10 +607,11 @@ export function buildSurfaceNetsChunk(
       const wy = scratchPos[pOff + 1];
       const wz = scratchPos[pOff + 2];
 
-      const d1 = world.evalMacroSDFFast(wx + nx * 1.0, wy + ny * 1.0, wz + nz * 1.0, notchDepth, aoMods, aoHasDelta);
-      const d2 = world.evalMacroSDFFast(wx + nx * 2.5, wy + ny * 2.5, wz + nz * 2.5, notchDepth, aoMods, aoHasDelta);
-      const d3 = world.evalMacroSDFFast(wx + nx * 5.0, wy + ny * 5.0, wz + nz * 5.0, notchDepth, aoMods, aoHasDelta);
-      const d4 = world.evalMacroSDFFast(wx + nx * 9.0, wy + ny * 9.0, wz + nz * 9.0, notchDepth, aoMods, aoHasDelta);
+      const metric = world.fieldMetric(wx, wz);
+      const d1 = world.evalMacroSDFFast(wx + nx * 1.0, wy + ny * 1.0, wz + nz * 1.0, notchDepth, aoMods, aoHasDelta, metric);
+      const d2 = world.evalMacroSDFFast(wx + nx * 2.5, wy + ny * 2.5, wz + nz * 2.5, notchDepth, aoMods, aoHasDelta, metric);
+      const d3 = world.evalMacroSDFFast(wx + nx * 5.0, wy + ny * 5.0, wz + nz * 5.0, notchDepth, aoMods, aoHasDelta, metric);
+      const d4 = world.evalMacroSDFFast(wx + nx * 9.0, wy + ny * 9.0, wz + nz * 9.0, notchDepth, aoMods, aoHasDelta, metric);
 
       const o1 = Math.max(0.0, Math.min(1.0, (1.0 - d1) / 1.0));
       const o2 = Math.max(0.0, Math.min(1.0, (2.5 - d2) / 2.5));
@@ -595,6 +635,22 @@ export function buildSurfaceNetsChunk(
   }
 
   const geometry = new BufferGeometry();
+  if (world.layeredRock) {
+    // Bed coordinates of the rock plus, in w, what the ground is where it is not rock (see `groundMask`).
+    const strata = new Float32Array(baseVertCount * 4);
+    const bed = { q: 0, u: 0, v: 0 };
+    for (let i = 0; i < baseVertCount; i++) {
+      const x = scratchPos[i * 3];
+      const y = scratchPos[i * 3 + 1];
+      const z = scratchPos[i * 3 + 2];
+      world.bedCoordsAt(x, y, z, bed);
+      strata[i * 4] = bed.q;
+      strata[i * 4 + 1] = bed.u;
+      strata[i * 4 + 2] = bed.v;
+      strata[i * 4 + 3] = world.land ? groundMask(world.land, x, y, z) : 1.0;
+    }
+    geometry.setAttribute('aStrata', new BufferAttribute(strata, 4));
+  }
   geometry.setAttribute('position', new BufferAttribute(scratchPos.slice(0, baseVertCount * 3), 3));
   geometry.setAttribute('normal', new BufferAttribute(baseNormals, 3));
   geometry.setAttribute('aCavityAO', new BufferAttribute(baseCavityAO, 1));

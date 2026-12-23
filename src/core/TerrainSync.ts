@@ -1,5 +1,6 @@
 import type { WebGPURenderer } from 'three/webgpu';
 import type { SunLighting } from '../atmosphere/SunLighting.js';
+import type { BeachStones } from '../rocks/BeachStones.js';
 import type { CliffRocksGPU } from '../rocks/CliffRocksGPU.js';
 import type { IntertidalSkerries } from '../rocks/IntertidalSkerries.js';
 import type { DirtyBoundsXZ, KarstSDFParams, KarstSDFWorld } from '../sdf/KarstSDF.js';
@@ -23,6 +24,7 @@ export interface TerrainSystems {
   terrainGPU: TerrainGPU;
   terrainMesh: TerrainMesh;
   cliffRocks: CliffRocksGPU;
+  beachStones: BeachStones;
   intertidalSkerries: IntertidalSkerries;
   proceduralGrass: ProceduralGrass;
   sunLighting: SunLighting;
@@ -44,6 +46,10 @@ export class TerrainSync {
   private readonly strokeBounds = new BoundsXZ();
   private readonly waterBounds = new BoundsXZ();
   private readonly grassBounds = new BoundsXZ();
+  /** Edited since the last water and ground sync. */
+  private readonly groundBounds = new BoundsXZ();
+  /** Ground changed by the brush since its plants were last moved. */
+  private readonly plantBounds = new BoundsXZ();
   private waterPartialDirty = false;
   private grassDirtyPending = false;
   private shadowDirtyWhileDrag = false;
@@ -83,6 +89,7 @@ export class TerrainSync {
   }
 
   private rebuildRocksFromGround(): void {
+    this.sys.beachStones.invalidate();
     const t = this.state.terrain;
     if (t.rocksEnabled && this.lastGroundHeight) {
       this.sys.cliffRocks.rebuildFromGroundHeightmap(
@@ -108,22 +115,25 @@ export class TerrainSync {
     this.sys.terrainGPU.uploadHeightmapData(waterline, minRow, maxRow);
   }
 
-  syncWaterlineOnly(): void {
+  /** `edited`: nothing but the tracked edits has changed since the last sync. */
+  syncWaterlineOnly(edited = false): void {
     const { waterline, ground } = this.sys.karstTerrain.buildWaterlineAndGroundHeightmaps(
       this.sys.karstWorld,
       TERRAIN_GRID,
       TERRAIN_WORLD_SIZE,
       TERRAIN_HALF_WORLD,
       this.state.terrain.sdfNotchDepth,
+      edited && !this.groundBounds.isEmpty ? this.groundBounds.toBounds() : null,
     );
+    this.groundBounds.reset();
     this.lastGroundHeight = ground;
     this.sys.terrainGPU.uploadHeightmapData(waterline);
     this.sys.coastalWaves.setHeights(waterline);
     this.sys.terrainGPU.uploadGroundHeightmapData(ground);
   }
 
-  syncWaterAndRocks(): void {
-    this.syncWaterlineOnly();
+  syncWaterAndRocks(edited = false): void {
+    this.syncWaterlineOnly(edited);
     this.sys.cliffRocks.setVisible(this.state.terrain.rocksEnabled);
     this.rebuildRocksFromGround();
     this.sys.sunLighting.markShadowDirty();
@@ -145,8 +155,18 @@ export class TerrainSync {
     }
   }
 
+  /** Same as `rebuildKarstAndSyncWater`, spread over many frames behind a progress bar. */
+  async rebuildKarstInSteps(onProgress: (fraction: number) => Promise<void>): Promise<void> {
+    await this.sys.karstTerrain.rebuildAllChunksInSteps(this.sys.karstWorld, this.getKarstParams(), onProgress);
+    this.syncAfterRebuild();
+  }
+
   rebuildKarstAndSyncWater(): void {
     this.sys.karstTerrain.rebuildAllChunks(this.sys.karstWorld, this.getKarstParams());
+    this.syncAfterRebuild();
+  }
+
+  private syncAfterRebuild(): void {
     this.sys.intertidalSkerries.syncFromFootprints(this.sys.karstWorld.skerries);
     if (this.isSDF) {
       this.syncWaterAndRocks();
@@ -182,7 +202,8 @@ export class TerrainSync {
   markRegionDirty(dirty: DirtyBoundsXZ, focusX?: number, focusZ?: number): void {
     this.grassBounds.expand(dirty);
     this.grassDirtyPending = true;
-    this.sys.proceduralGrass.hideChunksInBounds(dirty);
+    this.plantBounds.expand(dirty);
+    this.groundBounds.expand(dirty);
     this.sys.karstTerrain.markBoundsDirty(dirty, focusX, focusZ);
     this.waterDirty = true;
   }
@@ -192,7 +213,8 @@ export class TerrainSync {
     this.strokeBounds.expand(dirty);
     this.grassBounds.expand(dirty);
     this.grassDirtyPending = true;
-    this.sys.proceduralGrass.hideChunksInBounds(dirty);
+    this.plantBounds.expand(dirty);
+    this.groundBounds.expand(dirty);
     this.sys.karstTerrain.markBoundsDirty(dirty, focusX, focusZ);
     this.waterDirty = true;
     if (touchesWater) {
@@ -207,7 +229,10 @@ export class TerrainSync {
     if (!this.strokeBounds.isEmpty) {
       // Upgrade sculpted stroke chunks silently to full 4-tap SDF AO right on pointer-up,
       // then run exact Shadow Map + global BFS waterline + CliffRocksGPU once!
-      karstTerrain.markBoundsDirty(this.strokeBounds.toBounds());
+      const stroke = this.strokeBounds.toBounds();
+      const changed = this.sys.karstWorld.dropCutOffRock(stroke);
+      if (changed === stroke) karstTerrain.finishStroke(stroke);
+      else this.markRegionDirty(changed);
       this.strokeBounds.reset();
       this.waterBounds.reset();
       this.waterPartialDirty = false;
@@ -220,23 +245,23 @@ export class TerrainSync {
         this.shadowDirtyWhileDrag = false;
       }
       if (this.waterDirty && !karstTerrain.hasPendingChunks()) {
-        this.syncWaterAndRocks();
+        this.syncWaterAndRocks(true);
         this.waterDirty = false;
       }
     }
   }
 
   private flushGrassRebuild(): void {
-    if (this.grassDirtyPending && this.state.vegetation.enabled && !this.grassBounds.isEmpty) {
-      this.sys.proceduralGrass.rebuildChunksInBounds(
-        this.sys.karstTerrain.getChunkMeshes(),
-        this.grassBounds.toBounds(),
-        this.state.vegetation.density,
-        this.state.terrain.strataAngleDeg,
-      );
+    const { proceduralGrass, karstTerrain } = this.sys;
+    // Plants stand on the detailed mesh; until it is there they only follow the ground.
+    if (!this.state.vegetation.enabled || karstTerrain.isSettling()) return;
+    if (this.grassDirtyPending && !this.grassBounds.isEmpty) {
+      proceduralGrass.queueChunksInBounds(karstTerrain.getChunkMeshes(), this.grassBounds.toBounds());
       this.grassBounds.reset();
       this.grassDirtyPending = false;
     }
+    const { density } = this.state.vegetation;
+    proceduralGrass.replantQueued(karstTerrain.getChunkMeshes(), density, this.state.terrain.strataAngleDeg, 4.0);
   }
 
   /**
@@ -256,6 +281,11 @@ export class TerrainSync {
         isSculpting,
       );
       if (!committed) return false;
+      // Together with the new ground, or the plants would float for a few frames.
+      if (!this.plantBounds.isEmpty) {
+        this.sys.proceduralGrass.followGround(this.plantBounds.toBounds());
+        this.plantBounds.reset();
+      }
       if (isSculpting) {
         // Near-cascade-only shadow refresh (~4 Hz) while dragging -> ZERO 3-cascade GPU spikes!
         if (now - this.lastSculptShadowSync > 240) {
@@ -291,6 +321,15 @@ export class TerrainSync {
 
     if (isSculpting) return false;
 
+    if (this.isSDF) {
+      const settled = karstTerrain.settle(karstWorld, this.getKarstParams());
+      if (settled) {
+        this.grassBounds.expand(settled);
+        this.grassDirtyPending = true;
+        sunLighting.markShadowsStaggeredDirty();
+      }
+    }
+
     if (this.shadowDirtyWhileDrag) {
       sunLighting.markShadowsStaggeredDirty();
       this.shadowDirtyWhileDrag = false;
@@ -302,7 +341,7 @@ export class TerrainSync {
 
     // Staggered post-stroke execution (1 heavy subsystem per frame -> ZERO 40-100 ms pointerup freeze!)
     if (this.postStrokeStage === 1) {
-      this.syncWaterlineOnly();
+      this.syncWaterlineOnly(true);
       this.lastWaterlineOnlySync = now;
       this.postStrokeStage = 2;
       return false;

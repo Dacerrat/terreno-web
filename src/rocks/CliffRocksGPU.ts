@@ -124,6 +124,7 @@ export class CliffRocksGPU {
 
   private readonly uStrataAngleRad = uniform((68 * Math.PI) / 180);
   public readonly uDebugRed = uniform(0.0);
+  private readonly uLayeredRock = uniform(0.0);
 
   private readonly tmpMat = new Matrix4();
   private readonly tmpUp = new Vector3();
@@ -160,6 +161,7 @@ export class CliffRocksGPU {
         isBeachCobbles,
         attribute('rockTerrain', 'vec4'),
         attribute('rockSeed', 'float'),
+        this.uLayeredRock,
       );
       const geometry = assets[key].geometry;
       if (!geometry.boundingSphere) geometry.computeBoundingSphere();
@@ -420,6 +422,11 @@ export class CliffRocksGPU {
 
   public setVisible(visible: boolean): void {
     this.group.visible = visible;
+  }
+
+  /** Real maps: boulders take the colour and grain of their grey cliffs. */
+  public setLayeredRock(layered: boolean): void {
+    this.uLayeredRock.value = layered ? 1.0 : 0.0;
   }
 
   public setDebugRed(enabled: boolean): void {
@@ -700,6 +707,9 @@ export class CliffRocksGPU {
         }
       }
     }
+
+    // Real maps have their own small stones (BeachStones).
+    if (this.uLayeredRock.value > 0) this.cobbleLayer.count = this.pebbleLayer.count = 0;
 
     // Finalize compact instance counts, dirty flags & real frustum bounding spheres!
     let totalActive = 0;

@@ -7,6 +7,7 @@ import {
   PRESET_NAMES,
 } from './state.js';
 import { getControlsHint, getLang, L, onLangChange, setLang, type Lang } from './i18n.js';
+import { REAL_MAPS, type RealMapId } from './maps.js';
 
 /** Minimal adapter compatible with ScenePersistence.ts (`gui.addFolder().add().name()`). */
 export interface GuiFolderAdapter {
@@ -35,6 +36,7 @@ export interface TerrainActions {
   onSDFRebuild: () => void;
   onPresetCala: () => void;
   onPresetFlat: () => void;
+  onPresetReal: (id: RealMapId) => void;
   onErodeBurst: () => void;
   onBrushSettingsChange: () => void;
   onRocksSettingsChange: () => void;
@@ -549,6 +551,12 @@ export function createSceneControls(
             btn: L('Load', 'Cargar'),
             run: () => terrainActions.onPresetCala(),
           },
+          ...(Object.keys(REAL_MAPS) as RealMapId[]).map((id) => ({
+            kind: 'action' as const,
+            label: L(`${REAL_MAPS[id].name} (real terrain)`, `${REAL_MAPS[id].name} (relieve real)`),
+            btn: L('Load', 'Cargar'),
+            run: () => terrainActions.onPresetReal(id),
+          })),
           {
             kind: 'action',
             label: L('Flat from scratch', 'Plano desde cero'),

@@ -40,14 +40,26 @@ import {
   valueNoise3D,
   voronoiKarst3D,
 } from './karstNoise.js';
+import { SolidPieces } from './looseRock.js';
 import { evalLocalTectonicDip, evalLocalTectonicStrike, evalProceduralCalaHeight } from './karstPreset.js';
 import {
   createArchModifierFromEndpoints,
   createSpireModifier,
+  type ArchColumn,
+  archColumn,
+  archSolidAt,
   evalArchSolid,
   evalArchTunnel,
   evalFinModifier,
+  MESH_REACH,
+  newArchColumn,
+  tunnelAt,
+  tunnelColumn,
 } from './karstModifiers.js';
+
+import { bedCoords, bedRelief } from './rockBeds.js';
+import type { MapId } from '../core/maps.js';
+import type { RealLand } from './realMap.js';
 
 export * from './karstTypes.js';
 export { evalLocalTectonicDip, evalLocalTectonicStrike } from './karstPreset.js';
@@ -220,18 +232,42 @@ function sampleLUT3D(lut: Float32Array, x: number, y: number, z: number): number
   return c0 + (c1 - c0) * tz;
 }
 
+/** Everything that changed since the last one: brings a copy of the world on another thread up to date. */
+export interface WorldPatch {
+  mapId: MapId;
+  hmap: Float32Array;
+  modifiers: KarstModifier[];
+  /** The 3D volume was wiped before the block below was written. */
+  deltaReset: boolean;
+  /** Block of whole columns of the 3D volume. */
+  delta: { ix: number; iz: number; nx: number; nz: number; data: Float32Array } | null;
+  deltaMask: Uint8Array;
+  deltaMinY: Float32Array;
+  deltaMaxY: Float32Array;
+  hasAnyDelta: boolean;
+}
+
 export class KarstSDFWorld {
   public readonly hmap = new Float32Array(SDF_HMAP_RES * SDF_HMAP_RES);
   private readonly hmapTemp = new Float32Array(SDF_HMAP_RES * SDF_HMAP_RES);
 
   // Constant-time O(1) 3D volumetric delta buffer for Tool 7 & direct 3D arch/overhang sculpting
   public readonly deltaSDF = new Float32Array(DELTA_NX * DELTA_NY * DELTA_NZ);
-  private readonly deltaChunkMask = new Uint8Array(CHUNK_MASK_DIM * CHUNK_MASK_DIM); // exact 20x20 chunk presence bitmask
+  /** Per chunk: 0 without 3D changes, 1 with the ones the island comes with, 2 with others. */
+  private readonly deltaChunkMask = new Uint8Array(CHUNK_MASK_DIM * CHUNK_MASK_DIM);
   private readonly deltaChunkMinY = new Float32Array(CHUNK_MASK_DIM * CHUNK_MASK_DIM).fill(999.0);
   private readonly deltaChunkMaxY = new Float32Array(CHUNK_MASK_DIM * CHUNK_MASK_DIM).fill(-999.0);
   private hasAnyDelta = false;
   // Reusable coarse fracture lattice scratch buffer (zero GC allocations during sculpting!)
   private coarseFracBuf = new Float32Array(17 * 44 * 17);
+  /** Scratch of `fillChunkSDFGrid`: the chunk's arches at the current column. */
+  private readonly archColumns: ArchColumn[] = [];
+  private readonly tunnelColumns: number[] = [];
+
+  /** Map this world started from. Real places are layered rock and continue beyond the editable square. */
+  public mapId: MapId = 'karst';
+  /** The real place this world stands in, if any. */
+  public land: RealLand | null = null;
 
   public modifiers: KarstModifier[] = [];
   // Dark angular wet intertidal sea skerries (escollos negros) across Puente del Diablo, Playa del Silencio & Bufones
@@ -240,9 +276,71 @@ export class KarstSDFWorld {
   /** Bumped by every edit; lets autosave / UI detect changes without hooks in each tool. */
   public revision = 0;
 
-  constructor() {
+  /** 3D volume changed since the last patch: cells [min x, max x, min z, max z], and whether it was wiped. */
+  private readonly deltaTouched = [1e9, -1, 1e9, -1];
+  private deltaWiped = false;
+
+  /** `blank`: leave it empty, for a copy that will be filled in with patches. */
+  constructor(blank = false) {
     bakeFractureLUTOnce();
-    this.initCalaKarstPreset();
+    if (!blank) this.initCalaKarstPreset();
+  }
+
+  public takePatch(): WorldPatch {
+    const [x0, x1, z0, z1] = this.deltaTouched;
+    let delta: WorldPatch['delta'] = null;
+    if (x1 >= x0 && z1 >= z0) {
+      const nx = x1 - x0 + 1;
+      const nz = z1 - z0 + 1;
+      const data = new Float32Array(nx * nz * DELTA_NY);
+      for (let iz = 0; iz < nz; iz++) {
+        const from = (z0 + iz) * DELTA_PLANE + x0 * DELTA_NY;
+        data.set(this.deltaSDF.subarray(from, from + nx * DELTA_NY), iz * nx * DELTA_NY);
+      }
+      delta = { ix: x0, iz: z0, nx, nz, data };
+    }
+    const patch: WorldPatch = {
+      mapId: this.mapId,
+      hmap: this.hmap,
+      modifiers: this.modifiers,
+      deltaReset: this.deltaWiped,
+      delta,
+      deltaMask: this.deltaChunkMask,
+      deltaMinY: this.deltaChunkMinY,
+      deltaMaxY: this.deltaChunkMaxY,
+      hasAnyDelta: this.hasAnyDelta,
+    };
+    this.deltaTouched.splice(0, 4, 1e9, -1, 1e9, -1);
+    this.deltaWiped = false;
+    return patch;
+  }
+
+  public applyPatch(p: WorldPatch): void {
+    this.mapId = p.mapId;
+    this.hmap.set(p.hmap);
+    this.modifiers = p.modifiers;
+    if (p.deltaReset) this.deltaSDF.fill(0);
+    if (p.delta) {
+      const { ix, iz, nx, nz, data } = p.delta;
+      const row = nx * DELTA_NY;
+      for (let k = 0; k < nz; k++) {
+        this.deltaSDF.set(data.subarray(k * row, (k + 1) * row), (iz + k) * DELTA_PLANE + ix * DELTA_NY);
+      }
+    }
+    this.deltaChunkMask.set(p.deltaMask);
+    this.deltaChunkMinY.set(p.deltaMinY);
+    this.deltaChunkMaxY.set(p.deltaMaxY);
+    this.hasAnyDelta = p.hasAnyDelta;
+  }
+
+  private wipeDelta(): void {
+    this.deltaSDF.fill(0);
+    this.deltaChunkMask.fill(0);
+    this.deltaChunkMinY.fill(999.0);
+    this.deltaChunkMaxY.fill(-999.0);
+    this.hasAnyDelta = false;
+    this.deltaWiped = true;
+    this.deltaTouched.splice(0, 4, 1e9, -1, 1e9, -1);
   }
 
   private syncSkerryCache(): void {
@@ -266,7 +364,88 @@ export class KarstSDFWorld {
     }
   }
 
+  get layeredRock(): boolean {
+    return this.mapId !== 'karst';
+  }
+
+  /** Measured heights (see realMap.ts), without any invented landmark. */
+  public initRealMap(heights: Float32Array): void {
+    this.initFlatCoastPreset();
+    this.hmap.set(heights);
+  }
+
+  /** Distance to the surface per metre of height. */
+  public fieldMetric(x: number, z: number): number {
+    return this.layeredRock ? this.slopeCos(x, z) : 0.72;
+  }
+
+  /** Cosine of the ground slope (1 = flat): turns height differences into distances to steep walls. */
+  private slopeCos(x: number, z: number, reach = 3.0): number {
+    const gx = (this.sampleBaseHeight2D(x + reach, z) - this.sampleBaseHeight2D(x - reach, z)) / (2 * reach);
+    const gz = (this.sampleBaseHeight2D(x, z + reach) - this.sampleBaseHeight2D(x, z - reach)) / (2 * reach);
+    return Math.max(0.2, 1.0 / Math.sqrt(1.0 + gx * gx + gz * gz));
+  }
+
+  /** Bed coordinates of the point of the undisturbed slope right behind (x, y, z). */
+  public bedCoordsAt(x: number, y: number, z: number, out: { q: number; u: number; v: number }): void {
+    const h = this.sampleBaseHeight2D(x, z);
+    const gx = (this.sampleBaseHeight2D(x + 3.0, z) - this.sampleBaseHeight2D(x - 3.0, z)) / 6.0;
+    const gz = (this.sampleBaseHeight2D(x, z + 3.0) - this.sampleBaseHeight2D(x, z - 3.0)) / 6.0;
+    const c = Math.max(0.2, 1.0 / Math.sqrt(1.0 + gx * gx + gz * gz));
+    const d = (y - h) * c;
+    bedCoords(x + gx * c * d, y - c * d, z + gz * c * d, out);
+  }
+
+  /** 1 where loose beach lies against the cliff: neither hollows between beds nor a wave-cut notch show there. */
+  private beachCover(x: number, z: number): number {
+    return this.land ? smoothstep(0.15, 0.45, this.land.beach(x, z)) : 0.0;
+  }
+
+  /** Share of the bed relief that low, swept rock keeps although it lies flat (reefs and wave-cut platforms). */
+  private reefMask(x: number, z: number, h: number): number {
+    if (!this.land || h > 5.0 || h < -8.0) return 0.0;
+    return (1.0 - this.land.beach(x, z)) * smoothstep(5.0, 2.0, h) * smoothstep(-8.0, -3.5, h) * 0.75;
+  }
+
+  /** Metres a reef stands above or below the smooth ground: what water and boulders need to know. */
+  private reefRelief(x: number, z: number, h: number): number {
+    const m = this.reefMask(x, z, h);
+    if (m < 0.02) return 0.0;
+    const bed = { q: 0, u: 0, v: 0 };
+    bedCoords(x, h, z, bed);
+    return bedRelief(bed.q, bed.u, bed.v, 0) * m;
+  }
+
+  /** Lowest and highest base height inside a rectangle. */
+  public heightRange(minX: number, maxX: number, minZ: number, maxZ: number): { min: number; max: number } {
+    const k = (SDF_HMAP_RES - 1) / SDF_WORLD_XZ;
+    const at = (v: number): number => Math.min(SDF_HMAP_RES - 1, Math.max(0, v));
+    let min = 999.0;
+    let max = -999.0;
+    const beside = maxX < -SDF_HALF_XZ || minX > SDF_HALF_XZ || maxZ < -SDF_HALF_XZ || minZ > SDF_HALF_XZ;
+    const lastZ = beside ? -1 : at(Math.ceil((maxZ + SDF_HALF_XZ) * k));
+    for (let iz = at(Math.floor((minZ + SDF_HALF_XZ) * k)); iz <= lastZ; iz++) {
+      for (let ix = at(Math.floor((minX + SDF_HALF_XZ) * k)); ix <= at(Math.ceil((maxX + SDF_HALF_XZ) * k)); ix++) {
+        const h = this.hmap[iz * SDF_HMAP_RES + ix];
+        if (h < min) min = h;
+        if (h > max) max = h;
+      }
+    }
+    if (this.land && (minX < -SDF_HALF_XZ || maxX > SDF_HALF_XZ || minZ < -SDF_HALF_XZ || maxZ > SDF_HALF_XZ)) {
+      for (let z = minZ; z < maxZ + 3.0; z += 3.0) {
+        for (let x = minX; x < maxX + 3.0; x += 3.0) {
+          const h = this.sampleBaseHeight2D(x, z);
+          if (h < min) min = h;
+          if (h > max) max = h;
+        }
+      }
+    }
+    return { min, max };
+  }
+
   public initCalaKarstPreset(): void {
+    this.mapId = 'karst';
+    this.land = null;
     this.revision++;
     const step = SDF_WORLD_XZ / (SDF_HMAP_RES - 1);
     for (let iz = 0; iz < SDF_HMAP_RES; iz++) {
@@ -280,11 +459,7 @@ export class KarstSDFWorld {
 
     this.fillIsolatedPuddlesInHmap();
 
-    this.deltaSDF.fill(0);
-    this.deltaChunkMask.fill(0);
-    this.deltaChunkMinY.fill(999.0);
-    this.deltaChunkMaxY.fill(-999.0);
-    this.hasAnyDelta = false;
+    this.wipeDelta();
 
     // Coherent tectonic alignment helper so every preset fin/spire shares its headland's exact local strike & dip!
     const makeCoherentFin = (
@@ -323,6 +498,7 @@ export class KarstSDFWorld {
     // Pre-carve 2 dramatic Bufones de Pría sea-cave overhangs right behind the jagged eastern intertidal benches!
     this.applyOverhangBrush3D(292.0, 6.0, 24.0, 0.94, 0.0, -0.34, 21.0, 2.1, 0.28, true, 0.65, 1.45);
     this.applyOverhangBrush3D(266.0, 5.5, -58.0, 0.25, 0.0, -0.96, 18.0, 1.9, 0.26, true, 0.65, 1.35);
+    for (let i = 0; i < this.deltaChunkMask.length; i++) this.deltaChunkMask[i] = Math.min(this.deltaChunkMask[i], 1);
 
     // 14 dark angular wet intertidal skerries CLUSTERED tightly at headland feet, arch pillars & Bufones surf benches
     // (ZERO isolated polka-dots floating in the middle of open bays!)
@@ -349,6 +525,8 @@ export class KarstSDFWorld {
   }
 
   public initFlatCoastPreset(): void {
+    this.mapId = 'karst';
+    this.land = null;
     this.revision++;
     const step = SDF_WORLD_XZ / (SDF_HMAP_RES - 1);
     for (let iz = 0; iz < SDF_HMAP_RES; iz++) {
@@ -364,11 +542,7 @@ export class KarstSDFWorld {
         this.hmap[row + ix] = mix(-16.0, mix(-14.0, 3.0 + micro, islandMask), perimeter);
       }
     }
-    this.deltaSDF.fill(0);
-    this.deltaChunkMask.fill(0);
-    this.deltaChunkMinY.fill(999.0);
-    this.deltaChunkMaxY.fill(-999.0);
-    this.hasAnyDelta = false;
+    this.wipeDelta();
     this.modifiers = [];
     this.skerries = [];
     this.syncSkerryCache();
@@ -389,16 +563,15 @@ export class KarstSDFWorld {
     }
     this.revision++;
     this.hmap.set(snap.hmap);
+    this.wipeDelta();
     this.deltaSDF.set(snap.deltaSDF);
-    this.deltaChunkMask.fill(0);
-    this.hasAnyDelta = false;
     // Rebuild the per-chunk delta presence mask from the non-zero cells.
     const cell = SDF_WORLD_XZ / (DELTA_NX - 1);
     for (let iz = 0; iz < DELTA_NZ; iz++) {
       for (let ix = 0; ix < DELTA_NX; ix++) {
         let any = false;
         for (let iy = 0; iy < DELTA_NY && !any; iy++) {
-          any = this.deltaSDF[ix + iy * DELTA_NX + iz * DELTA_PLANE] !== 0;
+          any = this.deltaSDF[iz * DELTA_PLANE + ix * DELTA_NY + iy] !== 0;
         }
         if (any) {
           const x = -SDF_HALF_XZ + ix * cell;
@@ -435,7 +608,7 @@ export class KarstSDFWorld {
     const u = ((x + SDF_HALF_XZ) / SDF_WORLD_XZ) * (SDF_HMAP_RES - 1);
     const v = ((z + SDF_HALF_XZ) / SDF_WORLD_XZ) * (SDF_HMAP_RES - 1);
     if (u <= 0 || u >= SDF_HMAP_RES - 1 || v <= 0 || v >= SDF_HMAP_RES - 1) {
-      return -14.0;
+      return this.land ? this.land.height(x, z) : -14.0;
     }
     const x0 = Math.floor(u);
     const z0 = Math.floor(v);
@@ -451,6 +624,12 @@ export class KarstSDFWorld {
   }
 
   // O(1) constant-time trilinear lookup into 3D deltaSDF volume (~4 ns!)
+  /** Height of the surface near (x, y, z), with what the 3D brushes added or removed there. */
+  public surfaceNear(x: number, y: number, z: number): number {
+    const h = this.sampleBaseHeight2D(x, z);
+    return this.hasAnyDelta ? h - this.sampleDeltaSDF(x, y, z) / (this.layeredRock ? 1.0 : 0.72) : h;
+  }
+
   public sampleDeltaSDF(x: number, y: number, z: number): number {
     if (!this.hasAnyDelta) return 0.0;
     const fx = ((x + SDF_HALF_XZ) / SDF_WORLD_XZ) * (DELTA_NX - 1);
@@ -500,6 +679,14 @@ export class KarstSDFWorld {
     minY = SDF_MIN_Y,
     maxY = SDF_MAX_Y,
   ): void {
+    const cells = (DELTA_NX - 1) / SDF_WORLD_XZ;
+    const cell = (v: number): number => clamp(Math.floor((v + SDF_HALF_XZ) * cells), 0, DELTA_NX - 1);
+    const t = this.deltaTouched;
+    t[0] = Math.min(t[0], cell(minX - 4.0));
+    t[1] = Math.max(t[1], cell(maxX + 8.0));
+    t[2] = Math.min(t[2], cell(minZ - 4.0));
+    t[3] = Math.max(t[3], cell(maxZ + 8.0));
+
     const chunkSpan = SDF_WORLD_XZ / CHUNK_MASK_DIM;
     const cMinX = Math.max(0, Math.floor((minX + SDF_HALF_XZ - 2.5) / chunkSpan));
     const cMaxX = Math.min(CHUNK_MASK_DIM - 1, Math.floor((maxX + SDF_HALF_XZ + 2.5) / chunkSpan));
@@ -508,7 +695,7 @@ export class KarstSDFWorld {
     for (let cz = cMinZ; cz <= cMaxZ; cz++) {
       for (let cx = cMinX; cx <= cMaxX; cx++) {
         const idx = cz * CHUNK_MASK_DIM + cx;
-        this.deltaChunkMask[idx] = 1;
+        this.deltaChunkMask[idx] = 2;
         if (minY < this.deltaChunkMinY[idx]) this.deltaChunkMinY[idx] = minY;
         if (maxY > this.deltaChunkMaxY[idx]) this.deltaChunkMaxY[idx] = maxY;
       }
@@ -594,6 +781,84 @@ export class KarstSDFWorld {
     const pad = rx + 2.5;
     this.markDeltaBounds(cx - pad, cx + pad, cz - pad, cz + pad, cy - ry - 3.5, cy + ry + 3.5);
     return { minX: cx - pad, maxX: cx + pad, minZ: cz - pad, maxZ: cz + pad };
+  }
+
+  /**
+   * Big pieces that carving has cut off from the ground go too, instead of hanging in the air. Looks at the nodes of the
+   * 3D volume, in the area of the cut and some way around. Returns the area that has changed.
+   */
+  public dropCutOffRock(b: DirtyBoundsXZ): DirtyBoundsXZ {
+    if (!this.hasAnyDelta) return b;
+    const cell = SDF_WORLD_XZ / (DELTA_NX - 1);
+    const row = SDF_WORLD_Y / (DELTA_NY - 1);
+    const around = 24.0;
+    const index = (v: number): number => clamp(Math.round((v + SDF_HALF_XZ) / cell), 0, DELTA_NX - 1);
+    const x0 = index(b.minX - around);
+    const z0 = index(b.minZ - around);
+    const nx = index(b.maxX + around) - x0 + 1;
+    const nz = index(b.maxZ + around) - z0 + 1;
+    const top = this.heightRange(b.minX - around, b.maxX + around, b.minZ - around, b.maxZ + around).max;
+    const ny = Math.min(DELTA_NY, Math.ceil((Math.max(top, 40.0) + 8.0 - SDF_MIN_Y) / row));
+    const grid = new Float32Array(nx * ny * nz);
+    for (let i = 0, iz = 0; iz < nz; iz++) {
+      const z = -SDF_HALF_XZ + (z0 + iz) * cell;
+      for (let ix = 0; ix < nx; ix++) {
+        const x = -SDF_HALF_XZ + (x0 + ix) * cell;
+        for (let iy = 0; iy < ny; iy++) grid[i++] = this.evalMacroSDF(x, SDF_MIN_Y + iy * row, z, 0);
+      }
+    }
+    const pieces = new SolidPieces(grid, nx, ny, nz);
+    const loose = pieces.loose();
+    for (const piece of [...loose]) if (this.isHeld(pieces, piece, x0, z0, cell, row)) loose.delete(piece);
+    if (loose.size === 0) return b;
+    const area = { ...b };
+    pieces.each((ix, iz, run, piece) => {
+      if (!loose.has(piece)) return;
+      const x = -SDF_HALF_XZ + (x0 + ix) * cell;
+      const z = -SDF_HALF_XZ + (z0 + iz) * cell;
+      const base = (z0 + iz) * DELTA_PLANE + (x0 + ix) * DELTA_NY;
+      for (let iy = pieces.lo[run]; iy <= pieces.hi[run]; iy++) {
+        const cut = 2.0 - grid[(iz * nx + ix) * ny + iy];
+        this.deltaSDF[base + iy] = Math.min(this.deltaSDF[base + iy] + cut, 60.0);
+      }
+      const reach = cell + 2.5;
+      const y0 = SDF_MIN_Y + (pieces.lo[run] - 1) * row;
+      const y1 = SDF_MIN_Y + (pieces.hi[run] + 1) * row;
+      this.markDeltaBounds(x - reach, x + reach, z - reach, z + reach, y0, y1);
+      area.minX = Math.min(area.minX, x - reach);
+      area.maxX = Math.max(area.maxX, x + reach);
+      area.minZ = Math.min(area.minZ, z - reach);
+      area.maxZ = Math.max(area.maxZ, z + reach);
+    });
+    this.revision++;
+    return area;
+  }
+
+  /** Looks closer at a piece that seems to hang free: those nodes, 3.5 m apart, miss the slender foot of a spire. */
+  private isHeld(pieces: SolidPieces, piece: number, x0: number, z0: number, cell: number, row: number): boolean {
+    const nodes: [x: number, y: number, z: number][] = [];
+    pieces.each((ix, iz, run, p) => {
+      if (p !== piece) return;
+      for (let iy = pieces.lo[run]; iy <= pieces.hi[run]; iy++) nodes.push([(x0 + ix) * cell, iy * row, (z0 + iz) * cell]);
+    });
+    const step = 1.5;
+    const around = 9.0;
+    const min = [0, 1, 2].map((k) => (k === 1 ? 0 : Math.min(...nodes.map((n) => n[k])) - around));
+    const count = [0, 1, 2].map((k) => Math.ceil((Math.max(...nodes.map((n) => n[k])) + around - min[k]) / step) + 1);
+    const grid = new Float32Array(count[0] * count[1] * count[2]);
+    for (let i = 0, iz = 0; iz < count[2]; iz++) {
+      for (let ix = 0; ix < count[0]; ix++) {
+        for (let iy = 0; iy < count[1]; iy++) {
+          grid[i++] = this.evalMacroSDF(min[0] + ix * step - SDF_HALF_XZ, iy * step + SDF_MIN_Y, min[2] + iz * step - SDF_HALF_XZ, 0);
+        }
+      }
+    }
+    const close = new SolidPieces(grid, count[0], count[1], count[2]);
+    const loose = close.loose();
+    return nodes.some((n) => {
+      const there = close.at(...(n.map((v, k) => Math.round((v - min[k]) / step)) as [number, number, number]));
+      return there >= 0 && !loose.has(there);
+    });
   }
 
   /**
@@ -1202,14 +1467,13 @@ export class KarstSDFWorld {
       0.68,
       1.45,
     );
-    if (!b1) return b2;
-    if (!b2) return b1;
-    return {
+    if (!b1 || !b2) return b1 ?? b2;
+    return this.dropCutOffRock({
       minX: Math.min(b1.minX, b2.minX),
       maxX: Math.max(b1.maxX, b2.maxX),
       minZ: Math.min(b1.minZ, b2.minZ),
       maxZ: Math.max(b1.maxZ, b2.maxZ),
-    };
+    });
   }
 
   /**
@@ -1294,11 +1558,7 @@ export class KarstSDFWorld {
   public clearOverhangs(): boolean {
     this.revision++;
     if (!this.hasAnyDelta) return false;
-    this.deltaSDF.fill(0);
-    this.deltaChunkMask.fill(0);
-    this.deltaChunkMinY.fill(999.0);
-    this.deltaChunkMaxY.fill(-999.0);
-    this.hasAnyDelta = false;
+    this.wipeDelta();
     return true;
   }
 
@@ -1306,11 +1566,7 @@ export class KarstSDFWorld {
     this.revision++;
     const hadAny = this.modifiers.length > 0 || this.hasAnyDelta;
     this.modifiers = [];
-    if (this.hasAnyDelta) {
-      this.deltaSDF.fill(0);
-      this.deltaChunkMask.fill(0);
-      this.hasAnyDelta = false;
-    }
+    if (this.hasAnyDelta) this.wipeDelta();
     return hadAny;
   }
 
@@ -1321,6 +1577,7 @@ export class KarstSDFWorld {
     maxZ: number,
   ): { minY: number; maxY: number } | null {
     if (!this.hasAnyDelta) return null;
+    if (maxX < -SDF_HALF_XZ || minX > SDF_HALF_XZ || maxZ < -SDF_HALF_XZ || minZ > SDF_HALF_XZ) return null;
     const chunkSpan = SDF_WORLD_XZ / CHUNK_MASK_DIM;
     const cMinX = Math.max(0, Math.floor((minX + SDF_HALF_XZ) / chunkSpan));
     const cMaxX = Math.min(CHUNK_MASK_DIM - 1, Math.floor((maxX + SDF_HALF_XZ) / chunkSpan));
@@ -1342,7 +1599,7 @@ export class KarstSDFWorld {
     return found ? { minY, maxY } : null;
   }
 
-  public hasDeltaNearBounds(minX: number, maxX: number, minZ: number, maxZ: number): boolean {
+  public hasDeltaNearBounds(minX: number, maxX: number, minZ: number, maxZ: number, onlyNew = false): boolean {
     if (!this.hasAnyDelta) return false;
     const chunkSpan = SDF_WORLD_XZ / CHUNK_MASK_DIM;
     const cMinX = Math.max(0, Math.floor((minX + SDF_HALF_XZ) / chunkSpan));
@@ -1351,7 +1608,7 @@ export class KarstSDFWorld {
     const cMaxZ = Math.min(CHUNK_MASK_DIM - 1, Math.floor((maxZ + SDF_HALF_XZ) / chunkSpan));
     for (let cz = cMinZ; cz <= cMaxZ; cz++) {
       for (let cx = cMinX; cx <= cMaxX; cx++) {
-        if (this.deltaChunkMask[cz * CHUNK_MASK_DIM + cx] !== 0) return true;
+        if (this.deltaChunkMask[cz * CHUNK_MASK_DIM + cx] > (onlyNew ? 1 : 0)) return true;
       }
     }
     return false;
@@ -1366,7 +1623,7 @@ export class KarstSDFWorld {
    */
   public evalMacroSDF(x: number, y: number, z: number, notchDepth: number): number {
     const baseH = this.sampleBaseHeight2D(x, z);
-    let d = (y - baseH) * 0.72;
+    let d = (y - baseH) * this.fieldMetric(x, z);
     let modMin = 1e6;
 
     // Pass 1: Unite solid arches & fins with tighter k (crisper geological joints, zero melted clay!)
@@ -1574,6 +1831,7 @@ export class KarstSDFWorld {
     const deltaMinY = deltaYBounds ? deltaYBounds.minY : 999.0;
     const deltaMaxY = deltaYBounds ? deltaYBounds.maxY : -999.0;
     const hasMods = chunkMods.length > 0;
+    const layered = this.layeredRock;
 
     const notchDepth = params.notchDepth;
     const fractureStrength = params.fractureStrength;
@@ -1593,11 +1851,12 @@ export class KarstSDFWorld {
         const gxN = (this.sampleBaseHeight2D(wx + 2.0, wz) - this.sampleBaseHeight2D(wx - 2.0, wz)) * 0.25;
         const gzN = (this.sampleBaseHeight2D(wx, wz + 2.0) - this.sampleBaseHeight2D(wx, wz - 2.0)) * 0.25;
         const slopeNy = 1.0 / Math.sqrt(1.0 + gxN * gxN + gzN * gzN);
+        const metric = this.fieldMetric(wx, wz);
         const steepRockWall = smoothstep(0.48, 0.3, slopeNy);
         const mainCliffOnly = smoothstep(6.5, 14.5, baseH) * steepRockWall;
         const asymNoise =
           notchDepth > 0.01 && mainCliffOnly > 0.01
-            ? 0.4 + 0.6 * valueNoise2D(wx * 0.065 + 3.1, wz * 0.065 + 8.7)
+            ? (0.4 + 0.6 * valueNoise2D(wx * 0.065 + 3.1, wz * 0.065 + 8.7)) * (layered ? 1.0 - this.beachCover(wx, wz) : 1.0)
             : 0.0;
 
         let colHasMod = false;
@@ -1607,14 +1866,18 @@ export class KarstSDFWorld {
             const m = chunkMods[i];
             if (wx >= m.minX && wx <= m.maxX && wz >= m.minZ && wz <= m.maxZ) {
               colHasMod = true;
-              if (m.kind === 'arch') colNearArch = true;
+              if (m.kind === 'arch') {
+                colNearArch = true;
+                archColumn(m, wx, wz, (this.archColumns[i] ??= newArchColumn()), MESH_REACH);
+                this.tunnelColumns[i] = tunnelColumn(m, wx, wz);
+              }
             }
           }
         }
 
         for (let sy = 0; sy < syCount; sy++) {
           const wy = SDF_MIN_Y + (globalStartY + sy) * voxelSize;
-          let dMacro = (wy - baseH) * 0.72;
+          let dMacro = (wy - baseH) * metric;
           let modMin = 1e6;
 
           if (colHasMod) {
@@ -1622,11 +1885,11 @@ export class KarstSDFWorld {
               const m = chunkMods[i];
               if (wx < m.minX || wx > m.maxX || wz < m.minZ || wz > m.maxZ) continue;
               if (m.kind === 'arch') {
-                const solidD = evalArchSolid(m, wx, wy, wz);
+                const solidD = archSolidAt(m, this.archColumns[i], wx, wy, wz, MESH_REACH);
                 if (solidD < modMin) modMin = solidD;
                 dMacro = smin(dMacro, solidD, 1.85);
               } else {
-                const finD = evalFinModifier(m, wx, wy, wz);
+                const finD = evalFinModifier(m, wx, wy, wz, MESH_REACH);
                 if (finD < modMin) modMin = finD;
                 dMacro = smin(dMacro, finD, 1.55);
               }
@@ -1636,7 +1899,7 @@ export class KarstSDFWorld {
                 const m = chunkMods[i];
                 if (m.kind !== 'arch') continue;
                 if (wx < m.minX || wx > m.maxX || wz < m.minZ || wz > m.maxZ) continue;
-                const tunnelD = evalArchTunnel(m, wx, wy, wz);
+                const tunnelD = tunnelAt(m, this.tunnelColumns[i], wx, wy, wz, MESH_REACH);
                 dMacro = smax(dMacro, -tunnelD, 1.45);
               }
             }
@@ -1658,8 +1921,12 @@ export class KarstSDFWorld {
       }
     }
 
+    if (layered && anyNearSurface && fractureStrength > 0.001) {
+      this.carveBeds(sdfGrid, baseWorldX, baseWorldZ, globalStartY, sxCount, syCount, szCount, voxelSize, fractureStrength, chunkMods);
+    }
+
     // Pass 2: Evaluate smooth >= 3.5 m karst fracture on globally EVEN 1.60 m lattice nodes & trilinearly subtract!
-    if (anyNearSurface && fractureStrength > 0.001) {
+    if (!layered && anyNearSurface && fractureStrength > 0.001) {
       const gxMinEven = Math.floor(globalStartX / 2) * 2;
       const gxMaxEven = Math.ceil((globalStartX + sxCount - 1) / 2) * 2;
       const gzMinEven = Math.floor(globalStartZ / 2) * 2;
@@ -1838,6 +2105,107 @@ export class KarstSDFWorld {
     return { hasSurface: hasNeg && hasPos, chunkMods, chunkHasDelta };
   }
 
+  /** The field of a chunk's coarse mesh on any block of the global 1.5 m lattice. */
+  public fillLattice(
+    grid: Float32Array,
+    x0: number,
+    z0: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    params: KarstSDFParams,
+    y0: number,
+  ): void {
+    this.fillChunkSDFGrid(grid, -SDF_HALF_XZ + x0 * 1.5, -SDF_HALF_XZ + z0 * 1.5, x0, z0, nx, ny, nz, 1.5, params, y0);
+  }
+
+  /**
+   * Layered rock relief, evaluated at every voxel so edges stay sharp. The offset is read on the undisturbed
+   * slope behind each voxel: it never changes along the direction it pushes, so no block can come loose.
+   */
+  private carveBeds(
+    sdfGrid: Float32Array,
+    baseWorldX: number,
+    baseWorldZ: number,
+    globalStartY: number,
+    sxCount: number,
+    syCount: number,
+    szCount: number,
+    voxelSize: number,
+    strength: number,
+    mods: readonly KarstModifier[],
+  ): void {
+    const plane = sxCount * syCount;
+    const bed = { q: 0, u: 0, v: 0 };
+    const lower = { q: 0, u: 0, v: 0 };
+    const upper = { q: 0, u: 0, v: 0 };
+    for (let sz = 0; sz < szCount; sz++) {
+      const wz = baseWorldZ + sz * voxelSize;
+      for (let sx = 0; sx < sxCount; sx++) {
+        const wx = baseWorldX + sx * voxelSize;
+        const h = this.sampleBaseHeight2D(wx, wz);
+        const gx = (this.sampleBaseHeight2D(wx + 3.0, wz) - this.sampleBaseHeight2D(wx - 3.0, wz)) / 6.0;
+        const gz = (this.sampleBaseHeight2D(wx, wz + 3.0) - this.sampleBaseHeight2D(wx, wz - 3.0)) / 6.0;
+        const c = Math.max(0.2, 1.0 / Math.sqrt(1.0 + gx * gx + gz * gz));
+        let onMod = false;
+        for (let i = 0; i < mods.length; i++) {
+          const m = mods[i];
+          if (wx >= m.minX && wx <= m.maxX && wz >= m.minZ && wz <= m.maxZ) onMod = true;
+        }
+        // Full relief on walls, low reefs keep a little, meadows and beaches none.
+        const wall = smoothstep(0.92, 0.7, c);
+        const reef = this.reefMask(wx, wz, h);
+        const mask =
+          Math.max(wall, reef, onMod ? 0.8 : 0.0) * strength * (this.land ? this.land.relief(wx, wz) : 1.0);
+        if (mask < 0.02) continue;
+        // Small steps need the fine mesh; they end before the coarse one that starts at the limit of the square.
+        const fine =
+          voxelSize < 1.0 ? smoothstep(SDF_HALF_XZ - 1.5, SDF_HALF_XZ - 9.0, Math.max(Math.abs(wx), Math.abs(wz))) : 0.0;
+        // At the foot of a cliff the beach fills the hollows between beds.
+        const beach = h < 12.0 ? this.beachCover(wx, wz) : 0.0;
+        // Bed coordinates of the slope point behind the voxel at global height index `gy`.
+        const read = (gy: number, out: { q: number; u: number; v: number }): void => {
+          const wy = SDF_MIN_Y + gy * voxelSize;
+          const d = (wy - h) * c;
+          if (onMod) bedCoords(wx, wy, wz, out);
+          else bedCoords(wx + gx * c * d, wy - c * d, wz + gz * c * d, out);
+        };
+        const off = sz * plane + sx * syCount;
+        let cell = -1;
+        for (let sy = 0; sy < syCount; sy++) {
+          const d = sdfGrid[off + sy];
+          const ad = Math.abs(d);
+          if (ad > 6.5) continue;
+          const gy = globalStartY + sy;
+          if (voxelSize < 1.0) {
+            // They change slowly along a column: every other voxel is enough, on a lattice all chunks share.
+            const k = gy >> 1;
+            if (k !== cell) {
+              if (k === cell + 1) {
+                lower.q = upper.q;
+                lower.u = upper.u;
+                lower.v = upper.v;
+              } else {
+                read(k * 2, lower);
+              }
+              read(k * 2 + 2, upper);
+              cell = k;
+            }
+            const t = (gy & 1) * 0.5;
+            bed.q = lower.q + (upper.q - lower.q) * t;
+            bed.u = lower.u + (upper.u - lower.u) * t;
+            bed.v = lower.v + (upper.v - lower.v) * t;
+          } else {
+            read(gy, bed);
+          }
+          let relief = bedRelief(bed.q, bed.u, bed.v, fine) * mask * smoothstep(6.5, 4.0, ad);
+          if (relief < 0.0 && beach > 0.0) relief *= 1.0 - beach * smoothstep(7.0, 2.0, SDF_MIN_Y + gy * voxelSize);
+          sdfGrid[off + sy] = d - relief;
+        }
+      }
+    }
+  }
+
   /**
    * Fast chunk-scoped evalMacroSDF used by 4-tap vertex AO (skips global modifier/delta checks when empty!).
    */
@@ -1848,9 +2216,10 @@ export class KarstSDFWorld {
     notchDepth: number,
     mods: readonly KarstModifier[],
     checkDelta: boolean,
+    metric = this.fieldMetric(x, z),
   ): number {
     const baseH = this.sampleBaseHeight2D(x, z);
-    let d = (y - baseH) * 0.72;
+    let d = (y - baseH) * metric;
     let modMin = 1e6;
 
     if (mods.length > 0) {
@@ -1858,11 +2227,11 @@ export class KarstSDFWorld {
         const m = mods[i];
         if (x < m.minX || x > m.maxX || z < m.minZ || z > m.maxZ) continue;
         if (m.kind === 'arch') {
-          const solidD = evalArchSolid(m, x, y, z);
+          const solidD = evalArchSolid(m, x, y, z, MESH_REACH);
           if (solidD < modMin) modMin = solidD;
           d = smin(d, solidD, 1.85);
         } else {
-          const finD = evalFinModifier(m, x, y, z);
+          const finD = evalFinModifier(m, x, y, z, MESH_REACH);
           if (finD < modMin) modMin = finD;
           d = smin(d, finD, 1.55);
         }
@@ -1871,7 +2240,7 @@ export class KarstSDFWorld {
         const m = mods[i];
         if (m.kind !== 'arch') continue;
         if (x < m.minX || x > m.maxX || z < m.minZ || z > m.maxZ) continue;
-        const tunnelD = evalArchTunnel(m, x, y, z);
+        const tunnelD = evalArchTunnel(m, x, y, z, MESH_REACH);
         d = smax(d, -tunnelD, 1.45);
       }
     }
@@ -2012,8 +2381,10 @@ export class KarstSDFWorld {
   }
 
   public evalSmoothWaterlineHeight(x: number, z: number, notchDepth: number): number {
-    const baseH = this.sampleBaseHeight2D(x, z);
-    const d0 = this.evalMacroSDF(x, 0.0, z, notchDepth);
+    const groundH = this.sampleBaseHeight2D(x, z);
+    const relief = this.layeredRock ? this.reefRelief(x, z, groundH) : 0.0;
+    const baseH = groundH + relief;
+    const d0 = this.evalMacroSDF(x, 0.0, z, notchDepth) - relief;
 
     // Compute closest oriented elliptical distance to any 3D intertidal skerry using precomputed cos/sin + AABB culling!
     // CRITICAL: skerries stay STRICTLY submerged (<= -0.12 m) in waterlineH so HorizonWater NEVER punches
@@ -2051,6 +2422,37 @@ export class KarstSDFWorld {
     return hOut;
   }
 
+  /** First rock or sand below a point in the open: the floor of whatever was carved there. */
+  private dropToSurface(x: number, from: number, z: number, notchDepth: number): number {
+    let y = from;
+    let d = this.evalMacroSDF(x, y, z, notchDepth);
+    while (y > SDF_MIN_Y) {
+      // Short steps: carving leaves values far larger than the distance to the nearest rock.
+      const next = y - clamp(d * 0.6, 0.4, 1.6);
+      d = this.evalMacroSDF(x, next, z, notchDepth);
+      if (d <= 0) {
+        let open = y;
+        let solid = next;
+        for (let i = 0; i < 6; i++) {
+          const mid = (open + solid) * 0.5;
+          if (this.evalMacroSDF(x, mid, z, notchDepth) > 0) open = mid;
+          else solid = mid;
+        }
+        return solid;
+      }
+      y = next;
+    }
+    return SDF_MIN_Y;
+  }
+
+  /** Height of the open ground with every 3D edit, or null where the 2D ground already is the answer. */
+  public editedGround(x: number, z: number, notchDepth: number): number | null {
+    const edited =
+      this.hasDeltaNearBounds(x - 2.0, x + 2.0, z - 2.0, z + 2.0) ||
+      this.modifiers.some((m) => x > m.minX && x < m.maxX && z > m.minZ && z < m.maxZ);
+    return edited ? this.evalTrueGroundHeight(x, z, notchDepth) : null;
+  }
+
   /**
    * Returns the TRUE unmodified 3D SDF terrain ground elevation at (x, z) for rock & cobble grounding:
    * - Never receives fake puddle-masking ceilings (+0.35 m) or surf-collar lifts!
@@ -2067,9 +2469,10 @@ export class KarstSDFWorld {
           y -= clamp(d * 1.12, -3.2, 3.2);
           if (Math.abs(d) < 0.08) break;
         }
-        h = y;
+        // Those few steps reach 16 m at most: over a deeper cut they end in the air, and so would what stands there.
+        h = dAtBase > 0 && this.evalMacroSDF(x, y, z, notchDepth) > 0.3 ? this.dropToSurface(x, h, z, notchDepth) : y;
       }
     }
-    return h;
+    return this.layeredRock ? h + this.reefRelief(x, z, h) : h;
   }
 }

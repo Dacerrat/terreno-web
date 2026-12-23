@@ -5,6 +5,7 @@ import {
   PerspectiveCamera,
   Scene,
   SRGBColorSpace,
+  Vector3,
 } from 'three';
 import type Node from 'three/src/nodes/core/Node.js';
 import { WebGPURenderer } from 'three/webgpu';
@@ -20,12 +21,16 @@ import { applyGrassBenchmarkCamera, resolveInitialCamera, WORLD_VIEWS } from './
 import { createSceneControls, type SceneControls, type WorldViewId } from './core/controls.js';
 import { Hud, hideOverlaysForBenchmark, setGpuStatus, showError } from './core/hud.js';
 import { L } from './core/i18n.js';
-import { createAssetLoadingManager, hideLoading, nextPaint, setLoading } from './core/loadingScreen.js';
+import { createAssetLoadingManager, hideLoading, loadingSteps, nextPaint, setLoading, showLoading } from './core/loadingScreen.js';
+import { MapLoader } from './core/MapLoader.js';
+import { isRealMap, lastMap, type MapId, REAL_MAPS, rememberMap } from './core/maps.js';
 import { SculptInteraction } from './core/SculptInteraction.js';
 import { importIntoWorld, loadAutosave, ScenePersistence, showToast } from './core/ScenePersistence.js';
+import type { LoadedScene } from './core/sceneIO.js';
 import { applySettings } from './core/sceneIO.js';
 import { advanceDayCycle, applyTimeOfDay, createInitialState } from './core/state.js';
 import { TerrainSync } from './core/TerrainSync.js';
+import { BeachStones } from './rocks/BeachStones.js';
 import { CliffRocksGPU, ROCK_DETAIL_LAYER } from './rocks/CliffRocksGPU.js';
 import { IntertidalSkerries } from './rocks/IntertidalSkerries.js';
 import { loadRockAssets } from './rocks/rockAssets.js';
@@ -40,6 +45,7 @@ import { ProceduralGrass } from './vegetation/ProceduralGrass.js';
 import { PostFX } from './render/PostFX.js';
 import { DynamicResolution } from './render/DynamicResolution.js';
 import { SeaSpray } from './scene/SeaSpray.js';
+import { SurroundingTerrain } from './scene/SurroundingTerrain.js';
 
 import { SkyVisibilityBaker } from './lighting/skyVisibility.js';
 async function bootstrap(): Promise<void> {
@@ -81,7 +87,12 @@ async function bootstrap(): Promise<void> {
   }
 
   // Restore the last session (settings now, terrain once the SDF world exists). Never in benchmark mode.
-  const savedScene = isBenchmarkMode ? null : await loadAutosave();
+  // ?map=playa-silencio opens a real place and ?map=karst the island, as they were left. ?view= is about the island.
+  const mapParam = urlParams.get('map');
+  const viewParam = urlParams.get('view');
+  const elsewhere = mapParam !== null || viewParam !== null || isBenchmarkMode;
+  const startMap: MapId = isRealMap(mapParam) ? mapParam : elsewhere ? 'karst' : lastMap();
+  const savedScene = isBenchmarkMode ? null : await loadAutosave(startMap);
   if (savedScene) {
     applySettings(state, savedScene.header.settings);
   }
@@ -144,11 +155,13 @@ async function bootstrap(): Promise<void> {
   const camera = new PerspectiveCamera(state.fov, window.innerWidth / window.innerHeight, 0.2, 28000);
 
   // ?view=diablo|silencio|gulpiyuri|bufones|pradera opens at one of the postcard viewpoints
-  const viewParam = urlParams.get('view');
   const startView = resolveInitialCamera(benchmarkParam ?? viewParam);
   if (savedScene?.header.camera && !viewParam) {
     startView.pos.fromArray(savedScene.header.camera.pos);
     startView.target.fromArray(savedScene.header.camera.target);
+  } else if (isRealMap(startMap)) {
+    startView.pos.copy(REAL_MAPS[startMap].view.pos);
+    startView.target.copy(REAL_MAPS[startMap].view.target);
   }
   // ?cam=x,y,z,tx,ty,tz: exact camera (position, look-at), handy for checks and shareable shots.
   const camParam = (urlParams.get('cam') ?? '').split(',').map(Number);
@@ -188,7 +201,14 @@ async function bootstrap(): Promise<void> {
     skyShader,
     horizonWater.foamTex,
   );
+  const surroundings = new SurroundingTerrain();
   const cliffRocks = new CliffRocksGPU(rockAssets, textures);
+  const beachStones = new BeachStones(rockAssets, {
+    uTime: uniforms.uTime,
+    uWindSpeed: uniforms.uWindSpeed,
+    uWindDir: horizonWater.uWindDir,
+    foamTex: horizonWater.foamTex,
+  });
   const intertidalSkerries = new IntertidalSkerries(rockAssets, textures, skyShader);
   const stoneArches = new StoneArchManager(rockAssets, cliffRocks.getMaterials());
   const proceduralGrass = new ProceduralGrass(
@@ -198,6 +218,16 @@ async function bootstrap(): Promise<void> {
     horizonWater.uWindDir,
     skyShader,
   );
+  proceduralGrass.surfaceNear = (x, y, z) => karstWorld.surfaceNear(x, y, z);
+  const maps = new MapLoader({
+    world: karstWorld,
+    terrain: karstTerrain,
+    surroundings,
+    plants: proceduralGrass,
+    rocks: cliffRocks,
+    stones: beachStones,
+    getParams: () => sync.getKarstParams(),
+  });
   const sunLighting = new SunLighting(scene);
   horizonWater.setLights([sunLighting.sunLight, sunLighting.hemiLight]);
 
@@ -213,14 +243,27 @@ async function bootstrap(): Promise<void> {
     terrainGPU,
     terrainMesh,
     cliffRocks,
+    beachStones,
     intertidalSkerries,
     proceduralGrass,
     sunLighting,
     coastalWaves: horizonWater.coastalWaves,
   });
-  setLoading(L('Meshing cliffs, rocks & grass…', 'Mallando acantilados, rocas y hierba…'), 0.82);
+  const meshingLabel = L('Meshing cliffs, rocks & grass…', 'Mallando acantilados, rocas y hierba…');
+  setLoading(meshingLabel, 0.82);
   await nextPaint();
-  sync.rebuildKarstAndSyncWater();
+  if (isRealMap(startMap)) {
+    const aroundDone = loadingSteps(meshingLabel, 0.82, 0.86);
+    try {
+      // The heights of a saved scene are in place already: the map only adds its rock and the land around.
+      await maps.open(startMap, aroundDone, savedScene ? () => {} : undefined);
+    } catch (err) {
+      console.warn('[TerrenoWeb] No se pudo cargar el mapa; se abre la isla.', err);
+    }
+    await sync.rebuildKarstInSteps(loadingSteps(meshingLabel, 0.86, 0.92));
+  } else {
+    sync.rebuildKarstAndSyncWater();
+  }
   sync.syncTerrainModeVisibility();
 
   if (applyGrassBenchmarkCamera(benchmarkParam, startView, karstWorld, proceduralGrass, state.terrain.sdfNotchDepth)) {
@@ -231,8 +274,10 @@ async function bootstrap(): Promise<void> {
     skyDome.mesh,
     terrainMesh.mesh,
     karstTerrain.group,
+    surroundings.group,
     intertidalSkerries.group,
     cliffRocks.group,
+    beachStones.group,
     stoneArches.group,
     proceduralGrass.group,
     horizonWater.mesh,
@@ -304,6 +349,61 @@ async function bootstrap(): Promise<void> {
   const focusX = (): number => controls.orbit.target.x;
   const focusZ = (): number => controls.orbit.target.z;
 
+  let openingMap = false;
+
+  /**
+   * Opens a map with the ground and camera of `scene`, or as it comes. Real places take seconds to mesh: they open
+   * behind the loading screen, with the frame loop at rest.
+   */
+  const openMap = async (id: MapId, scene_: LoadedScene | null): Promise<void> => {
+    if (openingMap) return;
+    const real = isRealMap(id) ? REAL_MAPS[id] : null;
+    const changed = karstWorld.mapId !== id;
+    const fill = scene_ ? () => importIntoWorld(karstWorld, scene_) : undefined;
+    openingMap = true;
+    try {
+      state.terrain.terrainMode = 'sdf';
+      if (real) {
+        const label = L(`Building ${real.name}…`, `Construyendo ${real.name}…`);
+        showLoading(label);
+        await nextPaint();
+        const map = await maps.open(id, loadingSteps(label, 0.05, 0.35), fill);
+        await sync.rebuildKarstInSteps(loadingSteps(label, 0.35, 0.92));
+        if (map) showToast(L(`Terrain data: ${map.credit}`, `Datos del relieve: ${map.credit}`), undefined, 9000);
+      } else {
+        await maps.open(id, undefined, fill);
+        sync.rebuildKarstAndSyncWater();
+      }
+      sync.syncTerrainModeVisibility();
+      const saved = scene_?.header.camera;
+      if (saved || changed) {
+        const view = real?.view ?? WORLD_VIEWS.diablo;
+        if (saved) camera.position.fromArray(saved.pos);
+        else camera.position.copy(view.pos);
+        controls.syncFromCamera(saved ? new Vector3().fromArray(saved.target) : view.target.clone());
+      }
+      if (real) setLoading(L('Compiling shaders…', 'Compilando shaders…'), 0.95);
+      rememberMap(id);
+    } catch (err) {
+      console.warn('[TerrenoWeb] No se pudo abrir el mapa:', err);
+      showToast(L('Could not open that map.', 'No se pudo abrir ese mapa.'));
+    }
+    openingMap = false;
+    interaction.rayPickDirty = true;
+    if (real) {
+      // The first real frames compile the new materials: show them only once they are done.
+      for (let i = 0; i < 4; i++) await nextPaint();
+      hideLoading();
+    }
+  };
+
+  /** Panel buttons: another map opens as it was left; the current one starts again from scratch. */
+  const switchMap = async (id: MapId): Promise<void> => {
+    const again = karstWorld.mapId === id;
+    if (!again) await persistence.flush();
+    await openMap(id, again ? null : await loadAutosave(id));
+  };
+
   controls = createSceneControls(camera, renderer.domElement, state, syncCameraAndExposure, {
     onTerrainModeChange: () => {
       sync.syncTerrainModeVisibility();
@@ -322,18 +422,20 @@ async function bootstrap(): Promise<void> {
     },
     onPresetCala: () => {
       if (isSDF()) {
-        karstWorld.initCalaKarstPreset();
-        sync.rebuildKarstAndSyncWater();
+        void switchMap('karst');
       } else {
         terrainGPU.initCalaAsturiana(renderer);
         sync.rebuildRocksAndShadows();
       }
       interaction.rayPickDirty = true;
     },
+    onPresetReal: (id) => void switchMap(id),
     onPresetFlat: () => {
       if (isSDF()) {
-        karstWorld.initFlatCoastPreset();
-        sync.rebuildKarstAndSyncWater();
+        void maps.open('karst', undefined, () => karstWorld.initFlatCoastPreset()).then(() => {
+          sync.rebuildKarstAndSyncWater();
+          interaction.rayPickDirty = true;
+        });
       } else {
         terrainGPU.initFlatPlane(renderer);
         sync.rebuildRocksAndShadows();
@@ -430,8 +532,8 @@ async function bootstrap(): Promise<void> {
     controls,
     karstWorld,
     karstTerrain,
-    sync,
-    isBusy: () => interaction.isSculpting || karstTerrain.hasPendingChunks(),
+    openMap,
+    isBusy: () => openingMap || interaction.isSculpting || karstTerrain.hasPendingChunks(),
     onSettingsApplied: () => {
       controls.refreshGUI();
       syncCameraAndExposure();
@@ -445,7 +547,7 @@ async function bootstrap(): Promise<void> {
   if (savedScene) {
     showToast(L('Your last scene has been restored.', 'Se ha restaurado tu última escena.'), {
       label: L('Start over', 'Empezar de cero'),
-      run: () => persistence.startOver(),
+      run: () => void persistence.startOver(),
     });
   }
 
@@ -485,6 +587,7 @@ async function bootstrap(): Promise<void> {
     // Handles for switching parts of the frame on/off while profiling (scripts/profile-parts.js).
     (window as unknown as { __tw?: unknown }).__tw = {
       state,
+      world: karstWorld,
       renderer,
       sun: sunLighting.sunLight,
       sunLighting,
@@ -511,6 +614,7 @@ async function bootstrap(): Promise<void> {
   let renderedFrames = 0;
 
   renderer.setAnimationLoop((now: number) => {
+    if (openingMap) return;
     const dtMs = Math.max(0.5, now - lastFrameTime);
     const dtSec = Math.min(dtMs * 0.001, 0.05);
     lastFrameTime = now;
@@ -545,7 +649,9 @@ async function bootstrap(): Promise<void> {
     }
     if (isSDF()) {
       karstTerrain.updateChunkMaterialLOD(camera.position);
-      proceduralGrass.updateCameraAndSettings(camera.position, state.vegetation, interaction.isSculpting);
+      surroundings.update(camera.position);
+      beachStones.update(camera.position, state.terrain.rocksEnabled && state.terrain.showTerrain);
+      proceduralGrass.updateCameraAndSettings(camera.position, state.vegetation);
     }
 
     interaction.update(dtSec);

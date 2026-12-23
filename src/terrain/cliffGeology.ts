@@ -129,7 +129,7 @@ export function sampleRotatedTriplanar(
   tex: Texture,
   wPos: Node<'vec3'>,
   weights: Node<'vec3'>,
-  scale: number,
+  scale: number | Node<'float'>,
   angleRad: Node<'float'>,
 ): Node<'vec3'> {
   const c = cos(angleRad);
@@ -492,6 +492,14 @@ export function evaluateCliffGeology(
   };
 }
 
+/**
+ * On real maps heath and grass hold on to slopes of up to ~50 degrees, as they do on this coast. Maps the true
+ * slope (cosine) to the one the planting rules were written for. Same numbers in ProceduralGrass.
+ */
+export const plantSlope = (ny: Node<'float'>): Node<'float'> => clamp(ny.mul(0.72).add(0.33), 0.0, 1.0);
+/** Metres the salt line (no plants below) comes down on real maps, whose coves are sheltered. */
+export const REAL_SALT_DROP = 3.5;
+
 export interface CoastalSurfaceBlend {
   grassAlbedo: Node<'vec3'>;
   sandAlbedo: Node<'vec3'>;
@@ -521,7 +529,11 @@ export function evaluateCoastalSurfaceBlend(
   curvature?: Node<'float'>,
   uStrataAngleRad?: Node<'float'>,
   sdfAO?: Node<'float'>,
+  /** Slope as the plants see it, when it differs from the real one (see `plantSlope`). */
+  grassNormalY?: Node<'float'>,
+  saltDrop = 0,
 ): CoastalSurfaceBlend {
+  const grassNy = grassNormalY ?? surfaceNormalY;
   const curv = curvature ?? float(0.0);
   const aoVal = sdfAO ?? float(1.0);
   const strataAngle = uStrataAngleRad ?? float(1.18);
@@ -599,7 +611,7 @@ export function evaluateCoastalSurfaceBlend(
   const outcropFbm = outcropA.mul(0.54).add(outcropB.mul(0.3).add(outcropC.mul(0.16)));
 
   // Bias bare karst outcrops toward slopes, ridges & cliff edges so flat meadows stay lush (no soft grey puddles!)
-  const slopeOutcropBias = smoothstep(0.985, 0.82, surfaceNormalY).mul(0.85).add(0.15);
+  const slopeOutcropBias = smoothstep(0.985, 0.82, grassNy).mul(0.85).add(0.15);
   const bareRockPatch = smoothstep(0.56, 0.84, outcropFbm).mul(slopeOutcropBias);
   // Modulate transition with high-frequency height/tuft noise so borders NEVER follow polygonal 1.5 m voxel edges!
   const hiFreqBreak = rockHeight
@@ -608,10 +620,10 @@ export function evaluateCoastalSurfaceBlend(
     .add(clumpTuft.sub(0.5).mul(0.16))
     .add(microTuft.sub(0.5).mul(0.12));
   const raggedEdge = clumpMid.sub(0.5).mul(0.16).add(hiFreqBreak);
-  const highElevation = smoothstep(7.5, 13.5, wPos.y);
+  const highElevation = smoothstep(7.5 - saltDrop, 13.5 - saltDrop, wPos.y);
 
   // Slightly more natural Asturian hillside coverage (grass hugs moderate ~35° slopes while steep walls stay 100% stone!)
-  const strictSlopeGate = smoothstep(0.72, 0.85, surfaceNormalY.add(hiFreqBreak.mul(0.32)));
+  const strictSlopeGate = smoothstep(0.72, 0.85, grassNy.add(hiFreqBreak.mul(0.32)));
   const aoGrassGate = smoothstep(0.46, 0.82, aoVal);
 
   // Modulated rim exposure: ~50% of cliff rim exposes bare white limestone while ~50% lets grass approach the lip
@@ -620,7 +632,7 @@ export function evaluateCoastalSurfaceBlend(
   const grassEdgeSpill = float(1.0).sub(rimRockBreakup).mul(0.09);
   const concaveSoilPocket = smoothstep(-0.04, -0.34, curv).mul(0.12);
 
-  const grassSupport = surfaceNormalY
+  const grassSupport = grassNy
     .add(raggedEdge)
     .add(grassEdgeSpill)
     .sub(convexRockExpose)
@@ -640,7 +652,7 @@ export function evaluateCoastalSurfaceBlend(
   );
 
   // Subtle earthy topsoil & scree collar strictly on gentle slopes framing grass-to-rock borders
-  const dirtSlopeGate = smoothstep(0.68, 0.83, surfaceNormalY.add(hiFreqBreak.mul(0.3)));
+  const dirtSlopeGate = smoothstep(0.68, 0.83, grassNy.add(hiFreqBreak.mul(0.3)));
   const dirtBand = smoothstep(0.56, 0.84, grassSupport.add(clumpTuft.sub(0.5).mul(0.14)))
     .mul(dirtSlopeGate)
     .mul(aoGrassGate)

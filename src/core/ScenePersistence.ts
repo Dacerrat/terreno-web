@@ -16,7 +16,7 @@ import {
 } from './sceneIO.js';
 import { createInitialState, type AtmosphereState } from './state.js';
 import { L } from './i18n.js';
-import type { TerrainSync } from './TerrainSync.js';
+import { type MapId, rememberMap } from './maps.js';
 
 /** Small transient message in the bottom-right corner, with an optional action button. */
 export function showToast(text: string, action?: { label: string; run: () => void }, ms = 6000): void {
@@ -46,10 +46,10 @@ export function showToast(text: string, action?: { label: string; run: () => voi
   }, ms);
 }
 
-/** Reads the last autosave (if any). Errors are swallowed: a bad autosave must never block startup. */
-export async function loadAutosave(): Promise<LoadedScene | null> {
+/** Reads a map's autosave (if any). Errors are swallowed: a bad autosave must never block startup. */
+export async function loadAutosave(map: MapId): Promise<LoadedScene | null> {
   try {
-    const blob = await autosaveStore.load();
+    const blob = await autosaveStore.load(map);
     return blob ? await deserializeScene(blob) : null;
   } catch (err) {
     console.warn('[TerrenoWeb] Autoguardado ignorado:', err);
@@ -72,7 +72,8 @@ interface PersistenceDeps {
   controls: SceneControls;
   karstWorld: KarstSDFWorld;
   karstTerrain: KarstTerrainMesh;
-  sync: TerrainSync;
+  /** Opens a map with the ground and camera of `scene`, or as it comes. */
+  openMap: (id: MapId, scene: LoadedScene | null) => Promise<void>;
   isBusy: () => boolean;
   /** Re-applies everything derived from `state` (GUI, exposure, brush cursor...). */
   onSettingsApplied: () => void;
@@ -118,9 +119,21 @@ export class ScenePersistence {
       return;
     }
     if (now - this.pendingSince < 1500) return;
+    await this.save(key);
+  }
+
+  /** Saves pending edits at once. Call it before leaving a map. */
+  async flush(): Promise<void> {
+    const key = this.currentKey();
+    if (!this.saving && key !== this.savedKey) await this.save(key);
+  }
+
+  private async save(key: string): Promise<void> {
+    const map = this.d.karstWorld.mapId;
     this.saving = true;
     try {
-      await autosaveStore.save(await serializeScene(this.d.karstWorld, this.d.state, this.cameraView()));
+      await autosaveStore.save(await serializeScene(this.d.karstWorld, this.d.state, this.cameraView()), map);
+      rememberMap(map);
       this.savedKey = key;
     } catch (err) {
       console.warn('[TerrenoWeb] No se pudo autoguardar:', err);
@@ -129,36 +142,25 @@ export class ScenePersistence {
     }
   }
 
-  applyLoadedScene(scene: LoadedScene): void {
-    const { state, karstWorld, sync, camera, controls } = this.d;
-    applySettings(state, scene.header.settings);
+  async applyLoadedScene(scene: LoadedScene): Promise<void> {
+    applySettings(this.d.state, scene.header.settings);
     this.d.onSettingsApplied();
-    importIntoWorld(karstWorld, scene);
-    sync.syncTerrainModeVisibility();
-    sync.rebuildKarstAndSyncWater();
-    const cam = scene.header.camera;
-    if (cam) {
-      camera.position.fromArray(cam.pos);
-      controls.orbit.target.fromArray(cam.target);
-      controls.syncFromCamera(controls.orbit.target.clone());
-    }
+    await this.d.openMap(scene.header.map ?? 'karst', scene);
   }
 
-  /** Back to the default coastline and settings, and forget the autosave. */
-  startOver(): void {
-    const { state, karstWorld, sync } = this.d;
+  /** The current map and the settings as they come, and forget its autosave. */
+  async startOver(): Promise<void> {
+    const { state, karstWorld, openMap } = this.d;
     applySettings(state, pickSettings(createInitialState()));
     this.d.onSettingsApplied();
-    karstWorld.initCalaKarstPreset();
-    sync.syncTerrainModeVisibility();
-    sync.rebuildKarstAndSyncWater();
-    void autosaveStore.clear().catch(() => undefined);
+    await openMap(karstWorld.mapId, null);
+    void autosaveStore.clear(karstWorld.mapId).catch(() => undefined);
     this.savedKey = this.currentKey();
   }
 
   private async loadFile(file: File): Promise<void> {
     try {
-      this.applyLoadedScene(await deserializeScene(file));
+      await this.applyLoadedScene(await deserializeScene(file));
       this.savedKey = '';
       showToast(L(`Scene loaded: ${file.name}`, `Escena cargada: ${file.name}`));
     } catch (err) {
@@ -179,7 +181,7 @@ export class ScenePersistence {
         if (file) await this.loadFile(file);
       },
       exportGlb: async () => {
-        if (this.d.karstTerrain.hasPendingChunks()) {
+        if (this.d.karstTerrain.hasPendingChunks() || this.d.karstTerrain.isSettling()) {
           showToast(L('Wait for terrain rebuild to finish and try again.', 'Espera a que termine de reconstruirse el terreno y vuelve a probar.'));
           return;
         }
@@ -193,7 +195,7 @@ export class ScenePersistence {
       },
       startOver: () => {
         if (confirm(L('Reset to initial coastline? Unsaved changes will be lost.', '¿Volver a la costa inicial? Se perderán los cambios no guardados en archivo.'))) {
-          this.startOver();
+          void this.startOver();
         }
       },
     };

@@ -12,19 +12,52 @@ import {
 } from './karstNoise.js';
 
 /**
- * Evaluates a natural, weathered karst stone arch connecting point A -> point B:
+ * Meshing reads the field up to this distance, metres. Asked to look no further than that, these functions answer with a
+ * lower bound of the distance where they can, instead of working out the exact one; by default they are always exact,
+ * which the ambient light needs. Never lower it: a value inside those metres would move the rock.
+ */
+export const MESH_REACH = 9.5;
+
+/** Math.hypot is many times slower, and this runs for every voxel. */
+const length2 = (a: number, b: number): number => Math.sqrt(a * a + b * b);
+
+/** An arch at one vertical line: the same for every height on it, and most of what the arch costs. */
+export interface ArchColumn {
+  /** The rock is at least this far from the column. The rest is not filled in if that is out of reach. */
+  clear: number;
+  distXZ: number;
+  midY: number;
+  halfH: number;
+  bevel: number;
+  halfWidth: number;
+  /** At least this far from the pillars. */
+  pillars: number;
+}
+
+export const newArchColumn = (): ArchColumn => ({ clear: 0, distXZ: 0, midY: 0, halfH: 0, bevel: 0, halfWidth: 0, pillars: 0 });
+
+/**
+ * A natural, weathered karst stone arch connecting point A -> point B:
  * - Organic curved spine (no ruler-straight walkway!)
  * - Irregular rocky ridge crown (no flat horizontal slab!)
  * - Variable cross-section rounding EVEN WITHIN THE SAME ARCH (alternating eroded rounded limestone ribs
  *   and steeper craggy vertical walls!)
  */
-export function evalArchSolid(m: KarstArchModifier, x: number, y: number, z: number): number {
+export function archColumn(m: KarstArchModifier, x: number, z: number, out: ArchColumn, reach: number): void {
   const dx = m.ex - m.sx;
   const dz = m.ez - m.sz;
   const spanSq = Math.max(dx * dx + dz * dz, 1.0);
   const span = Math.sqrt(spanSq);
 
   const t = clamp(((x - m.sx) * dx + (z - m.sz) * dz) / spanSq, 0.0, 1.0);
+  const swayAmp = clamp(span * 0.16, 2.5, 18.0);
+
+  // Widest the bridge and its pillars can get, plus their noise and the blend between them.
+  const pillarReach = m.bridgeRadius * 1.28 + 2.8;
+  const toAxis = length2(x - (m.sx + dx * t), z - (m.sz + dz * t));
+  out.clear = toAxis - Math.max(swayAmp + m.bridgeRadius * 2.25 + 2.2, pillarReach) - 1.1;
+  if (out.clear > reach) return;
+
   const perpX = -dz / span;
   const perpZ = dx / span;
 
@@ -32,7 +65,6 @@ export function evalArchSolid(m: KarstArchModifier, x: number, y: number, z: num
   const archEnvelope = Math.sin(t * Math.PI);
   const lateralNoise =
     (valueNoise2D((m.sx + dx * t) * 0.022 + 3.7, (m.sz + dz * t) * 0.022 + 8.1) - 0.5) * 2.0;
-  const swayAmp = clamp(span * 0.16, 2.5, 18.0);
   const swayOffset = archEnvelope * swayAmp * (0.45 * Math.sin(t * Math.PI * 1.65) + 0.55 * lateralNoise);
 
   const bx = m.sx + dx * t + perpX * swayOffset;
@@ -63,15 +95,31 @@ export function evalArchSolid(m: KarstArchModifier, x: number, y: number, z: num
     0.16,
     0.9,
   );
-  const bevel = Math.min(localHalfWidth, halfH) * roundness;
+
+  out.distXZ = distXZ;
+  out.midY = midY;
+  out.halfH = halfH;
+  out.halfWidth = localHalfWidth;
+  out.bevel = Math.min(localHalfWidth, halfH) * roundness;
+  out.pillars = Math.min(
+    m.sy < 14.0 ? length2(x - m.sx, z - m.sz) - pillarReach : 1e6,
+    m.ey < 14.0 ? length2(x - m.ex, z - m.ez) - pillarReach : 1e6,
+  );
+}
+
+/** Distance to the arch's rock at height `y` of a column filled in by `archColumn`. */
+export function archSolidAt(m: KarstArchModifier, c: ArchColumn, x: number, y: number, z: number, reach: number): number {
+  if (c.clear > reach) return c.clear;
+  const clear = Math.min(Math.abs(y - c.midY) - c.halfH - 2.2, c.pillars) - 1.1;
+  if (clear > reach) return clear;
 
   const organicWarp = (valueNoise3D(x * 0.062 + 2.3, y * 0.062 + 5.1, z * 0.062 + 1.7) - 0.5) * 4.4;
 
-  const qx = distXZ - (localHalfWidth - bevel);
-  const qy = Math.abs(y - midY) - (halfH - bevel);
+  const qx = c.distXZ - (c.halfWidth - c.bevel);
+  const qy = Math.abs(y - c.midY) - (c.halfH - c.bevel);
   const ox = Math.max(qx, 0);
   const oy = Math.max(qy, 0);
-  let bridgeDist = Math.sqrt(ox * ox + oy * oy) + Math.min(Math.max(qx, qy), 0) - bevel + organicWarp;
+  let bridgeDist = Math.sqrt(ox * ox + oy * oy) + Math.min(Math.max(qx, qy), 0) - c.bevel + organicWarp;
 
   const flare = clamp((4.5 - y) * 0.16, 0.0, 2.8);
   const pillarR = m.bridgeRadius * 1.28 + flare;
@@ -87,16 +135,14 @@ export function evalArchSolid(m: KarstArchModifier, x: number, y: number, z: num
   return bridgeDist;
 }
 
-/**
- * Evaluates the vaulted tunnel opening for an arch modifier.
- * Applied via smax(d, -tunnel, 1.45) AFTER uniting bridgeSolid with terrain -> punches cleanly through cliffs!
- */
-/**
- * Single unified, tapered karst arch-window tunnel (replaces stacked 2-capsule figure-8 cavity!):
- * - Compact perpendicular depth so arches against cliffs NEVER bore a 65 m smooth blind tunnel into mountains!
- * - Organic rocky wall warp so the interior opening looks fractured instead of a smooth pipe.
- */
-export function evalArchTunnel(m: KarstArchModifier, x: number, y: number, z: number): number {
+const scratchColumn = newArchColumn();
+export function evalArchSolid(m: KarstArchModifier, x: number, y: number, z: number, reach = Infinity): number {
+  archColumn(m, x, z, scratchColumn, reach);
+  return archSolidAt(m, scratchColumn, x, y, z, reach);
+}
+
+/** Horizontal distance from a column to the axis of the arch's opening. */
+export function tunnelColumn(m: KarstArchModifier, x: number, z: number): number {
   const pax = x - m.tax;
   const paz = z - m.taz;
   const bax = m.tbx - m.tax;
@@ -105,26 +151,39 @@ export function evalArchTunnel(m: KarstArchModifier, x: number, y: number, z: nu
   const h = clamp((pax * bax + paz * baz) / baLenSq, 0.0, 1.0);
   const dx = pax - bax * h;
   const dz = paz - baz * h;
-  const distHoriz = Math.sqrt(dx * dx + dz * dz);
+  return Math.sqrt(dx * dx + dz * dz);
+}
 
+/**
+ * Vaulted opening of an arch, a single tapered window:
+ * - Compact perpendicular depth so arches against cliffs NEVER bore a 65 m smooth blind tunnel into mountains!
+ * - Organic rocky wall warp so the interior opening looks fractured instead of a smooth pipe.
+ * Applied via smax(d, -tunnel, 1.45) AFTER uniting bridgeSolid with terrain -> punches cleanly through cliffs!
+ */
+export function tunnelAt(m: KarstArchModifier, distHoriz: number, x: number, y: number, z: number, reach: number): number {
   // Single vertical vaulted opening from tunnelLowY up to tunnelHighY, tapering gracefully toward the crown
   const ySpan = Math.max(m.tunnelHighY - m.tunnelLowY, 0.5);
   const ty = clamp((y - m.tunnelLowY) / ySpan, 0.0, 1.0);
   const clampedY = m.tunnelLowY + ty * ySpan;
   const dy = y - clampedY;
   const localRad = mix(m.tunnelRadLow, m.tunnelRadHigh, ty * ty);
+  const toWall = Math.sqrt(distHoriz * distHoriz + dy * dy) - localRad;
+  if (toWall - 1.05 > reach) return toWall - 1.05;
 
   // Subtle organic rock irregularity inside the vault so the tunnel never reads as a smooth geometric tube
   const wallWarp = (valueNoise3D(x * 0.095 + 2.1, y * 0.095 + 5.7, z * 0.095 + 8.3) - 0.5) * 2.1;
-  return Math.sqrt(distHoriz * distHoriz + dy * dy) - localRad + wallWarp;
+  return toWall + wallWarp;
 }
+
+export const evalArchTunnel = (m: KarstArchModifier, x: number, y: number, z: number, reach = Infinity): number =>
+  tunnelAt(m, tunnelColumn(m, x, z), x, y, z, reach);
 
 /**
  * Procedural multi-archetype karst sea-fin / farallón (ZERO repeated asset look!):
  * Supports 4 distinct geological silhouettes (sharp needle, stepped limestone pillar, twin spire,
  * wide leaning blade) with per-instance random seed, vertical twist, asymmetric crest slant & warp.
  */
-export function evalFinModifier(m: KarstFinModifier, x: number, y: number, z: number): number {
+export function evalFinModifier(m: KarstFinModifier, x: number, y: number, z: number, reach = Infinity): number {
   const dx = x - m.cx;
   const dy = y - m.cy;
   const dz = z - m.cz;
@@ -136,9 +195,17 @@ export function evalFinModifier(m: KarstFinModifier, x: number, y: number, z: nu
   const slantSign = m.slantSign ?? 1.0;
   const twist = m.twist ?? 0.0;
 
-  let rx = dx * m.cosY + dz * m.sinY;
+  const rx = dx * m.cosY + dz * m.sinY;
   let rz = -dx * m.sinY + dz * m.cosY;
   const tx0 = rx * m.cosTilt - dy * m.sinTilt;
+
+  // Widest its blade, its twin crag and its root can get, plus their noise and the blends between them.
+  const fromAxis = length2(tx0, rz);
+  const blade0 = fromAxis - length2(m.hx * 1.36 + 0.45, m.hz * 1.25 + 0.45) - 1.8;
+  const twin0 = arch === 2 ? fromAxis - length2(m.hx * 0.55, m.hz * 0.92) - Math.max(2.6, m.hx * 0.65) - 1.35 : 1e6;
+  const rootOff = Math.max(length2(m.sax - m.cx, m.saz - m.cz), length2(m.sbx - m.cx, m.sbz - m.cz));
+  const clear = Math.min(blade0, twin0, length2(dx, dz) - rootOff - m.sRad) - 1.05;
+  if (clear > reach) return clear;
   const ty = rx * m.sinTilt + dy * m.cosTilt;
 
   const hFrac = clamp((ty + m.hy) / Math.max(m.hy * 2.0, 1.0), 0.0, 1.0);

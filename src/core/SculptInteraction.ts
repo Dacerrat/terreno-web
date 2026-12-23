@@ -289,7 +289,6 @@ export class SculptInteraction {
     );
     const dirty = karstWorld.addModifier(mod);
     sync.markRegionDirty(dirty, (startSnap.x + endPt.x) * 0.5, (startSnap.z + endPt.z) * 0.5);
-    sync.syncWaterAndRocks();
   }
 
   private placeSdfSpire(): void {

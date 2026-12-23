@@ -8,6 +8,7 @@ import {
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { KarstModifier, KarstSkerryFootprint, KarstSDFWorld } from '../sdf/KarstSDF.js';
+import type { MapId } from './maps.js';
 import type { AtmosphereState } from './state.js';
 
 /**
@@ -52,6 +53,8 @@ interface SceneHeader {
   skerries: KarstSkerryFootprint[];
   settings: PersistedSettings;
   camera?: { pos: number[]; target: number[] };
+  /** Map the scene was built on. Absent = the invented island. */
+  map?: MapId;
 }
 
 export interface LoadedScene {
@@ -126,6 +129,7 @@ export async function serializeScene(
     skerries: snap.skerries,
     settings: pickSettings(state),
     camera: camera ? { pos: camera.pos.toArray(), target: camera.target.toArray() } : undefined,
+    map: world.mapId === 'karst' ? undefined : world.mapId,
   };
   const json = new TextEncoder().encode(JSON.stringify(header));
   const jsonPadded = Math.ceil(json.length / 4) * 4;
@@ -194,10 +198,13 @@ async function idb<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRe
   }
 }
 
+const slot = (map: MapId): string => (map === 'karst' ? AUTOSAVE_KEY : `${AUTOSAVE_KEY}:${map}`);
+
+/** One slot per map: trying another map never overwrites the work on this one. */
 export const autosaveStore = {
-  save: (blob: Blob) => idb<IDBValidKey>('readwrite', (s) => s.put(blob, AUTOSAVE_KEY)),
-  load: () => idb<Blob | undefined>('readonly', (s) => s.get(AUTOSAVE_KEY)),
-  clear: () => idb<undefined>('readwrite', (s) => s.delete(AUTOSAVE_KEY)),
+  save: (blob: Blob, map: MapId) => idb<IDBValidKey>('readwrite', (s) => s.put(blob, slot(map))),
+  load: (map: MapId) => idb<Blob | undefined>('readonly', (s) => s.get(slot(map))),
+  clear: (map: MapId) => idb<undefined>('readwrite', (s) => s.delete(slot(map))),
 };
 
 // ---------------------------------------------------------------- files

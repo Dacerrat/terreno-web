@@ -18,12 +18,25 @@ export function hideLoading(): void {
   const e = el();
   if (!e) return;
   e.classList.add('done');
-  setTimeout(() => e.remove(), 600);
+}
+
+/** Brings the loader back for a long step after start-up (opening another map). */
+export function showLoading(label: string): void {
+  el()?.classList.remove('done');
+  setLoading(label, 0);
 }
 
 /** Lets the browser paint the loader before a long synchronous step. */
 export function nextPaint(): Promise<void> {
   return new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+}
+
+/** Progress callback for long work done in slices: moves the bar between `from` and `to` and lets it paint. */
+export function loadingSteps(label: string, from: number, to: number): (fraction: number) => Promise<void> {
+  return (f) => {
+    setLoading(label, from + (to - from) * f);
+    return nextPaint();
+  };
 }
 
 /** A LoadingManager that drives the bar between `from` and `to` while assets download. */
