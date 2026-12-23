@@ -29,8 +29,18 @@ export function solarAnglesForHour(hours: number): { elevation: number; azimuth:
   return { elevation: (el * 180) / Math.PI, azimuth: az };
 }
 
+/** Hour at which the sun stands at that height, in the morning or in the afternoon. */
+export function hourForElevation(elevationDeg: number, afternoon: boolean): number {
+  const cosHour =
+    (Math.sin((elevationDeg * Math.PI) / 180) - Math.sin(LATITUDE_RAD) * Math.sin(DECLINATION_RAD)) /
+    (Math.cos(LATITUDE_RAD) * Math.cos(DECLINATION_RAD));
+  const away = (Math.acos(Math.max(-1, Math.min(1, cosHour))) * 12) / Math.PI;
+  return afternoon ? 12 + away : 12 - away;
+}
+
 export function formatHour(hours: number): string {
-  const h = Math.floor(hours) % 24;
-  const m = Math.floor((hours - Math.floor(hours)) * 60);
+  const minutes = Math.round(hours * 60);
+  const h = Math.floor(minutes / 60) % 24;
+  const m = minutes % 60;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }

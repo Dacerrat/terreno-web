@@ -59,6 +59,8 @@ export interface VolumetricCloudsNodes {
   computeCloudShadow: (worldPos: Node<'vec3'>) => Node<'float'>;
   /** Once per frame, for `computeCloudShadow`. `key` changes with the weather. */
   updateShade: (renderer: WebGPURenderer, key: string) => void;
+  /** Takes note of the sun for the sky about to be drawn. */
+  beginSky: () => void;
 }
 
 function hash3(ix: number, iy: number, iz: number, seed: number): number {
@@ -457,6 +459,9 @@ const RIMS = [0.87, 0.47] as const;
 /** 0: heaps with blue between them; 1: a closed grey deck, lower and thinner. Twin of `overcastFor`. */
 export const overcastAt = (coverage: Node<'float'>): Node<'float'> => smoothstep(0.66, 0.84, coverage);
 
+/** From an ordinary grey deck to the dark one of a storm. Twin of `gloomFor`. */
+export const gloomAt = (coverage: Node<'float'>): Node<'float'> => smoothstep(0.88, 1.0, coverage);
+
 /**
  * Fair-weather cumulus that close into a grey lid as the coverage grows, and cirrus far above. Each heap stands on a flat
  * base, as wide as the weather map says, and rises in a dome that billows of every size eat into. Rays take up to 120
@@ -474,6 +479,10 @@ export function createVolumetricClouds(
   const depth = mix(float(1.7), float(0.75), overcast);
   const wind = vec2(0.92, 0.39).mul(uCloudWindSpeed.mul(0.009));
   const day = smoothstep(-0.06, 0.32, uSunDir.y);
+  /** The sun in the sky being drawn (see `CloudMap`): it must not move halfway through. */
+  const uSkySun = uniform(uSunDir.value.clone());
+  const skyDay = smoothstep(-0.06, 0.32, uSkySun.y);
+  const gloom = gloomAt(uCloudCoverage);
 
   /** How much of a cloud stands over a point (0 at its rim, 1 in the middle), how tall it may grow, and how dense. */
   const cloudAt = Fn(([q]: [Node<'vec2'>]) => {
@@ -535,15 +544,18 @@ export function createVolumetricClouds(
     /** 0 in the open; above 1, small steps left while entering a cloud; 1 inside. */
     const entering = float(0.0).toVar();
 
-    const mu = dot(rd, uSunDir);
+    const mu = dot(rd, uSkySun);
     const p0 = mix(henyeyGreenstein(mu, float(-0.2)), henyeyGreenstein(mu, float(0.8)), 0.82);
     const p1 = henyeyGreenstein(mu, float(0.42)).mul(0.6);
     const p2 = henyeyGreenstein(mu, float(0.16)).mul(0.42);
     const p3 = float(0.2 / (4.0 * PI));
     // Film turns bright colours white: a deeper one is needed for the clouds to look golden.
-    const sun = pow(computeLightTransmittance(float(2.0), uSunDir.y), vec3(mix(float(1.35), float(1.0), day))).mul(SUN);
-    const zenith = mix(vec3(0.02, 0.03, 0.06), vec3(0.17, 0.225, 0.32), day);
-    const below = mix(vec3(0.004, 0.006, 0.01), vec3(0.055, 0.07, 0.08), day);
+    const open = pow(computeLightTransmittance(float(2.0), uSkySun.y), vec3(mix(float(1.35), float(1.0), skyDay))).mul(SUN);
+    // Through a closed deck comes light from all over the sky, grey, and hardly any once the sun is low.
+    const closed = vec3(dot(open, vec3(0.3, 0.5, 0.2))).mul(smoothstep(-0.02, 0.3, uSkySun.y)).mul(gloom.mul(0.55).oneMinus());
+    const sun = mix(open, closed, overcast);
+    const zenith = mix(vec3(0.02, 0.03, 0.06), vec3(0.17, 0.225, 0.32), skyDay);
+    const below = mix(vec3(0.004, 0.006, 0.01), vec3(0.055, 0.07, 0.08), skyDay);
 
     Loop({ start: 0, end: 120, type: 'int' }, () => {
       If(t.greaterThan(end).or(through.lessThan(0.01)), () => {
@@ -570,8 +582,8 @@ export function createVolumetricClouds(
           const gone = float(0.0).toVar();
           Loop({ start: 0, end: 6, type: 'int' }, ({ i }) => {
             gone.addAssign(leg.mul(0.5));
-            const lq = q.add(uSunDir.xz.mul(gone));
-            const lh = h.add(uSunDir.y.mul(gone).div(depth));
+            const lq = q.add(uSkySun.xz.mul(gone));
+            const lh = h.add(uSkySun.y.mul(gone).div(depth));
             shade.addAssign(density(lq, lh, cloudAt(lq), float(i).lessThan(2.0).select(fine, float(0.0))).mul(leg));
             gone.addAssign(leg.mul(0.5));
             leg.mulAssign(1.75);
@@ -585,8 +597,8 @@ export function createVolumetricClouds(
             .add(float(p3).mul(exp(tau.mul(-0.026))))
             .mul(3.1);
           const buried = max(sqrt(cloud.x).mul(mix(float(0.3), float(1.0), cloud.y)).sub(h), 0.0).mul(depth);
-          const open = exp(buried.mul(-1.5));
-          const around = zenith.mul(open.mul(0.75).add(0.2)).add(below.mul(h.oneMinus()));
+          const sky = exp(buried.mul(-1.5));
+          const around = zenith.mul(sky.mul(0.75).add(0.2)).add(below.mul(h.oneMinus())).mul(gloom.mul(0.4).oneMinus());
           const glow = sun.mul(lit).add(around);
 
           const kept = exp(solid.mul(stride).mul(-THICKNESS));
@@ -623,11 +635,11 @@ export function createVolumetricClouds(
     const streaks = comb(1).mul(0.36).add(comb(2.1).mul(0.27)).add(comb(4.3).mul(0.2)).add(comb(9.1).mul(0.11)).add(comb(19).mul(0.06));
     const need = mix(float(0.8), float(0.36), clamp(uCirrusCoverage, 0.0, 1.0));
     const ice = smoothstep(need, need.add(0.42), streaks.mul(0.62).add(patches.mul(0.5)));
-    const mu = dot(rd, uSunDir);
-    const glow = computeLightTransmittance(float(9.0), uSunDir.y)
+    const mu = dot(rd, uSkySun);
+    const glow = computeLightTransmittance(float(9.0), uSkySun.y)
       .mul(SUN)
       .mul(henyeyGreenstein(mu, float(0.7)).mul(0.9).add(0.11))
-      .add(mix(vec3(0.02, 0.03, 0.06), vec3(0.12, 0.16, 0.24), day));
+      .add(mix(vec3(0.02, 0.03, 0.06), vec3(0.12, 0.16, 0.24), skyDay));
     const cover = ice.mul(uCirrusDensity).mul(0.75).mul(exp(t.mul(-0.011))).mul(overcast.oneMinus());
     return vec4(glow.mul(cover), cover.oneMinus());
   });
@@ -680,5 +692,9 @@ export function createVolumetricClouds(
     return shade.sample(wPos.xz.mul(0.001).add(uAbove)).x.mul(active).mul(overcast.oneMinus()).oneMinus();
   });
 
-  return { textures, wind, overcast, computeClouds, computeFastCloudReflection, computeCloudShadow, updateShade };
+  const beginSky = (): void => {
+    uSkySun.value.copy(uSunDir.value);
+  };
+
+  return { textures, wind, overcast, beginSky, computeClouds, computeFastCloudReflection, computeCloudShadow, updateShade };
 }

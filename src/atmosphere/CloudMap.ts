@@ -5,7 +5,7 @@ import { MeshBasicNodeMaterial, QuadMesh, type WebGPURenderer } from 'three/webg
 
 const WIDTH = 3072;
 const HEIGHT = 768;
-/** Rows drawn per frame: a whole sky takes 64 frames, about a second. */
+/** Rows drawn per frame at 60 a second, more when frames are longer: a whole sky takes about a second. */
 const ROWS = 12;
 /** The same when the weather has just been changed and one is looking at the result. */
 const ROWS_IN_A_HURRY = 96;
@@ -49,6 +49,7 @@ export class CloudMap {
   private hurry = false;
   /** The weather changed again since this sky was begun. */
   private again = false;
+  private lastFrame = 0;
 
   private readonly olderSky;
   private readonly newerSky;
@@ -59,8 +60,8 @@ export class CloudMap {
   private readonly quad: QuadMesh;
   private readonly material = new MeshBasicNodeMaterial({ depthTest: false, depthWrite: false, fog: false, toneMapped: false });
 
-  /** `wind`: km per second, for a coordinate that stays with the clouds. */
-  constructor(ray: CloudRay, private readonly wind: Node<'vec2'>) {
+  /** `wind`: km per second, for a coordinate that stays with the clouds. `begin` is called before each sky. */
+  constructor(ray: CloudRay, private readonly wind: Node<'vec2'>, private readonly begin: () => void) {
     this.olderSky = texture(this.skies[this.older].texture);
     this.newerSky = texture(this.skies[this.newer].texture);
     const at = uv();
@@ -101,11 +102,15 @@ export class CloudMap {
       this.hurry = true;
     }
     if (this.row === 0) {
+      this.begin();
       this.uTime.value = this.drawnAt[this.next] = time;
       this.sunIn[this.next] = sun;
     }
     const late = this.hurry || Math.abs(sun - this.sunIn[this.newer]) > SUN_MOVED;
-    const rows = Math.min(late ? ROWS_IN_A_HURRY : ROWS, HEIGHT - this.row);
+    const now = performance.now();
+    const longer = Math.min(4, Math.max(1, (now - this.lastFrame) / 16.7));
+    this.lastFrame = now;
+    const rows = Math.min(Math.round((late ? ROWS_IN_A_HURRY : ROWS) * longer), HEIGHT - this.row);
     this.draw(renderer, this.row, rows);
     this.row += rows;
     if (!this.hurry) this.uBlend.value = this.row / HEIGHT;
@@ -121,6 +126,7 @@ export class CloudMap {
   }
 
   private drawAll(renderer: WebGPURenderer, time: number): void {
+    this.begin();
     this.uTime.value = this.drawnAt[this.next] = time;
     this.draw(renderer, 0, HEIGHT);
     this.turn();

@@ -48,4 +48,14 @@ export class MapLoader {
     plants.setRealGround(world.land, surroundings.plantable);
     return map;
   }
+
+  /** The heights of the open map as they came. The caller brings the meshes up to date. */
+  async restoreGround(): Promise<void> {
+    const { world } = this.sys;
+    const { mapId, land } = world;
+    if (isRealMap(mapId)) world.initRealMap(realMapHeights(await loadRealMap(mapId)));
+    else world.initCalaKarstPreset();
+    world.mapId = mapId;
+    world.land = land;
+  }
 }

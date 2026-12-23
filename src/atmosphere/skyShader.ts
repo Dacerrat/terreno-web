@@ -28,6 +28,7 @@ import { CloudMap } from './CloudMap.js';
 import {
   CLOUD_EARTH_RADIUS_KM,
   createVolumetricClouds,
+  gloomAt,
   overcastAt,
   type VolumetricCloudsNodes,
 } from './VolumetricClouds.js';
@@ -66,6 +67,7 @@ const henyeyGreenstein = Fn(([cosTheta, g]: [Node<'float'>, Node<'float'>]) => {
 export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
   const { uSunDir, uHaze, uOzone, uCloudCoverage, uSeaMist, uSeaMistHeight } = uniforms;
   const overcast = overcastAt(uCloudCoverage);
+  const gloom = gloomAt(uCloudCoverage);
 
   // Physical Earth + Atmosphere constants in kilometers (exact IEEE f32 arithmetic)
   const R_EARTH = CLOUD_EARTH_RADIUS_KM;
@@ -235,13 +237,13 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       .mul(float(0.36).add(uHaze.mul(0.24)))
       .mul(sunDay);
 
-    const overcastHorizon = mix(vec3(0.04, 0.05, 0.06), vec3(0.33, 0.365, 0.4), sunDay);
+    const overcastHorizon = mix(vec3(0.036, 0.042, 0.052), vec3(0.345, 0.37, 0.395), sunDay).mul(gloom.mul(0.5).oneMinus());
     const clearHorizon = rayTerm.add(mieTerm).add(msTerm).mul(SUN_INTENSITY).add(marineHorizonLift);
     return mix(clearHorizon.mul(goldenHour(rd)), overcastHorizon, overcast);
   });
 
   const clouds = createVolumetricClouds(uniforms, computeLightTransmittance);
-  const cloudMap = new CloudMap(clouds.computeClouds, clouds.wind);
+  const cloudMap = new CloudMap(clouds.computeClouds, clouds.wind, clouds.beginSky);
 
   const computeBaseSkyWithSun = Fn(
     ([rd, includeSunFlag, sunPeakEnergy]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
@@ -347,7 +349,8 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     ([dir, rayLen, camY]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
       const H = max(uSeaMistHeight, 1.0);
       // Balanced maritime mist for soft natural horizon transition without washing out deep navy sea
-      const rho0 = uSeaMist.mul(0.0021);
+      // Up to 0.65 a mist that veils the far shore; from there on it closes into real fog: a few hundred metres of view.
+      const rho0 = uSeaMist.mul(0.0021).add(pow(smoothstep(0.65, 1.0, uSeaMist), 2.0).mul(0.006));
       const L = max(rayLen.sub(25.0), 0.0);
       const dy = dir.y;
       const k = L.mul(dy).div(H);

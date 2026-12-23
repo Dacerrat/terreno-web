@@ -4,6 +4,7 @@ import type { BeachStones } from '../rocks/BeachStones.js';
 import type { CliffRocksGPU } from '../rocks/CliffRocksGPU.js';
 import type { IntertidalSkerries } from '../rocks/IntertidalSkerries.js';
 import type { DirtyBoundsXZ, KarstSDFParams, KarstSDFWorld } from '../sdf/KarstSDF.js';
+import type { KarstWorldSnapshot } from '../sdf/karstTypes.js';
 import type { KarstTerrainMesh } from '../sdf/KarstTerrainMesh.js';
 import {
   TERRAIN_GRID,
@@ -206,6 +207,18 @@ export class TerrainSync {
     this.groundBounds.expand(dirty);
     this.sys.karstTerrain.markBoundsDirty(dirty, focusX, focusZ);
     this.waterDirty = true;
+  }
+
+  /**
+   * The world has been given other ground at once: meshes again what differs from `before`, outwards from (x, z) while
+   * the scene keeps running. Returns the number of chunks that do.
+   */
+  syncReplacedGround(before: KarstWorldSnapshot, x: number, z: number): number {
+    const { karstWorld, intertidalSkerries } = this.sys;
+    const changed = karstWorld.changedSince(before, x, z);
+    for (const square of changed) this.markRegionDirty(square, x, z);
+    intertidalSkerries.syncFromFootprints(karstWorld.skerries);
+    return changed.length;
   }
 
   /** Book-keeping for one SDF sculpt brush tick. */

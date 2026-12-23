@@ -37,7 +37,7 @@ export type AtmosphereUniforms = ReturnType<typeof createAtmosphereUniforms>;
 
 /** Changes when someone picks another weather, not with the slow turn of the sun (see `CloudMap.update`). */
 export const weatherKey = (s: AtmosphereState): string =>
-  [s.preset, s.haze, s.ozone, s.cloudCoverage, s.cloudWindSpeed, s.cirrusCoverage, s.cirrusDensity].join();
+  [s.haze, s.cloudCoverage, s.cloudWindSpeed, s.cirrusCoverage, s.cirrusDensity].join();
 
 const _tmpSunDir = new Vector3();
 
@@ -71,6 +71,18 @@ function computeAirmass(sunDirY: number): number {
 export function overcastFor(coverage: number): number {
   const t = Math.min(1, Math.max(0, (coverage - 0.66) / 0.18));
   return t * t * (3 - 2 * t);
+}
+
+/** 0-1: from an ordinary grey deck to the dark one of a storm. Twin of `gloomAt` in VolumetricClouds.ts. */
+export function gloomFor(coverage: number): number {
+  const t = Math.min(1, Math.max(0, (coverage - 0.88) / 0.12));
+  return t * t * (3 - 2 * t);
+}
+
+/** How far the lens opens for the light there is, as eyes and cameras do: 1 in mid-afternoon sunshine. */
+export function lensFor(sunDirY: number, coverage: number): number {
+  const missing = 0.47 - Math.max(sunDirY, -0.07);
+  return 1.0 + (missing > 0 ? 0.65 : 0.13) * missing + 0.17 * overcastFor(coverage);
 }
 
 /**

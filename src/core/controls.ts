@@ -1,13 +1,10 @@
 import { Euler, MOUSE, PerspectiveCamera, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import type { AtmosphereState, BrushTool, FormationKind, PresetName } from './state.js';
-import {
-  applyPresetToState,
-  applyTimeOfDay,
-  PRESET_NAMES,
-} from './state.js';
+import { formatHour } from '../atmosphere/solarPosition.js';
+import type { AtmosphereState, BrushTool, FormationKind, WeatherName } from './state.js';
+import { applyTimeOfDay, applyWeather, WEATHER_NAMES } from './state.js';
 import { getControlsHint, getLang, L, onLangChange, setLang, type Lang } from './i18n.js';
-import { REAL_MAPS, type RealMapId } from './maps.js';
+import { isRealMap, type MapId, REAL_MAPS, type RealMapId } from './maps.js';
 
 /** Minimal adapter compatible with ScenePersistence.ts (`gui.addFolder().add().name()`). */
 export interface GuiFolderAdapter {
@@ -37,6 +34,9 @@ export interface TerrainActions {
   onPresetCala: () => void;
   onPresetFlat: () => void;
   onPresetReal: (id: RealMapId) => void;
+  /** The open map without anything sculpted on it. */
+  onResetMap: () => void;
+  currentMap: () => MapId;
   onErodeBurst: () => void;
   onBrushSettingsChange: () => void;
   onRocksSettingsChange: () => void;
@@ -51,7 +51,7 @@ export interface TerrainActions {
   onPerformanceChange: () => void;
 }
 
-type TabId = 'terrain' | 'formations' | 'atmo' | 'water' | 'optics' | 'system';
+type TabId = 'terrain' | 'formations' | 'map' | 'atmo' | 'water' | 'optics' | 'system';
 
 type MenuItem =
   | { kind: 'section'; title: string }
@@ -65,6 +65,7 @@ type MenuItem =
       step: number;
       unit?: string;
       decimals?: number;
+      format?: (v: number) => string;
       onCommit?: () => void;
     }
   | {
@@ -85,6 +86,22 @@ type MenuItem =
       label: string;
       btn: string;
       run: () => void;
+      /** Already the case: lit, and nothing to press. */
+      current?: boolean;
+    }
+  /** One of a few, all in view. */
+  | {
+      kind: 'choice';
+      options: Array<{ label: string; value: string | number }>;
+      isOn: (v: string | number) => boolean;
+      set: (v: string | number) => void;
+    }
+  /** The main thing to do on a page. */
+  | {
+      kind: 'button';
+      label: string;
+      note: string;
+      run: () => void;
     };
 
 const TOOL_ORDER: BrushTool[] = [
@@ -96,13 +113,14 @@ const TOOL_ORDER: BrushTool[] = [
   'formation',
 ];
 
-const TAB_ORDER: TabId[] = ['terrain', 'formations', 'atmo', 'water', 'optics', 'system'];
+const TAB_ORDER: TabId[] = ['terrain', 'formations', 'map', 'atmo', 'water', 'optics', 'system'];
 
 function getTabTitle(tab: TabId): string {
   switch (tab) {
     case 'terrain': return L('Terrain & Brush', 'Terreno y Pincel');
     case 'formations': return L('Formations & Caves', 'Formaciones y Cuevas');
-    case 'atmo': return L('Atmosphere & Sun', 'Atmósfera y Sol');
+    case 'map': return L('Map', 'Mapa');
+    case 'atmo': return L('Weather & Time of Day', 'Tiempo y Hora');
     case 'water': return L('Sea Options', 'Opciones de Mar');
     case 'optics': return L('Camera & Optics', 'Cámara y Óptica');
     case 'system': return L('Views & System', 'Vistas y Sistema');
@@ -113,23 +131,33 @@ function getTabShortLabel(tab: TabId): string {
   switch (tab) {
     case 'terrain': return L('BRSH', 'PINC');
     case 'formations': return 'FORM';
-    case 'atmo': return L('SUN', 'SOL');
+    case 'map': return L('MAP', 'MAPA');
+    case 'atmo': return L('SKY', 'TIEMPO');
     case 'water': return L('SEA', 'MAR');
     case 'optics': return L('OPT', 'ÓPT');
     case 'system': return 'SYS';
   }
 }
 
-function getPresetLabel(p: PresetName): string {
-  switch (p) {
-    case 'Tarde Cantábrica': return L('Cantabrian Afternoon', 'Tarde Cantábrica');
-    case 'Costa Cantábrica (Mediodía)': return L('Cantabrian Coast (Noon)', 'Costa Cantábrica (Mediodía)');
-    case 'Hora Dorada Atlántica': return L('Atlantic Golden Hour', 'Hora Dorada Atlántica');
-    case 'Nublado Costero': return L('Coastal Overcast', 'Nublado Costero');
-    case 'Crepúsculo': return L('Twilight', 'Crepúsculo');
-    default: return p;
+function getWeatherLabel(w: WeatherName): string {
+  switch (w) {
+    case 'clear': return L('Clear', 'Despejado');
+    case 'fair': return L('Fair', 'Nubes y claros');
+    case 'overcast': return L('Overcast', 'Nublado');
+    case 'fog': return L('Fog', 'Niebla');
+    case 'storm': return L('Storm', 'Temporal');
   }
 }
+
+/** Solar hours worth jumping to (sunrise is at 4:48, sunset at 19:12). */
+const getMoments = (): Array<{ label: string; value: number }> => [
+  { label: L('Dawn', 'Amanecer'), value: 5.25 },
+  { label: L('Morning', 'Mañana'), value: 8.5 },
+  { label: L('Noon', 'Mediodía'), value: 12.5 },
+  { label: L('Afternoon', 'Tarde'), value: 16.5 },
+  { label: L('Sunset', 'Atardecer'), value: 18.5 },
+  { label: L('Dusk', 'Anochecer'), value: 19.25 },
+];
 
 export function createSceneControls(
   camera: PerspectiveCamera,
@@ -234,7 +262,14 @@ export function createSceneControls(
   window.addEventListener('pointerup', onWindowPointerUp);
   window.addEventListener('blur', onWindowBlur);
 
+  let sinceSync = 0;
   const updateControls = (dtSec: number): boolean => {
+    // The hour, and what hangs from it, moves on by itself.
+    sinceSync += dtSec;
+    if (sinceSync > 0.2) {
+      sinceSync = 0;
+      if (activeTab === 'atmo' && !menuEl?.classList.contains('hidden')) syncRows();
+    }
     if (state.cameraMode === 'orbit') {
       orbit.enabled = true;
       orbit.update();
@@ -390,7 +425,7 @@ export function createSceneControls(
         case 'exportGlb':
           return { kind: 'action', label: L('Export mesh (.glb)', 'Exportar malla (.glb)'), btn: L('Export', 'Exportar'), run };
         case 'startOver':
-          return { kind: 'action', label: L('Start over', 'Empezar de cero'), btn: L('Reset', 'Reset'), run };
+          return { kind: 'action', label: L('Everything as new (map + settings)', 'Todo como nuevo (mapa y ajustes)'), btn: L('Reset', 'Restaurar'), run };
         default:
           return { kind: 'action', label: id, btn: L('Run', 'Abrir'), run };
       }
@@ -543,25 +578,6 @@ export function createSceneControls(
               state.terrain.rockDensity = v;
               terrainActions.onRocksSettingsChange();
             },
-          },
-          { kind: 'section', title: L('Map Presets', 'Presets de Mapa') },
-          {
-            kind: 'action',
-            label: L('Asturian Coast', 'Costa Asturiana'),
-            btn: L('Load', 'Cargar'),
-            run: () => terrainActions.onPresetCala(),
-          },
-          ...(Object.keys(REAL_MAPS) as RealMapId[]).map((id) => ({
-            kind: 'action' as const,
-            label: L(`${REAL_MAPS[id].name} (real terrain)`, `${REAL_MAPS[id].name} (relieve real)`),
-            btn: L('Load', 'Cargar'),
-            run: () => terrainActions.onPresetReal(id),
-          })),
-          {
-            kind: 'action',
-            label: L('Flat from scratch', 'Plano desde cero'),
-            btn: 'Reset',
-            run: () => terrainActions.onPresetFlat(),
           },
         ];
 
@@ -729,32 +745,95 @@ export function createSceneControls(
           },
         ];
 
-      case 'atmo':
+      case 'map': {
+        const open = terrainActions.currentMap();
+        const here = isRealMap(open) ? REAL_MAPS[open].name : L('Asturian Coast', 'Costa Asturiana');
+        const load = (id: MapId, label: string, run: () => void): MenuItem => ({
+          kind: 'action',
+          label,
+          btn: open === id ? L('Open', 'Abierto') : L('Load', 'Cargar'),
+          current: open === id,
+          run,
+        });
         return [
           {
-            kind: 'select',
-            label: L('Weather preset', 'Preset clima'),
-            options: PRESET_NAMES.map((p) => ({ label: getPresetLabel(p), value: p })),
-            get: () => state.preset,
+            kind: 'button',
+            label: L('Restore the original map', 'Volver al mapa original'),
+            note: L(
+              `Removes everything sculpted on “${here}”. The weather and your other settings stay as they are.`,
+              `Quita todo lo esculpido en «${here}». El tiempo y los demás ajustes se quedan como están.`,
+            ),
+            run: () => terrainActions.onResetMap(),
+          },
+          { kind: 'section', title: L('Change map', 'Cambiar de mapa') },
+          load('karst', L('Asturian Coast', 'Costa Asturiana'), () => terrainActions.onPresetCala()),
+          ...(Object.keys(REAL_MAPS) as RealMapId[]).map((id) =>
+            load(id, L(`${REAL_MAPS[id].name} (real)`, `${REAL_MAPS[id].name} (real)`), () =>
+              terrainActions.onPresetReal(id),
+            ),
+          ),
+          {
+            kind: 'action',
+            label: L('Flat from scratch', 'Plano desde cero'),
+            btn: L('Load', 'Cargar'),
+            run: () => terrainActions.onPresetFlat(),
+          },
+        ];
+      }
+
+      case 'atmo':
+        return [
+          { kind: 'section', title: L('Weather', 'Tiempo') },
+          {
+            kind: 'choice',
+            options: WEATHER_NAMES.map((w) => ({ label: getWeatherLabel(w), value: w })),
+            isOn: (v) => state.weather === v,
+            set: (v) => applyWeather(state, v as WeatherName),
+          },
+          { kind: 'section', title: L('Time of day', 'Hora del día') },
+          {
+            kind: 'choice',
+            options: getMoments(),
+            isOn: (v) => Math.abs((state.dayCycle.heading ?? state.dayCycle.timeOfDay) - Number(v)) < 0.12,
             set: (v) => {
-              applyPresetToState(state, v as PresetName);
-              onCameraOrExposureChange();
-              renderActiveTab();
+              state.dayCycle.heading = Number(v);
             },
           },
           {
-            kind: 'select',
-            label: 'Tone Mapping',
-            options: [
-              { label: L('ACES Filmic (Contrast)', 'ACES Filmic (Contraste)'), value: 'aces' },
-              { label: L('AgX (Neutral)', 'AgX (Neutro)'), value: 'agx' },
-            ],
-            get: () => state.toneMapping,
+            kind: 'range',
+            label: L('Solar hour', 'Hora solar'),
+            min: 0,
+            max: 24,
+            step: 0.25,
+            format: formatHour,
+            get: () => state.dayCycle.timeOfDay,
             set: (v) => {
-              state.toneMapping = v as 'aces' | 'agx';
-              onCameraOrExposureChange();
+              state.dayCycle.heading = null;
+              state.dayCycle.timeOfDay = v;
+              applyTimeOfDay(state);
             },
           },
+          {
+            kind: 'toggle',
+            label: L('Time goes by', 'El día avanza solo'),
+            get: () => state.dayCycle.enabled,
+            set: (v) => {
+              state.dayCycle.enabled = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: L('Length of a day', 'Duración del día'),
+            min: 1,
+            max: 30,
+            step: 1,
+            unit: ' min',
+            get: () => state.dayCycle.dayLengthMin,
+            set: (v) => {
+              state.dayCycle.dayLengthMin = v;
+            },
+          },
+          { kind: 'section', title: L('Fine tuning', 'Ajuste fino') },
           {
             kind: 'range',
             label: L('Exposure', 'Exposición'),
@@ -766,30 +845,6 @@ export function createSceneControls(
             set: (v) => {
               state.exposure = v;
               onCameraOrExposureChange();
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Sun elevation', 'Elevación solar'),
-            min: -4,
-            max: 85,
-            step: 1,
-            unit: '°',
-            get: () => state.sunElevation,
-            set: (v) => {
-              state.sunElevation = v;
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Sun azimuth', 'Azimut solar'),
-            min: 0,
-            max: 360,
-            step: 5,
-            unit: '°',
-            get: () => state.sunAzimuth,
-            set: (v) => {
-              state.sunAzimuth = v;
             },
           },
           {
@@ -852,28 +907,41 @@ export function createSceneControls(
               state.haze = v;
             },
           },
-          { kind: 'section', title: L('Day / Night Cycle & Lens', 'Ciclo Día / Noche y Lente') },
           {
-            kind: 'toggle',
-            label: L('Day cycle active', 'Ciclo día activo'),
-            get: () => state.dayCycle.enabled,
+            kind: 'range',
+            label: L('Sun elevation', 'Elevación solar'),
+            min: -4,
+            max: 85,
+            step: 1,
+            unit: '°',
+            get: () => state.sunElevation,
             set: (v) => {
-              state.dayCycle.enabled = v;
+              state.sunElevation = v;
             },
           },
           {
             kind: 'range',
-            label: L('Solar hour', 'Hora solar'),
+            label: L('Sun azimuth', 'Azimut solar'),
             min: 0,
-            max: 24,
-            step: 0.25,
-            decimals: 1,
-            unit: 'h',
-            get: () => state.dayCycle.timeOfDay,
+            max: 360,
+            step: 5,
+            unit: '°',
+            get: () => state.sunAzimuth,
             set: (v) => {
-              state.dayCycle.timeOfDay = v;
-              applyTimeOfDay(state);
-              renderActiveTab();
+              state.sunAzimuth = v;
+            },
+          },
+          {
+            kind: 'select',
+            label: 'Tone Mapping',
+            options: [
+              { label: L('ACES Filmic (Contrast)', 'ACES Filmic (Contraste)'), value: 'aces' },
+              { label: L('AgX (Neutral)', 'AgX (Neutro)'), value: 'agx' },
+            ],
+            get: () => state.toneMapping,
+            set: (v) => {
+              state.toneMapping = v as 'aces' | 'agx';
+              onCameraOrExposureChange();
             },
           },
           {
@@ -1233,9 +1301,15 @@ export function createSceneControls(
   };
 
   let activeTab: TabId = 'terrain';
+  /** Bring each control on show up to date with a value that changed elsewhere. */
+  let rowSyncs: Array<() => void> = [];
+  const syncRows = (): void => {
+    for (const sync of rowSyncs) sync();
+  };
 
   const renderActiveTab = (): void => {
     if (!menuContentEl) return;
+    rowSyncs = [];
     if (menuTitleEl) menuTitleEl.textContent = getTabTitle(activeTab);
     if (menuPageEl) menuPageEl.textContent = `${TAB_ORDER.indexOf(activeTab) + 1} / ${TAB_ORDER.length}`;
 
@@ -1248,6 +1322,50 @@ export function createSceneControls(
         sec.className = 'lcd-section';
         sec.textContent = item.title;
         menuContentEl.appendChild(sec);
+        return;
+      }
+
+      if (item.kind === 'button') {
+        const box = document.createElement('div');
+        box.className = 'lcd-main';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'cam-btn';
+        btn.textContent = item.label;
+        btn.addEventListener('click', () => {
+          btn.blur();
+          item.run();
+        });
+        const note = document.createElement('p');
+        note.textContent = item.note;
+        box.append(btn, note);
+        menuContentEl.appendChild(box);
+        return;
+      }
+
+      if (item.kind === 'choice') {
+        const box = document.createElement('div');
+        box.className = 'lcd-choice';
+        for (const opt of item.options) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'cam-btn';
+          btn.textContent = opt.label;
+          const sync = (): void => {
+            const on = item.isOn(opt.value);
+            btn.classList.toggle('active', on);
+            btn.setAttribute('aria-pressed', String(on));
+          };
+          sync();
+          rowSyncs.push(sync);
+          btn.addEventListener('click', () => {
+            btn.blur();
+            item.set(opt.value);
+            syncRows();
+          });
+          box.appendChild(btn);
+        }
+        menuContentEl.appendChild(box);
         return;
       }
 
@@ -1271,6 +1389,7 @@ export function createSceneControls(
           btn.classList.toggle('active', on);
         };
         sync();
+        rowSyncs.push(sync);
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
           item.set(!item.get());
@@ -1312,9 +1431,10 @@ export function createSceneControls(
           const lit = Math.round(pct * 8);
           for (let i = 0; i < 8; i++) cells[i].classList.toggle('on', i < lit);
           const dec = item.decimals ?? 0;
-          valSpan.textContent = (dec > 0 ? cur.toFixed(dec) : String(Math.round(cur))) + (item.unit ?? '');
+          valSpan.textContent = item.format?.(cur) ?? (dec > 0 ? cur.toFixed(dec) : String(Math.round(cur))) + (item.unit ?? '');
         };
         draw();
+        rowSyncs.push(draw);
 
         const snapVal = (raw: number): number => {
           const clamped = Math.max(item.min, Math.min(item.max, raw));
@@ -1385,6 +1505,8 @@ export function createSceneControls(
         btn.style.padding = '3px 11px';
         btn.style.fontSize = '11.5px';
         btn.textContent = item.btn;
+        btn.classList.toggle('active', !!item.current);
+        btn.disabled = !!item.current;
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
           item.run();

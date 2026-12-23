@@ -441,6 +441,41 @@ body {
   white-space: nowrap;
 }
 
+/* The main thing to do on a page */
+.lcd-main {
+  padding: 12px 12px 11px;
+  border-bottom: 1px solid rgba(255, 245, 224, 0.12);
+}
+.lcd-main .cam-btn {
+  width: 100%;
+  padding: 9px 12px;
+  font-size: 13px;
+}
+.lcd-main p {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--lcd-muted);
+}
+
+/* One of a few, all in view */
+.lcd-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 9px 12px 10px;
+  border-bottom: 1px solid rgba(255, 245, 224, 0.12);
+}
+.lcd-choice .cam-btn {
+  flex: 1 1 30%;
+  padding: 6px 2px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.lcd-row .cam-btn:disabled {
+  cursor: default;
+}
+
 .seg-wrap {
   display: inline-flex;
   align-items: center;

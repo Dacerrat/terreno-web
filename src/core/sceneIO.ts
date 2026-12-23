@@ -9,7 +9,9 @@ import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { KarstModifier, KarstSkerryFootprint, KarstSDFWorld } from '../sdf/KarstSDF.js';
 import type { MapId } from './maps.js';
-import type { AtmosphereState } from './state.js';
+import { lensFor } from '../atmosphere/atmosphereParams.js';
+import { hourForElevation, solarAnglesForHour } from '../atmosphere/solarPosition.js';
+import { type AtmosphereState, applyWeather, type WeatherName } from './state.js';
 
 /**
  * Scene files (.terreno): gzip( 'TRN1' | u32 jsonBytes | json | pad4 | f32 hmap[] | f32 deltaSDF[] ).
@@ -21,7 +23,6 @@ const FILE_VERSION = 1;
 /** Settings that shape the scene (not per-device performance options). */
 type PersistedSettings = Pick<
   AtmosphereState,
-  | 'preset'
   | 'sunElevation'
   | 'sunAzimuth'
   | 'haze'
@@ -33,6 +34,8 @@ type PersistedSettings = Pick<
   | 'cirrusCoverage'
   | 'cirrusDensity'
   | 'windSpeed'
+  | 'swell'
+  | 'whitecaps'
   | 'fov'
   | 'exposure'
   | 'toneMapping'
@@ -43,6 +46,9 @@ type PersistedSettings = Pick<
   /** Absent in files saved before the day/night cycle existed. */
   timeOfDay?: number;
   dayLengthMin?: number;
+  /** Absent in files saved when each preset was an hour, a weather and an exposure in one. */
+  weather?: WeatherName;
+  preset?: string;
 };
 
 interface SceneHeader {
@@ -65,7 +71,7 @@ export interface LoadedScene {
 
 export function pickSettings(state: AtmosphereState): PersistedSettings {
   return structuredClone({
-    preset: state.preset,
+    weather: state.weather,
     sunElevation: state.sunElevation,
     sunAzimuth: state.sunAzimuth,
     haze: state.haze,
@@ -79,6 +85,8 @@ export function pickSettings(state: AtmosphereState): PersistedSettings {
     cirrusCoverage: state.cirrusCoverage,
     cirrusDensity: state.cirrusDensity,
     windSpeed: state.windSpeed,
+    swell: state.swell,
+    whitecaps: state.whitecaps,
     fov: state.fov,
     exposure: state.exposure,
     toneMapping: state.toneMapping,
@@ -90,14 +98,23 @@ export function pickSettings(state: AtmosphereState): PersistedSettings {
 
 /** Copies saved settings into the live state object (nested objects are merged, never replaced). */
 export function applySettings(state: AtmosphereState, s: PersistedSettings): void {
-  const { terrain, water, vegetation, timeOfDay, dayLengthMin, ...top } = s;
+  const { terrain, water, vegetation, timeOfDay, dayLengthMin, weather, preset, ...top } = s;
+  state.dayCycle.heading = null;
   if (timeOfDay === undefined) {
     // Saved before the lighting rework: keep the user's scene, but start from the new default light.
-    for (const k of ['preset', 'sunElevation', 'sunAzimuth', 'haze', 'exposure'] as const) delete top[k];
+    for (const k of ['sunElevation', 'sunAzimuth', 'haze', 'exposure'] as const) delete (top as Partial<typeof top>)[k];
   } else {
     state.dayCycle.timeOfDay = timeOfDay;
     if (dayLengthMin !== undefined) state.dayCycle.dayLengthMin = dayLengthMin;
+    if (weather === undefined) {
+      top.exposure /= lensFor(Math.sin((top.sunElevation * Math.PI) / 180), top.cloudCoverage);
+      if (Math.abs(solarAnglesForHour(timeOfDay).elevation - top.sunElevation) > 1) {
+        state.dayCycle.timeOfDay = hourForElevation(top.sunElevation, top.sunAzimuth > 180);
+      }
+    }
   }
+  // Whatever the file does not know about comes from its kind of weather.
+  applyWeather(state, weather ?? (preset === 'Nublado Costero' ? 'overcast' : 'fair'));
   Object.assign(state, top);
   Object.assign(state.terrain, terrain, { terrainMode: 'sdf' });
   Object.assign(state.water, water);

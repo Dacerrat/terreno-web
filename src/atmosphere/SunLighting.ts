@@ -2,7 +2,7 @@ import { type Camera, Color, DirectionalLight, HemisphereLight, Matrix4, Scene, 
 import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import type { AtmosphereState } from '../core/state.js';
 import { sunDirectionFromAngles } from '../core/state.js';
-import { computeSkyAmbientCPU, computeSunTransmittanceCPU, overcastFor } from './atmosphereParams.js';
+import { computeSkyAmbientCPU, computeSunTransmittanceCPU, gloomFor, overcastFor } from './atmosphereParams.js';
 
 export class SunLighting {
   public readonly sunLight: DirectionalLight;
@@ -17,6 +17,7 @@ export class SunLighting {
   private readonly coolShadowGround = new Color(0x284360);
   private readonly fillTint = new Color(0x7cb8fa);
   private readonly greySky = new Color(0xb4bcc4);
+  private readonly lowSunSky = new Color(0xbdbfd0);
 
   private lastElevation = Number.NaN;
   private lastAzimuth = Number.NaN;
@@ -150,8 +151,9 @@ export class SunLighting {
     this.sunLight.color.setRGB(this.sunColor.r, this.sunColor.g / 0.894, this.sunColor.b / 0.853);
     // A closed deck lets through almost no direct sun: what is left of the day comes from the whole sky.
     const overcast = overcastFor(state.cloudCoverage);
+    const gloom = 1.0 - 0.4 * gloomFor(state.cloudCoverage);
     // One opens the lens as the sun goes down, so it dims less than it really does.
-    this.sunLight.intensity = 7.9 * Math.sqrt(Math.max(0.0, luma)) * (1.0 - 0.9 * overcast);
+    this.sunLight.intensity = 7.9 * Math.sqrt(Math.max(0.0, luma)) * (1.0 - 0.9 * overcast) * gloom;
 
     const { skyIntensity } = computeSkyAmbientCPU(
       this.sunDir.y,
@@ -160,16 +162,17 @@ export class SunLighting {
       this.skyAmbient,
       this.groundAmbient,
     );
-    // Crisp cool sky-blue shadow fill (matching real Cantabrian midday skylight!)
-    this.skyAmbient.lerp(this.coolShadowSky, 0.52).lerp(this.greySky, overcast);
+    // With the sun low the sky is nearly as bright as ever, next to it: shadows turn blue, not black.
+    const low = Math.max(0.0, Math.min(1.0, (this.sunDir.y + 0.06) / 0.08)) * Math.max(0.0, 1.0 - this.sunDir.y / 0.4);
+    // Crisp cool sky-blue shadow fill (matching real Cantabrian midday skylight!). At sunset half of the sky is warm:
+    // what is white, like foam, looks lilac in the shade rather than blue.
+    this.skyAmbient.lerp(this.coolShadowSky, 0.52).lerp(this.lowSunSky, 0.6 * low * low).lerp(this.greySky, overcast);
     this.groundAmbient.setRGB(0.42, 0.43, 0.4).multiplyScalar(0.72);
     this.hemiLight.color.copy(this.skyAmbient);
     this.hemiLight.groundColor.copy(this.groundAmbient);
-    // With the sun low the sky is nearly as bright as ever, next to it: shadows turn blue, not black.
-    const low = Math.max(0.0, Math.min(1.0, (this.sunDir.y + 0.06) / 0.08)) * Math.max(0.0, 1.0 - this.sunDir.y / 0.4);
     // At sunset itself the glow of the whole sky is all the light there is, and eyes and cameras open up to it.
     const glow = Math.max(0.0, 1.0 - Math.abs(this.sunDir.y) / 0.13);
-    this.hemiLight.intensity = skyIntensity * 0.46 * (1.0 + 2.6 * low + 2.4 * overcast) + 0.62 * glow;
+    this.hemiLight.intensity = skyIntensity * 0.46 * (1.0 + 2.6 * low + 2.4 * overcast) * gloom + 0.62 * glow;
 
     // Atmospheric sky-bounce fill light from opposite azimuth so shadowed cliff faces reveal full limestone strata
     this.skyFillLight.position.set(-this.sunDir.x * 260, 165, -this.sunDir.z * 260);
@@ -178,7 +181,7 @@ export class SunLighting {
 
     if (scene) {
       // Luminous daytime PMREM IBL (~0.62 at midday -> natural photographic shadow fill!)
-      scene.environmentIntensity = (0.28 + 0.34 * dayFactor) * (1.0 + 1.1 * low + 1.1 * overcast) + 0.3 * glow;
+      scene.environmentIntensity = (0.28 + 0.34 * dayFactor) * (1.0 + 1.1 * low + 1.1 * overcast) * gloom + 0.3 * glow;
     }
 
     return true;

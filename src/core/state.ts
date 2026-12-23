@@ -2,25 +2,25 @@ import { Vector3 } from 'three';
 import { DEFAULT_POSTFX, type PostFXSettings } from '../render/PostFX.js';
 import { DEFAULT_TIME_OF_DAY, NIGHT_FLOOR_DEG, solarAnglesForHour } from '../atmosphere/solarPosition.js';
 
-export type PresetName =
-  | 'Tarde Cantábrica'
-  | 'Costa Cantábrica (Mediodía)'
-  | 'Hora Dorada Atlántica'
-  | 'Nublado Costero'
-  | 'Crepúsculo';
+/** Kinds of weather. The hour goes apart: any of them can be had at any time of day. */
+export type WeatherName = 'clear' | 'fair' | 'overcast' | 'fog' | 'storm';
 
-export interface AtmospherePresetValues {
-  sunElevation: number;
-  sunAzimuth: number;
+/** What a kind of weather sets. Each value can still be changed on its own afterwards. */
+export interface WeatherValues {
   haze: number;
-  ozone: number;
   cloudCoverage: number;
   cloudWindSpeed: number;
   cirrusCoverage: number;
   cirrusDensity: number;
+  /** Wind near the ground: waves, plants and spray. */
   windSpeed: number;
-  fov: number;
-  exposure: number;
+  /** Times the height and the foam that the sea settings give the waves. */
+  swell: number;
+  whitecaps: number;
+  /** Low sea fog density, 0-1 (thickest at sea level). */
+  seaMist: number;
+  /** Scale height of the sea fog, metres. */
+  seaMistHeight: number;
 }
 
 export type BrushTool =
@@ -133,16 +133,21 @@ export interface DayCycleState {
   enabled: boolean;
   /** Local solar time, 0-24 h. */
   timeOfDay: number;
+  /** Hour the sun is on its way to since a button was pressed, or null. */
+  heading: number | null;
   /** Real minutes for a full 24 h day (nights pass 6x faster). */
   dayLengthMin: number;
 }
 
-export interface AtmosphereState extends AtmospherePresetValues {
-  preset: PresetName;
-  /** Low sea fog density, 0-1 (thickest at sea level). */
-  seaMist: number;
-  /** Scale height of the sea fog, metres. */
-  seaMistHeight: number;
+export interface AtmosphereState extends WeatherValues {
+  /** Last kind of weather picked. */
+  weather: WeatherName;
+  sunElevation: number;
+  sunAzimuth: number;
+  ozone: number;
+  fov: number;
+  /** On top of what the lens opens by itself as the light fades (see `lensFor`). */
+  exposure: number;
   dayCycle: DayCycleState;
   toneMapping: ToneMappingMode;
   cameraMode: CameraControlMode;
@@ -156,85 +161,82 @@ export interface AtmosphereState extends AtmospherePresetValues {
 
 const AFTERNOON_SUN = solarAnglesForHour(DEFAULT_TIME_OF_DAY);
 
-export const ATMOSPHERE_PRESETS: Record<PresetName, AtmospherePresetValues> = {
-  'Tarde Cantábrica': {
-    sunElevation: Math.round(AFTERNOON_SUN.elevation * 10) / 10,
-    sunAzimuth: Math.round(AFTERNOON_SUN.azimuth),
+export const WEATHERS: Record<WeatherName, WeatherValues> = {
+  clear: {
+    haze: 0.36,
+    cloudCoverage: 0.2,
+    cloudWindSpeed: 0.8,
+    cirrusCoverage: 0.12,
+    cirrusDensity: 0.3,
+    windSpeed: 0.6,
+    swell: 1.0,
+    whitecaps: 1.0,
+    seaMist: 0.2,
+    seaMistHeight: 18,
+  },
+  fair: {
     haze: 0.5,
-    ozone: 1.4,
     cloudCoverage: 0.5,
     cloudWindSpeed: 1.0,
     cirrusCoverage: 0.3,
     cirrusDensity: 0.4,
     windSpeed: 0.75,
-    fov: 48,
-    exposure: 1.02,
+    swell: 1.0,
+    whitecaps: 1.0,
+    seaMist: 0.35,
+    seaMistHeight: 18,
   },
-  'Costa Cantábrica (Mediodía)': {
-    sunElevation: 50,
-    sunAzimuth: 242,
-    haze: 0.36,
-    ozone: 1.4,
-    cloudCoverage: 0.55,
-    cloudWindSpeed: 1.0,
-    cirrusCoverage: 0.24,
-    cirrusDensity: 0.34,
-    windSpeed: 0.72,
-    fov: 48,
-    exposure: 0.98,
-  },
-  'Hora Dorada Atlántica': {
-    sunElevation: 8.5,
-    sunAzimuth: 308,
-    haze: 0.95,
-    ozone: 1.35,
-    cloudCoverage: 0.46,
-    cloudWindSpeed: 0.9,
-    cirrusCoverage: 0.5,
-    cirrusDensity: 0.65,
-    windSpeed: 0.8,
-    fov: 45,
-    exposure: 1.24,
-  },
-  'Nublado Costero': {
-    sunElevation: 32,
-    sunAzimuth: 195,
+  overcast: {
     haze: 1.35,
-    ozone: 1.05,
     cloudCoverage: 0.86,
     cloudWindSpeed: 1.4,
     cirrusCoverage: 0.65,
     cirrusDensity: 0.75,
-    windSpeed: 1.25,
-    fov: 48,
-    exposure: 1.2,
+    windSpeed: 1.0,
+    swell: 1.0,
+    whitecaps: 1.0,
+    seaMist: 0.45,
+    seaMistHeight: 22,
   },
-  Crepúsculo: {
-    sunElevation: 1.2,
-    sunAzimuth: 336,
-    haze: 0.85,
-    ozone: 1.75,
-    cloudCoverage: 0.52,
-    cloudWindSpeed: 0.65,
-    cirrusCoverage: 0.5,
+  fog: {
+    haze: 2.0,
+    cloudCoverage: 0.8,
+    cloudWindSpeed: 0.5,
+    cirrusCoverage: 0.6,
     cirrusDensity: 0.7,
     windSpeed: 0.55,
-    fov: 45,
-    exposure: 1.3,
+    swell: 1.0,
+    whitecaps: 1.0,
+    seaMist: 1.0,
+    seaMistHeight: 110,
+  },
+  storm: {
+    haze: 1.7,
+    cloudCoverage: 1.0,
+    cloudWindSpeed: 2.6,
+    cirrusCoverage: 0.6,
+    cirrusDensity: 0.7,
+    windSpeed: 1.65,
+    swell: 1.7,
+    whitecaps: 1.5,
+    seaMist: 0.6,
+    seaMistHeight: 34,
   },
 };
 
-export const PRESET_NAMES = Object.keys(ATMOSPHERE_PRESETS) as PresetName[];
+export const WEATHER_NAMES = Object.keys(WEATHERS) as WeatherName[];
 
 export function createInitialState(): AtmosphereState {
-  const defaultPreset: PresetName = 'Tarde Cantábrica';
   return {
-    preset: defaultPreset,
+    weather: 'fair',
+    ...WEATHERS.fair,
+    sunElevation: Math.round(AFTERNOON_SUN.elevation * 10) / 10,
+    sunAzimuth: Math.round(AFTERNOON_SUN.azimuth),
+    ozone: 1.4,
+    fov: 48,
+    exposure: 1.02,
     toneMapping: 'aces',
-    ...ATMOSPHERE_PRESETS[defaultPreset],
-    seaMist: 0.35,
-    seaMistHeight: 18,
-    dayCycle: { enabled: false, timeOfDay: DEFAULT_TIME_OF_DAY, dayLengthMin: 6 },
+    dayCycle: { enabled: false, timeOfDay: DEFAULT_TIME_OF_DAY, heading: null, dayLengthMin: 6 },
     cameraMode: 'wasd',
     moveSpeed: 95,
     terrain: {
@@ -287,6 +289,11 @@ export function createInitialState(): AtmosphereState {
   };
 }
 
+/** The sea settings with what the weather makes of them. */
+export function seaSettings({ water, swell, whitecaps }: AtmosphereState): WaterSettingsState {
+  return { ...water, waveHeight: Math.min(2.4, water.waveHeight * swell), foamIntensity: water.foamIntensity * whitecaps };
+}
+
 /** Puts the sun where it is at `state.dayCycle.timeOfDay`. */
 export function applyTimeOfDay(state: AtmosphereState): void {
   const { elevation, azimuth } = solarAnglesForHour(state.dayCycle.timeOfDay);
@@ -294,9 +301,19 @@ export function applyTimeOfDay(state: AtmosphereState): void {
   state.sunAzimuth = azimuth;
 }
 
-/** Advances the day/night cycle; nights pass 6x faster. */
+/** Advances the day/night cycle; nights pass 6x faster. An hour just picked comes first: the sun sweeps over to it. */
 export function advanceDayCycle(state: AtmosphereState, dtSec: number): void {
   const c = state.dayCycle;
+  if (c.heading !== null) {
+    // The short way round, slowing down on arrival.
+    const left = ((c.heading - c.timeOfDay + 36) % 24) - 12;
+    const step = (0.8 + 1.6 * Math.abs(left)) * dtSec;
+    const there = step >= Math.abs(left);
+    c.timeOfDay = there ? c.heading : (c.timeOfDay + Math.sign(left) * step + 24) % 24;
+    if (there) c.heading = null;
+    applyTimeOfDay(state);
+    return;
+  }
   if (!c.enabled) return;
   const hoursPerSec = 24 / (Math.max(0.5, c.dayLengthMin) * 60);
   const nightBoost = state.sunElevation <= 0 ? 6 : 1;
@@ -304,20 +321,9 @@ export function advanceDayCycle(state: AtmosphereState, dtSec: number): void {
   applyTimeOfDay(state);
 }
 
-export function applyPresetToState(state: AtmosphereState, preset: PresetName): void {
-  const values = ATMOSPHERE_PRESETS[preset];
-  state.preset = preset;
-  state.sunElevation = values.sunElevation;
-  state.sunAzimuth = values.sunAzimuth;
-  state.haze = values.haze;
-  state.ozone = values.ozone;
-  state.cloudCoverage = values.cloudCoverage;
-  state.cloudWindSpeed = values.cloudWindSpeed;
-  state.cirrusCoverage = values.cirrusCoverage;
-  state.cirrusDensity = values.cirrusDensity;
-  state.windSpeed = values.windSpeed;
-  state.fov = values.fov;
-  state.exposure = values.exposure;
+export function applyWeather(state: AtmosphereState, weather: WeatherName): void {
+  state.weather = weather;
+  Object.assign(state, WEATHERS[weather]);
 }
 
 /**

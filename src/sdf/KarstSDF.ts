@@ -247,6 +247,12 @@ export interface WorldPatch {
   hasAnyDelta: boolean;
 }
 
+/** Shape of each of the island's stacks, in the order `initCalaKarstPreset` lists them. */
+const ISLAND_FIN_SEEDS: readonly number[] = [
+  0.5224775932729244, 0.6166401072405279, 0.8312869139481336, 0.5157685505691916, 0.8602091064676642,
+  0.7800799002870917, 0.2043209858238697, 0.12101082736626267, 0.5629060349892825, 0.8826877367682755,
+];
+
 export class KarstSDFWorld {
   public readonly hmap = new Float32Array(SDF_HMAP_RES * SDF_HMAP_RES);
   private readonly hmapTemp = new Float32Array(SDF_HMAP_RES * SDF_HMAP_RES);
@@ -497,6 +503,8 @@ export class KarstSDFWorld {
 
     this.wipeDelta();
 
+    // Always the same shapes, or the map could not be put back as it came.
+    let shape = 0;
     // Coherent tectonic alignment helper so every preset fin/spire shares its headland's exact local strike & dip!
     const makeCoherentFin = (
       fx: number,
@@ -508,7 +516,7 @@ export class KarstSDFWorld {
     ): KarstFinModifier => {
       const strike = evalLocalTectonicStrike(fx, fz);
       const dip = evalLocalTectonicDip(fx, fz) + extraTilt;
-      return createSpireModifier(fx, fBaseY, fz, strike - Math.PI * 0.5, height, width, dip);
+      return createSpireModifier(fx, fBaseY, fz, strike - Math.PI * 0.5, height, width, dip, ISLAND_FIN_SEEDS[shape++]);
     };
 
     // Epic 768x768 m Unified Asturian Karst World landmarks (NO flat boxy slabs, NO bowling-pin pillars!):
@@ -591,6 +599,62 @@ export class KarstSDFWorld {
   /** Live views of everything that defines the editable world (see core/sceneIO.ts). */
   public exportSnapshot(): KarstWorldSnapshot {
     return { hmap: this.hmap, deltaSDF: this.deltaSDF, modifiers: this.modifiers, skerries: this.skerries };
+  }
+
+  /** The ground as it is now, unaffected by later edits. */
+  public copyGround(): KarstWorldSnapshot {
+    return structuredClone(this.exportSnapshot());
+  }
+
+  /** Squares of the size of a chunk where the ground is not that of `before`, from the nearest to (x, z) outwards. */
+  public changedSince(before: KarstWorldSnapshot, x: number, z: number): DirtyBoundsXZ[] {
+    const span = SDF_WORLD_XZ / CHUNK_MASK_DIM;
+    // Slopes and beds are read a few metres around each point.
+    const reach = 8.0;
+    const hit = new Uint8Array(CHUNK_MASK_DIM * CHUNK_MASK_DIM);
+    const cell = (v: number): number => clamp(Math.floor((v + SDF_HALF_XZ) / span), 0, CHUNK_MASK_DIM - 1);
+    const mark = (minX: number, maxX: number, minZ: number, maxZ: number): void => {
+      for (let cz = cell(minZ - reach); cz <= cell(maxZ + reach); cz++) {
+        for (let cx = cell(minX - reach); cx <= cell(maxX + reach); cx++) hit[cz * CHUNK_MASK_DIM + cx] = 1;
+      }
+    };
+
+    const step = SDF_WORLD_XZ / (SDF_HMAP_RES - 1);
+    for (let i = 0; i < this.hmap.length; i++) {
+      if (this.hmap[i] === before.hmap[i]) continue;
+      const px = -SDF_HALF_XZ + (i % SDF_HMAP_RES) * step;
+      const pz = -SDF_HALF_XZ + Math.floor(i / SDF_HMAP_RES) * step;
+      mark(px, px, pz, pz);
+    }
+
+    const column = SDF_WORLD_XZ / (DELTA_NX - 1);
+    for (let c = 0; c < DELTA_NX * DELTA_NZ; c++) {
+      const from = c * DELTA_NY;
+      let iy = 0;
+      while (iy < DELTA_NY && this.deltaSDF[from + iy] === before.deltaSDF[from + iy]) iy++;
+      if (iy === DELTA_NY) continue;
+      const px = -SDF_HALF_XZ + (c % DELTA_NX) * column;
+      const pz = -SDF_HALF_XZ + Math.floor(c / DELTA_NX) * column;
+      mark(px - column, px + column, pz - column, pz + column);
+    }
+
+    const now = new Map(this.modifiers.map((m) => [JSON.stringify(m), m]));
+    const old = new Map(before.modifiers.map((m) => [JSON.stringify(m), m]));
+    for (const [key, m] of now) if (!old.has(key)) mark(m.minX, m.maxX, m.minZ, m.maxZ);
+    for (const [key, m] of old) if (!now.has(key)) mark(m.minX, m.maxX, m.minZ, m.maxZ);
+
+    const squares: { bounds: DirtyBoundsXZ; far: number }[] = [];
+    for (let i = 0; i < hit.length; i++) {
+      if (!hit[i]) continue;
+      const minX = -SDF_HALF_XZ + (i % CHUNK_MASK_DIM) * span;
+      const minZ = -SDF_HALF_XZ + Math.floor(i / CHUNK_MASK_DIM) * span;
+      squares.push({
+        // A little smaller, so as not to touch the neighbours.
+        bounds: { minX: minX + 3, maxX: minX + span - 3, minZ: minZ + 3, maxZ: minZ + span - 3 },
+        far: Math.hypot(minX + span / 2 - x, minZ + span / 2 - z),
+      });
+    }
+    return squares.sort((a, b) => a.far - b.far).map((s) => s.bounds);
   }
 
   public importSnapshot(snap: KarstWorldSnapshot): void {

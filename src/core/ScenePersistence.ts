@@ -46,6 +46,11 @@ export function showToast(text: string, action?: { label: string; run: () => voi
   }, ms);
 }
 
+/** Whatever it offered to do no longer applies. */
+export function hideToast(): void {
+  document.getElementById('toast')?.classList.remove('visible');
+}
+
 /** Reads a map's autosave (if any). Errors are swallowed: a bad autosave must never block startup. */
 export async function loadAutosave(map: MapId): Promise<LoadedScene | null> {
   try {
@@ -74,6 +79,8 @@ interface PersistenceDeps {
   karstTerrain: KarstTerrainMesh;
   /** Opens a map with the ground and camera of `scene`, or as it comes. */
   openMap: (id: MapId, scene: LoadedScene | null) => Promise<void>;
+  /** The open map without anything sculpted on it. */
+  resetGround: () => Promise<unknown>;
   isBusy: () => boolean;
   /** Re-applies everything derived from `state` (GUI, exposure, brush cursor...). */
   onSettingsApplied: () => void;
@@ -94,7 +101,10 @@ export class ScenePersistence {
   }
 
   private currentKey(): string {
-    return `${this.d.karstWorld.revision}|${JSON.stringify(pickSettings(this.d.state))}`;
+    const settings = pickSettings(this.d.state);
+    // While the day goes by on its own the sun never settles, and nothing would ever be saved.
+    if (this.d.state.dayCycle.enabled) Object.assign(settings, { timeOfDay: 0, sunElevation: 0, sunAzimuth: 0 });
+    return `${this.d.karstWorld.revision}|${JSON.stringify(settings)}`;
   }
 
   private cameraView() {
@@ -150,10 +160,10 @@ export class ScenePersistence {
 
   /** The current map and the settings as they come, and forget its autosave. */
   async startOver(): Promise<void> {
-    const { state, karstWorld, openMap } = this.d;
+    const { state, karstWorld, resetGround } = this.d;
     applySettings(state, pickSettings(createInitialState()));
     this.d.onSettingsApplied();
-    await openMap(karstWorld.mapId, null);
+    await resetGround();
     void autosaveStore.clear(karstWorld.mapId).catch(() => undefined);
     this.savedKey = this.currentKey();
   }
@@ -194,7 +204,7 @@ export class ScenePersistence {
         }
       },
       startOver: () => {
-        if (confirm(L('Reset to initial coastline? Unsaved changes will be lost.', '¿Volver a la costa inicial? Se perderán los cambios no guardados en archivo.'))) {
+        if (confirm(L('Put the map and every setting back as they came? Changes not saved to a file will be lost.', '¿Dejar el mapa y todos los ajustes como venían? Se perderá lo que no hayas guardado en un archivo.'))) {
           void this.startOver();
         }
       },
