@@ -417,11 +417,20 @@ export class HorizonWater {
       const variance = float(0.0).toVar();
       const fold = float(1.0).toVar();
       // The two lattices of a tiled FFT line up with the axes: extra copies are rotated so nothing repeats.
-      const add = (cascade: 0 | 1 | 2, ang: number, scale: number, weight: Node<'float'>, folds: boolean) => {
+      // `shift` (m) reads another piece of the map.
+      const add = (
+        cascade: 0 | 1 | 2,
+        ang: number,
+        scale: number,
+        weight: Node<'float'>,
+        folds: boolean,
+        shift?: Node<'vec2'>,
+      ) => {
         const c = Math.cos(ang);
         const sn = Math.sin(ang);
         const k = scale / FFT_CASCADE_LENGTHS[cascade];
-        const uv = vec2(wPos.x.mul(c * k).sub(wPos.z.mul(sn * k)), wPos.x.mul(sn * k).add(wPos.z.mul(c * k)));
+        const q = shift ? wPos.xz.add(shift) : wPos.xz;
+        const uv = vec2(q.x.mul(c * k).sub(q.y.mul(sn * k)), q.x.mul(sn * k).add(q.y.mul(c * k)));
         const g = texture(this.spectralFFT.gradTextures[cascade], uv) as unknown as Node<'vec4'>;
         slope.addAssign(vec2(g.x.mul(c).add(g.y.mul(sn)), g.y.mul(c).sub(g.x.mul(sn))).mul(weight));
         variance.addAssign(max(g.w.sub(g.x.mul(g.x)).sub(g.y.mul(g.y)), 0.0).mul(weight).mul(weight));
@@ -434,9 +443,30 @@ export class HorizonWater {
         .mul(0.65)
         .add(valueNoise2D(vec2(wPos.x.add(wPos.z).mul(0.021), wPos.z.sub(wPos.x).mul(0.034)).add(drift)).mul(0.35));
       const chopW = mix(float(0.78), float(1.0), shelterF).mul(mix(float(0.55), float(1.3), smoothstep(0.2, 0.8, gust)));
-      add(0, 0.0, 1.0, longW.mul(0.78), true);
-      add(0, 0.9, 0.61, longW.mul(0.5), false);
-      add(1, 0.0, 1.0, chopW.mul(0.8), true);
+      // From far away many tiles are in view at once and the eye finds the grid. There the copies that match the
+      // moving mesh fade into a patchwork: broad noise regions, each reading a different piece of the same map.
+      // Two sets of patches take turns, and each one changes piece only where the other fully covers it.
+      const wide = smoothstep(160.0, 420.0, length(wPos.sub(cameraPosition)));
+      const near = float(1.0).sub(wide);
+      const region = valueNoise2D(wPos.xz.mul(0.0043).add(11.3))
+        .mul(0.75)
+        .add(valueNoise2D(wPos.xz.mul(0.0117).sub(27.9)).mul(0.25))
+        .mul(9.0);
+      const turn = smoothstep(0.2, 0.8, abs(fract(region.mul(0.5)).mul(2.0).sub(1.0))); // 1 at even, 0 at odd
+      const evenId = floor(region.add(1.0).mul(0.5)).mul(2.0);
+      const oddId = floor(region.mul(0.5)).mul(2.0).add(1.0);
+      const piece = (id: Node<'float'>) => vec2(hash21(vec2(id, 3.7)), hash21(vec2(id, 19.1))).mul(640.0);
+      // Two unrelated wave fields average out where they overlap: keep their joint energy constant.
+      const keep = wide.div(sqrt(turn.mul(turn).add(float(1.0).sub(turn).mul(float(1.0).sub(turn)))));
+      const evenW = turn.mul(keep);
+      const oddW = float(1.0).sub(turn).mul(keep);
+      add(0, 0.0, 1.0, longW.mul(0.78).mul(near), true);
+      add(0, 0.17, 0.87, longW.mul(0.85).mul(evenW), true, piece(evenId));
+      add(0, -0.21, 1.13, longW.mul(0.85).mul(oddW), true, piece(oddId));
+      add(0, 0.9, 0.61, longW.mul(0.5).mul(float(1.0).sub(wide.mul(0.65))), false);
+      add(1, 0.0, 1.0, chopW.mul(0.8).mul(near), true);
+      add(1, 0.31, 0.83, chopW.mul(0.8).mul(evenW), true, piece(evenId));
+      add(1, -0.26, 1.09, chopW.mul(0.8).mul(oddW), true, piece(oddId));
       add(2, 0.0, 1.0, chopW.mul(0.75), true);
       // Capillary ripples: the finest spectrum again, 2.7x and 6.1x smaller (down to ~1 cm).
       add(2, 0.65, 2.7, chopW.mul(0.6), false);
