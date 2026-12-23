@@ -18,8 +18,10 @@ export interface HeightGrid {
 export interface RealMap {
   /** 5 m grid: the editable square and about 550 m around it, seabed included. */
   near: HeightGrid;
-  /** 0-1 on the `near` grid: loose beach (1) or bare rock (0) where the shore is low. */
+  /** 0-1 on the `near` grid: bays that collect loose stones (1) or shores swept to bare rock (0). */
   beach: HeightGrid;
+  /** 0-1 every 2 m: where those stones really lie, as far up as the slope lets them. */
+  loose: HeightGrid;
   /** 25 m grid of the whole region, for the horizon. */
   far: HeightGrid;
   /** Heights read once at the editable world's own spacing, to +-970 m: the mesher asks for them millions of times. */
@@ -28,6 +30,9 @@ export interface RealMap {
   pasture: HeightGrid;
   /** 0-1 on the same grid: open to the sea wind (0) or sheltered (1). */
   shelter: HeightGrid;
+  /** Every 3 m: metres to the nearest beach or sea, and the height of the ground there. */
+  shoreGap: HeightGrid;
+  shoreLevel: HeightGrid;
   /** Chunks with cliffs or reefs, meshed with the relief of their beds: see `reliefAt`. */
   relief: Uint8Array;
   credit: string;
@@ -80,12 +85,62 @@ async function fetchMap(file: string): Promise<RealMap> {
   for (let j = 0; j < w; j++) for (let i = 0; i < w; i++) ground.data[j * w + i] = measuredHeight(near, far, x0 + i * cell, x0 + j * cell);
   const pasture: HeightGrid = { ...ground, w: 324, h: 324, cell: 6, x0: -969, z0: -969, data: new Float32Array(324 * 324) };
   const shelter: HeightGrid = { ...pasture, data: new Float32Array(pasture.data.length) };
+  const loose: HeightGrid = { ...ground, w: 970, h: 970, cell: 2, x0: -969, z0: -969, data: new Float32Array(970 * 970) };
+  const shoreGap: HeightGrid = { ...ground, w: 647, h: 647, cell: 3, x0: -969, z0: -969, data: new Float32Array(647 * 647) };
+  const shoreLevel: HeightGrid = { ...shoreGap, data: new Float32Array(shoreGap.data.length) };
   const relief = new Uint8Array(RELIEF_N * RELIEF_N);
-  const map: RealMap = { near, far, beach, ground, pasture, shelter, relief, credit: `${head.source} (${head.license})` };
+  const map: RealMap = { near, far, beach, loose, ground, pasture, shelter, shoreGap, shoreLevel, relief, credit: `${head.source} (${head.license})` };
   findRelief(map);
   findPastures(map);
   findShelter(map);
+  findLoose(map);
+  findShore(map);
   return map;
+}
+
+function findLoose(map: RealMap): void {
+  const g = map.loose;
+  const ramp = (a: number, b: number, x: number): number => Math.min(1, Math.max(0, (x - a) / (b - a)));
+  for (let k = 0; k < g.data.length; k++) {
+    const x = g.x0 + (k % g.w) * g.cell;
+    const z = g.z0 + Math.floor(k / g.w) * g.cell;
+    const y = regionHeight(map, x, z);
+    if (y > 8) continue;
+    const slope = Math.hypot(regionHeight(map, x + 1.5, z) - regionHeight(map, x - 1.5, z), regionHeight(map, x, z + 1.5) - regionHeight(map, x, z - 1.5)) / 3;
+    g.data[k] = sampleMask(map.beach, x, z) * ramp(0.72, 0.52, slope) * ramp(8, 6, y);
+  }
+}
+
+/** Two sweeps over the grid carry the distance to the nearest shore, and its level, to every cell. */
+function findShore({ near, far, loose, shoreGap: gap, shoreLevel: level }: RealMap): void {
+  const { w, h, cell } = gap;
+  for (let k = 0; k < gap.data.length; k++) {
+    const x = gap.x0 + (k % w) * cell;
+    const z = gap.z0 + Math.floor(k / w) * cell;
+    const y = measuredHeight(near, far, x, z);
+    const isShore = y < 1 || sampleMask(loose, x, z) > 0.5;
+    gap.data[k] = isShore ? 0 : 1e4;
+    level.data[k] = Math.max(0, y);
+  }
+  const take = (k: number, from: number, step: number): void => {
+    if (gap.data[from] + step >= gap.data[k]) return;
+    gap.data[k] = gap.data[from] + step;
+    level.data[k] = level.data[from];
+  };
+  const slant = cell * Math.SQRT2;
+  for (const way of [1, -1]) {
+    for (let n = 0; n < w * h; n++) {
+      const k = way > 0 ? n : w * h - 1 - n;
+      const i = k % w;
+      const j = Math.floor(k / w);
+      const row = j - way >= 0 && j - way < h;
+      if (i - way >= 0 && i - way < w) take(k, k - way, cell);
+      if (!row) continue;
+      take(k, k - way * w, cell);
+      if (i > 0) take(k, k - way * w - 1, slant);
+      if (i < w - 1) take(k, k - way * w + 1, slant);
+    }
+  }
 }
 
 /** Level, high and at least 30 m from any drop. */
@@ -269,16 +324,41 @@ export interface RealLand {
   pasture(x: number, z: number): number;
   /** 0-1: open to the sea wind or sheltered from it. */
   shelter(x: number, z: number): number;
+  /** 0-1: bays full of loose stones, the walls around them included. */
+  bay(x: number, z: number): number;
+  /** Height of the nearest beach, or of the sea where there is none. */
+  shoreLevel(x: number, z: number): number;
+  /** 0-1: rock the sea reaches. 1 at the foot of a cliff, level with the beach or the sea there; 0 from 14 m above it. */
+  spray(x: number, y: number, z: number): number;
 }
 
 export const landOf = (map: RealMap): RealLand => ({
   height: (x, z) => regionHeight(map, x, z),
-  beach: (x, z) => sampleMask(map.beach, x, z),
+  beach: (x, z) => sampleMask(Math.max(Math.abs(x), Math.abs(z)) < 965 ? map.loose : map.beach, x, z),
   relief: (x, z) => reliefAt(map, x, z),
   pasture: (x, z) => sampleMask(map.pasture, x, z),
   shelter: (x, z) => sampleMask(map.shelter, x, z),
+  bay: (x, z) => sampleMask(map.beach, x, z),
+  shoreLevel: (x, z) => sampleMask(map.shoreLevel, x, z),
+  spray: (x, y, z) => {
+    if (y > 22) return 0;
+    const gap = sampleMask(map.shoreGap, x, z);
+    if (gap > 20) return 0;
+    const height = 1 - Math.max(0, y - sampleMask(map.shoreLevel, x, z)) / SPRAY_TOP;
+    return Math.max(0, height) * Math.min(1, (20 - gap) / 10);
+  },
 });
 
-/** One vertex value for both: beach on low ground, pasture on high ground. */
-export const groundMask = (land: RealLand, x: number, y: number, z: number): number =>
-  y > 15 ? land.pasture(x, z) : land.beach(x, z);
+/** Metres above the beach where `spray` ends. */
+export const SPRAY_TOP = 14;
+
+/**
+ * One vertex value for all, falling without a jump from the beach up the cliff: loose beach (1 to 0), rock at its foot
+ * (-1) and rock out of reach of the sea (-2, see `spray`). On high ground, pasture (0 to 1). `standing`: metres the rock
+ * stands out of the beach there.
+ */
+export function groundMask(land: RealLand, x: number, y: number, z: number, standing = 0): number {
+  if (y > 22) return land.pasture(x, z);
+  const beach = land.beach(x, z) * (1 - Math.min(1, Math.max(0, (standing - 0.1) / 0.4)));
+  return beach > 0.04 ? beach : land.spray(x, y, z) - 2;
+}

@@ -708,8 +708,8 @@ export class CliffRocksGPU {
       }
     }
 
-    // Real maps have their own small stones (BeachStones).
-    if (this.uLayeredRock.value > 0) this.cobbleLayer.count = this.pebbleLayer.count = 0;
+    // Real maps have their own stones and fallen blocks (BeachStones, FallenBlocks).
+    if (this.uLayeredRock.value > 0) for (const layer of this.layers) layer.count = 0;
 
     // Finalize compact instance counts, dirty flags & real frustum bounding spheres!
     let totalActive = 0;

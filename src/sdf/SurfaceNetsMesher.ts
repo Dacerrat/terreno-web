@@ -8,7 +8,6 @@ import {
 } from './KarstSDF.js';
 
 import { dropCrumbs } from './looseRock.js';
-import { groundMask } from './realMap.js';
 
 export const VOXEL_SIZE = 1.5; // 1.50 m base (LOD1) voxel resolution
 export const LOD0_VOXEL_SIZE = 0.75; // 0.75 m high-detail (LOD0) near-camera voxel resolution (8x volumetric density!)
@@ -647,7 +646,7 @@ export function buildSurfaceNetsChunk(
       strata[i * 4] = bed.q;
       strata[i * 4 + 1] = bed.u;
       strata[i * 4 + 2] = bed.v;
-      strata[i * 4 + 3] = world.land ? groundMask(world.land, x, y, z) : 1.0;
+      strata[i * 4 + 3] = world.groundMaskAt(x, y, z, bed);
     }
     geometry.setAttribute('aStrata', new BufferAttribute(strata, 4));
   }

@@ -2,7 +2,7 @@ import { type Camera, Color, DirectionalLight, HemisphereLight, Matrix4, Scene, 
 import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import type { AtmosphereState } from '../core/state.js';
 import { sunDirectionFromAngles } from '../core/state.js';
-import { computeSkyAmbientCPU, computeSunTransmittanceCPU } from './atmosphereParams.js';
+import { computeSkyAmbientCPU, computeSunTransmittanceCPU, overcastFor } from './atmosphereParams.js';
 
 export class SunLighting {
   public readonly sunLight: DirectionalLight;
@@ -16,6 +16,7 @@ export class SunLighting {
   private readonly coolShadowSky = new Color(0x62a8f5);
   private readonly coolShadowGround = new Color(0x284360);
   private readonly fillTint = new Color(0x7cb8fa);
+  private readonly greySky = new Color(0xb4bcc4);
 
   private lastElevation = Number.NaN;
   private lastAzimuth = Number.NaN;
@@ -144,16 +145,13 @@ export class SunLighting {
     computeSunTransmittanceCPU(this.sunDir.y, state.haze, state.ozone, this.sunColor);
     const luma =
       0.2126 * this.sunColor.r + 0.7152 * this.sunColor.g + 0.0722 * this.sunColor.b;
-    // Crisp neutral-white midday Atlantic sun (~5700K -> clean bright limestone highlights without beige cast!)
+    // White is the colour of the sun at midday, as for a camera set to daylight.
     const dayFactor = Math.min(1.0, Math.max(0.0, (this.sunDir.y + 0.05) / 0.45));
-    this.sunLight.color.setRGB(
-      this.sunColor.r * (1.0 + 0.012 * dayFactor),
-      this.sunColor.g,
-      this.sunColor.b * (1.0 - 0.018 * dayFactor),
-    );
-    // Strong crisp direct sunlight + cool blue sky fill -> photographic sunlit highlights vs cool blue shadows!
-    const overcastSoften = 1.0 - Math.max(0.0, (state.cloudCoverage - 0.65) / 0.35) * 0.48;
-    this.sunLight.intensity = 5.85 * Math.max(0.0, luma) * overcastSoften;
+    this.sunLight.color.setRGB(this.sunColor.r, this.sunColor.g / 0.894, this.sunColor.b / 0.853);
+    // A closed deck lets through almost no direct sun: what is left of the day comes from the whole sky.
+    const overcast = overcastFor(state.cloudCoverage);
+    // One opens the lens as the sun goes down, so it dims less than it really does.
+    this.sunLight.intensity = 7.9 * Math.sqrt(Math.max(0.0, luma)) * (1.0 - 0.9 * overcast);
 
     const { skyIntensity } = computeSkyAmbientCPU(
       this.sunDir.y,
@@ -163,20 +161,24 @@ export class SunLighting {
       this.groundAmbient,
     );
     // Crisp cool sky-blue shadow fill (matching real Cantabrian midday skylight!)
-    this.skyAmbient.lerp(this.coolShadowSky, 0.52);
+    this.skyAmbient.lerp(this.coolShadowSky, 0.52).lerp(this.greySky, overcast);
     this.groundAmbient.setRGB(0.42, 0.43, 0.4).multiplyScalar(0.72);
     this.hemiLight.color.copy(this.skyAmbient);
     this.hemiLight.groundColor.copy(this.groundAmbient);
-    this.hemiLight.intensity = skyIntensity * 0.46;
+    // With the sun low the sky is nearly as bright as ever, next to it: shadows turn blue, not black.
+    const low = Math.max(0.0, Math.min(1.0, (this.sunDir.y + 0.06) / 0.08)) * Math.max(0.0, 1.0 - this.sunDir.y / 0.4);
+    // At sunset itself the glow of the whole sky is all the light there is, and eyes and cameras open up to it.
+    const glow = Math.max(0.0, 1.0 - Math.abs(this.sunDir.y) / 0.13);
+    this.hemiLight.intensity = skyIntensity * 0.46 * (1.0 + 2.6 * low + 2.4 * overcast) + 0.62 * glow;
 
     // Atmospheric sky-bounce fill light from opposite azimuth so shadowed cliff faces reveal full limestone strata
     this.skyFillLight.position.set(-this.sunDir.x * 260, 165, -this.sunDir.z * 260);
     this.skyFillLight.color.copy(this.skyAmbient).lerp(this.fillTint, 0.55);
-    this.skyFillLight.intensity = 0.14 + 0.24 * dayFactor;
+    this.skyFillLight.intensity = (0.14 + 0.24 * dayFactor) * (1.0 - 0.7 * overcast);
 
     if (scene) {
       // Luminous daytime PMREM IBL (~0.62 at midday -> natural photographic shadow fill!)
-      scene.environmentIntensity = 0.28 + 0.34 * dayFactor;
+      scene.environmentIntensity = (0.28 + 0.34 * dayFactor) * (1.0 + 1.1 * low + 1.1 * overcast) + 0.3 * glow;
     }
 
     return true;

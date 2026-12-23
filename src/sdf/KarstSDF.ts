@@ -59,7 +59,7 @@ import {
 
 import { bedCoords, bedRelief } from './rockBeds.js';
 import type { MapId } from '../core/maps.js';
-import type { RealLand } from './realMap.js';
+import { groundMask, type RealLand } from './realMap.js';
 
 export * from './karstTypes.js';
 export { evalLocalTectonicDip, evalLocalTectonicStrike } from './karstPreset.js';
@@ -398,13 +398,49 @@ export class KarstSDFWorld {
 
   /** 1 where loose beach lies against the cliff: neither hollows between beds nor a wave-cut notch show there. */
   private beachCover(x: number, z: number): number {
-    return this.land ? smoothstep(0.15, 0.45, this.land.beach(x, z)) : 0.0;
+    return this.land ? smoothstep(0.15, 0.45, this.land.bay(x, z)) : 0.0;
   }
 
-  /** Share of the bed relief that low, swept rock keeps although it lies flat (reefs and wave-cut platforms). */
+  /** Share of the bed relief that rock swept by the sea keeps although it is no wall: reefs, platforms, cliff feet. */
   private reefMask(x: number, z: number, h: number): number {
-    if (!this.land || h > 5.0 || h < -8.0) return 0.0;
-    return (1.0 - this.land.beach(x, z)) * smoothstep(5.0, 2.0, h) * smoothstep(-8.0, -3.5, h) * 0.75;
+    if (!this.land || h > 18.0 || h < -8.0) return 0.0;
+    const reef = smoothstep(5.0, 2.0, h) * smoothstep(-8.0, -3.5, h) * 0.75;
+    const spray = h > 0.5 ? this.land.spray(x, h, z) : 0.0;
+    const foot = spray > 0.0 ? smoothstep(0.05, 0.45, spray) * smoothstep(0.985, 0.93, this.slopeCos(x, z)) * 0.9 : 0.0;
+    return (1.0 - this.land.beach(x, z)) * Math.max(reef, foot);
+  }
+
+  /** Height of the rock or beach one would step on where the ground is not steep, sculpted or not. */
+  public footing(x: number, z: number): number {
+    const edited = this.editedGround(x, z, 0);
+    if (edited !== null) return edited;
+    const h = this.sampleBaseHeight2D(x, z);
+    const c = this.slopeCos(x, z);
+    const mask = this.layeredRock ? Math.max(smoothstep(0.92, 0.7, c), this.reefMask(x, z, h)) : 0.0;
+    if (mask < 0.02) return h;
+    // The same relief as `carveBeds`, down to the small steps of the fine mesh.
+    const bed = { q: 0, u: 0, v: 0 };
+    const beach = h < 12.0 ? this.beachCover(x, z) : 0.0;
+    const level = beach > 0.0 ? this.land!.shoreLevel(x, z) : 0.0;
+    let y = h;
+    for (let i = 0; i < 2; i++) {
+      this.bedCoordsAt(x, y, z, bed);
+      let relief = bedRelief(bed.q, bed.u, bed.v, 1) * mask;
+      if (relief < 0.0) relief *= 1.0 - beach * smoothstep(level + 2.2, level + 0.4, y);
+      y = h + relief / c;
+    }
+    return y;
+  }
+
+  /** Vertex value of the ground on real maps (see `groundMask`); `bed` are the bed coordinates there. */
+  public groundMaskAt(x: number, y: number, z: number, bed: { q: number; u: number; v: number }): number {
+    const land = this.land;
+    if (!land) return 1.0;
+    let standing = 0.0;
+    if (y < 9.0 && land.beach(x, z) > 0.04) {
+      standing = bedRelief(bed.q, bed.u, bed.v, 0) * this.reefMask(x, z, this.sampleBaseHeight2D(x, z));
+    }
+    return groundMask(land, x, y, z, standing);
   }
 
   /** Metres a reef stands above or below the smooth ground: what water and boulders need to know. */
@@ -2163,6 +2199,8 @@ export class KarstSDFWorld {
           voxelSize < 1.0 ? smoothstep(SDF_HALF_XZ - 1.5, SDF_HALF_XZ - 9.0, Math.max(Math.abs(wx), Math.abs(wz))) : 0.0;
         // At the foot of a cliff the beach fills the hollows between beds.
         const beach = h < 12.0 ? this.beachCover(wx, wz) : 0.0;
+        const level = beach > 0.0 ? this.land!.shoreLevel(wx, wz) : 0.0;
+        const loose = beach > 0.0 ? this.land!.beach(wx, wz) : 0.0;
         // Bed coordinates of the slope point behind the voxel at global height index `gy`.
         const read = (gy: number, out: { q: number; u: number; v: number }): void => {
           const wy = SDF_MIN_Y + gy * voxelSize;
@@ -2199,7 +2237,12 @@ export class KarstSDFWorld {
             read(gy, bed);
           }
           let relief = bedRelief(bed.q, bed.u, bed.v, fine) * mask * smoothstep(6.5, 4.0, ad);
-          if (relief < 0.0 && beach > 0.0) relief *= 1.0 - beach * smoothstep(7.0, 2.0, SDF_MIN_Y + gy * voxelSize);
+          if (beach > 0.0) {
+            const y = SDF_MIN_Y + gy * voxelSize;
+            if (relief < 0.0) relief *= 1.0 - beach * smoothstep(level + 2.2, level + 0.4, y);
+            // Loose stones keep their slope, whatever rock is built over them.
+            else if (loose > 0.0) relief *= 1.0 - loose * smoothstep(3.5, 1.2, y - h);
+          }
           sdfGrid[off + sy] = d - relief;
         }
       }

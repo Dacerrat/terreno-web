@@ -1,41 +1,21 @@
 import {
-  BufferAttribute,
   type BufferGeometry,
-  Euler,
   Group,
   InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
   Quaternion,
-  type Texture,
   Vector3,
 } from 'three';
 import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
-import {
-  attribute,
-  cameraPosition,
-  clamp,
-  distance,
-  dot,
-  float,
-  mix,
-  normalMap,
-  positionLocal,
-  positionWorld,
-  smoothstep,
-  texture,
-  uv,
-  varying,
-  vec2,
-  vec3,
-} from 'three/tsl';
-import type Node from 'three/src/nodes/core/Node.js';
-import { MeshStandardNodeMaterial } from 'three/webgpu';
+import type { MeshStandardNodeMaterial } from 'three/webgpu';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
-import { applyIntertidalZone } from '../terrain/cliffGeology.js';
 import { PEBBLE_REACH, shingleBank, STONE_REACH, valueNoiseAt } from '../terrain/landCover.js';
 import { ROCK_DETAIL_LAYER } from './CliffRocksGPU.js';
+import { Driftline } from './Driftline.js';
+import { FallenBlocks } from './FallenBlocks.js';
 import type { RockAssetKey, RockAssetMap } from './rockAssets.js';
+import { FLAT, random, type StoneLook, stoneMaterial, wearRound } from './stoneMaterial.js';
 
 const CELL = 8; // metres
 const DETAIL_REACH = 9;
@@ -48,7 +28,6 @@ const SHAPES: { key: RockAssetKey; turn: [number, number, number]; round: number
   { key: 'cliffBlockB', turn: [0.9, 0, 2.3], round: 0.6, light: 0.122 },
   { key: 'talusRock', turn: [2.2, 0.8, 0.1], round: 0.3, light: 0.137 },
 ];
-const FLAT = 0.62; // height over width
 
 /** Grey quartzite, dark slate, warm sandstone, rust and a little white quartz. */
 const TONES: [share: number, r: number, g: number, b: number][] = [
@@ -72,13 +51,6 @@ interface StoneCell {
   pebbles: StoneSet | null;
 }
 
-interface Shared {
-  uTime: Node<'float'>;
-  uWindSpeed: Node<'float'>;
-  uWindDir: Node<'vec2'>;
-  foamTex: Texture;
-}
-
 const emptySet = (): StoneSet => ({ matrix: SHAPES.map(() => []), colour: SHAPES.map(() => []), stone: SHAPES.map(() => []) });
 
 /**
@@ -88,6 +60,9 @@ const emptySet = (): StoneSet => ({ matrix: SHAPES.map(() => []), colour: SHAPES
  */
 export class BeachStones {
   public readonly group = new Group();
+  private readonly stones = new Group();
+  private readonly blocks: FallenBlocks;
+  private readonly driftline = new Driftline();
   private readonly cells = new Map<string, StoneCell>();
   private near: InstancedMesh[] = [];
   private far: InstancedMesh[] = [];
@@ -96,15 +71,19 @@ export class BeachStones {
   private shownKey = '';
   private stale = true;
 
-  constructor(assets: RockAssetMap, shared: Shared) {
+  constructor(assets: RockAssetMap, look: StoneLook) {
     this.group.name = 'BeachStones';
     this.group.visible = false;
-    void this.build(assets, shared);
+    this.blocks = new FallenBlocks(assets, look);
+    this.group.add(this.stones, this.blocks.group, this.driftline.group);
+    void this.build(assets, look);
   }
 
   /** `world` when it stands in a real place, null on the island (whose beaches are sand). */
   public setWorld(world: KarstSDFWorld | null): void {
     this.world = world;
+    this.blocks.setWorld(world);
+    this.driftline.setWorld(world);
     this.invalidate();
   }
 
@@ -112,13 +91,15 @@ export class BeachStones {
   public invalidate(): void {
     this.cells.clear();
     this.stale = true;
+    this.blocks.invalidate();
+    this.driftline.invalidate();
   }
 
-  private async build(assets: RockAssetMap, shared: Shared): Promise<void> {
+  private async build(assets: RockAssetMap, look: StoneLook): Promise<void> {
     const modifier = new SimplifyModifier();
     for (const shape of SHAPES) {
       const asset = assets[shape.key];
-      const material = stoneMaterial(asset.albedoMap, asset.normalMap, shape.light, shared);
+      const material = stoneMaterial(asset.albedoMap, asset.normalMap, shape.light, look, 'pebble');
       const worn = wearRound(asset.geometry, shape.turn, shape.round);
       const count = worn.getAttribute('position').count;
       const reduced = async (keep: number): Promise<BufferGeometry> => modifier.modify(worn, Math.floor(count * (1 - keep)));
@@ -139,14 +120,18 @@ export class BeachStones {
     mesh.receiveShadow = true;
     mesh.frustumCulled = false; // already gathered around the camera
     mesh.layers.set(ROCK_DETAIL_LAYER);
-    this.group.add(mesh);
+    this.stones.add(mesh);
     return mesh;
   }
 
   /** Once per frame. Cheap unless the camera moved to another cell. */
   public update(camPos: Vector3, enabled: boolean): void {
-    this.group.visible = enabled && this.world !== null && this.small.length === SHAPES.length && camPos.y < STONE_REACH + 6;
+    this.group.visible = enabled && this.world !== null;
     if (!this.group.visible) return;
+    this.blocks.update(camPos);
+    this.driftline.update(camPos);
+    this.stones.visible = this.small.length === SHAPES.length && camPos.y < STONE_REACH + 6;
+    if (!this.stones.visible) return;
     const wanted: { key: string; cx: number; cz: number; d: number }[] = [];
     const span = Math.ceil(STONE_REACH / CELL);
     const ccx = Math.floor(camPos.x / CELL);
@@ -291,77 +276,3 @@ const scale = new Vector3();
 const turn = new Quaternion();
 const yaw = new Quaternion();
 const matrix = new Matrix4();
-
-/** Small repeatable generator (mulberry32): the same stones every time one comes back. */
-function random(seed: number): () => number {
-  let s = seed | 0;
-  return () => {
-    s = (s + 0x6d2b79f5) | 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-/** Turns a scanned rock over, wears its corners down as the sea does and flattens it a little. */
-function wearRound(source: BufferGeometry, angles: [number, number, number], round: number): BufferGeometry {
-  const g = source.clone();
-  g.applyQuaternion(new Quaternion().setFromEuler(new Euler(...angles)));
-  g.computeBoundingBox();
-  const centre = g.boundingBox!.getCenter(new Vector3());
-  g.translate(-centre.x, -centre.y, -centre.z);
-  const pos = g.getAttribute('position') as BufferAttribute;
-  const nor = g.getAttribute('normal') as BufferAttribute;
-  const p = new Vector3();
-  const n = new Vector3();
-  const out = new Vector3();
-  let mean = 0;
-  for (let i = 0; i < pos.count; i++) mean += p.fromBufferAttribute(pos, i).length() / pos.count;
-  for (let i = 0; i < pos.count; i++) {
-    p.fromBufferAttribute(pos, i).divideScalar(mean);
-    n.fromBufferAttribute(nor, i);
-    out.copy(p).normalize();
-    p.lerp(out, round);
-    n.lerp(out, round * 0.85);
-    pos.setXYZ(i, p.x, p.y * FLAT, p.z);
-    n.set(n.x, n.y / FLAT, n.z).normalize();
-    nor.setXYZ(i, n.x, n.y, n.z);
-  }
-  return g;
-}
-
-function stoneMaterial(albedo: Texture, normals: Texture, light: number, shared: Shared): MeshStandardNodeMaterial {
-  const m = new MeshStandardNodeMaterial({ fog: true });
-  const stone = attribute('aStone', 'vec4') as unknown as Node<'vec4'>;
-  // They grow out of the painted ground instead of popping up.
-  const here = distance(cameraPosition, stone.xyz);
-  const reach = mix(float(PEBBLE_REACH), float(STONE_REACH), smoothstep(0.135, 0.145, stone.w));
-  m.positionNode = mix(stone.xyz, positionLocal, smoothstep(reach, reach.mul(0.8), here));
-
-  // The photograph gives the grain and the veins; each stone its own colour (the instance's, multiplied by three).
-  const scan = texture(albedo, uv()).xyz;
-  const grain = clamp(dot(scan, vec3(0.299, 0.587, 0.114)).div(light), 0.3, 2.1);
-  const chroma = mix(vec3(1.0), scan.div(dot(scan, vec3(0.333))).clamp(0.6, 1.5), 0.22);
-  const vStone = varying(stone, 'vStone');
-  const fromBase = clamp(positionWorld.y.sub(vStone.y).div(vStone.w.mul(0.6)).add(0.5), 0.0, 1.0);
-  const tidal = applyIntertidalZone(
-    chroma.mul(grain),
-    float(0.86),
-    mix(float(0.35), float(1.0), smoothstep(0.0, 0.6, fromBase)),
-    positionWorld,
-    float(1.0),
-    float(1.0),
-    shared.uTime,
-    shared.uWindSpeed,
-    vec2(0.0, 1.0),
-    shared.uWindDir,
-    shared.foamTex,
-  );
-  m.colorNode = tidal.albedo;
-  // Worn stone stays dull even when wet: a mirror would give the shape away.
-  m.roughnessNode = clamp(tidal.roughness, 0.32, 0.95);
-  m.metalnessNode = float(0.0);
-  m.aoNode = tidal.ao;
-  m.normalNode = normalMap(texture(normals, uv()), vec2(0.9, 0.9));
-  return m;
-}

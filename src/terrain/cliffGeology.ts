@@ -497,8 +497,10 @@ export function evaluateCliffGeology(
  * slope (cosine) to the one the planting rules were written for. Same numbers in ProceduralGrass.
  */
 export const plantSlope = (ny: Node<'float'>): Node<'float'> => clamp(ny.mul(0.72).add(0.33), 0.0, 1.0);
-/** Metres the salt line (no plants below) comes down on real maps, whose coves are sheltered. */
+/** Metres the salt line (no plants below) comes down on real maps, whose coves are sheltered... */
 export const REAL_SALT_DROP = 3.5;
+/** ...and goes up again where the waves of a storm reach (see `RealLand.spray`). */
+export const SPRAY_SALT = 8;
 
 export interface CoastalSurfaceBlend {
   grassAlbedo: Node<'vec3'>;
@@ -531,7 +533,7 @@ export function evaluateCoastalSurfaceBlend(
   sdfAO?: Node<'float'>,
   /** Slope as the plants see it, when it differs from the real one (see `plantSlope`). */
   grassNormalY?: Node<'float'>,
-  saltDrop = 0,
+  saltDrop?: Node<'float'>,
 ): CoastalSurfaceBlend {
   const grassNy = grassNormalY ?? surfaceNormalY;
   const curv = curvature ?? float(0.0);
@@ -620,7 +622,7 @@ export function evaluateCoastalSurfaceBlend(
     .add(clumpTuft.sub(0.5).mul(0.16))
     .add(microTuft.sub(0.5).mul(0.12));
   const raggedEdge = clumpMid.sub(0.5).mul(0.16).add(hiFreqBreak);
-  const highElevation = smoothstep(7.5 - saltDrop, 13.5 - saltDrop, wPos.y);
+  const highElevation = smoothstep(7.5, 13.5, saltDrop ? wPos.y.add(saltDrop) : wPos.y);
 
   // Slightly more natural Asturian hillside coverage (grass hugs moderate ~35° slopes while steep walls stay 100% stone!)
   const strictSlopeGate = smoothstep(0.72, 0.85, grassNy.add(hiFreqBreak.mul(0.32)));
@@ -758,6 +760,8 @@ export function applyIntertidalZone(
   foamTex?: Texture,
   /** Arrival of real waves at this beach (see CoastalWaves): vec2(phase in waves, energy). */
   swashClock?: Node<'vec2'>,
+  /** Share of the lichens to paint: real maps have their own (see `seaWorn` in layeredRock.ts). */
+  lichens = 1,
 ): IntertidalResult {
   const nY = surfaceNormalY ?? float(1.0);
   const tNow = uTime ?? float(0.0);
@@ -991,11 +995,9 @@ export function applyIntertidalZone(
   // Subtle Atlantic shallow-water tint across the continuous thin swash water sheet
   const swashWaterTint = mix(vec3(1.0, 1.0, 1.0), vec3(0.94, 0.95, 0.9), inSwashSheet);
 
-  const lichenRock = mix(
-    mix(baseAlbedo, baseAlbedo.mul(vec3(1.25, 1.24, 1.18)).add(0.035), greyLichen),
-    lichenOrange,
-    orangeLichen.mul(0.6),
-  );
+  const lichenRock = lichens
+    ? mix(mix(baseAlbedo, baseAlbedo.mul(vec3(1.25, 1.24, 1.18)).add(0.035), greyLichen), lichenOrange, orangeLichen.mul(0.6))
+    : baseAlbedo;
   const stainedRockBase = mix(lichenRock, stainHue, ochreBandMask.mul(0.68));
   const dampAlbedo = stainedRockBase.mul(rockDampMul).mul(sandMoistureDarken).mul(swashWaterTint);
   const rockAndSandAlbedo = mix(dampAlbedo, tidalBelt, tidalBlack.mul(0.92));

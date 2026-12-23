@@ -1,4 +1,4 @@
-import { floor, fract, min, mix, smoothstep, step, vec2, vec3 } from 'three/tsl';
+import { floor, fract, max, min, mix, smoothstep, step, vec2, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { hash21, valueNoise2D } from './cliffGeology.js';
 
@@ -236,4 +236,31 @@ export function shingleBankNode(wPos: Node<'vec3'>): Node<'float'> {
   const patches = valueNoise2D(wPos.xz.mul(0.06).add(vec2(3.3, 8.7))).sub(0.5);
   const streaks = valueNoise2D(wPos.xz.mul(vec2(0.31, 0.27)).add(vec2(12.4, 0.9))).sub(0.5);
   return smoothstep(0.2, 2.6, wPos.y.add(patches.mul(2.6)).add(streaks.mul(0.9)));
+}
+
+/**
+ * 0-1: seaweed the sea left on the beach, in a fresh line where the last tide turned and remains of a storm higher up.
+ * Both bend, thicken into heaps and break off. Twins: the ribbons are laid on the CPU, and painted on the GPU from afar.
+ */
+export function wrackLine(x: number, y: number, z: number): number {
+  const h = y + (noise(x * 0.09 + 6.2, z * 0.09 + 1.8) - 0.5) * 1.1 + (noise(x * 0.47 + 2.6, z * 0.47 + 9.3) - 0.5) * 0.42;
+  const heaps = noise(x * 0.16 + 14.8, z * 0.16 + 6.6) * 0.62 + noise(x * 0.93 + 3.1, z * 0.93 + 17.7) * 0.38;
+  const wide = 0.04 + 0.24 * ramp(0.36, 0.72, heaps);
+  const fresh = ramp(wide, wide * 0.35, Math.abs(h - 1.75)) * ramp(0.34, 0.46, heaps);
+  const old = ramp(wide * 0.8, wide * 0.2, Math.abs(h - 2.95)) * ramp(0.47, 0.6, heaps) * 0.7;
+  return Math.max(fresh, old);
+}
+
+export function wrackLineNode(wPos: Node<'vec3'>): Node<'float'> {
+  const xz = wPos.xz;
+  const h = wPos.y
+    .add(valueNoise2D(xz.mul(0.09).add(vec2(6.2, 1.8))).sub(0.5).mul(1.1))
+    .add(valueNoise2D(xz.mul(0.47).add(vec2(2.6, 9.3))).sub(0.5).mul(0.42));
+  const heaps = valueNoise2D(xz.mul(0.16).add(vec2(14.8, 6.6)))
+    .mul(0.62)
+    .add(valueNoise2D(xz.mul(0.93).add(vec2(3.1, 17.7))).mul(0.38));
+  const wide = smoothstep(0.36, 0.72, heaps).mul(0.24).add(0.04);
+  const fresh = smoothstep(wide, wide.mul(0.35), h.sub(1.75).abs()).mul(smoothstep(0.34, 0.46, heaps));
+  const old = smoothstep(wide.mul(0.8), wide.mul(0.2), h.sub(2.95).abs()).mul(smoothstep(0.47, 0.6, heaps)).mul(0.7);
+  return max(fresh, old);
 }

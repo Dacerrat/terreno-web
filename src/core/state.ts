@@ -188,13 +188,13 @@ export const ATMOSPHERE_PRESETS: Record<PresetName, AtmospherePresetValues> = {
     sunAzimuth: 308,
     haze: 0.95,
     ozone: 1.35,
-    cloudCoverage: 0.48,
+    cloudCoverage: 0.46,
     cloudWindSpeed: 0.9,
-    cirrusCoverage: 0.45,
+    cirrusCoverage: 0.5,
     cirrusDensity: 0.65,
     windSpeed: 0.8,
     fov: 45,
-    exposure: 1.12,
+    exposure: 1.24,
   },
   'Nublado Costero': {
     sunElevation: 32,
@@ -207,7 +207,7 @@ export const ATMOSPHERE_PRESETS: Record<PresetName, AtmospherePresetValues> = {
     cirrusDensity: 0.75,
     windSpeed: 1.25,
     fov: 48,
-    exposure: 1.14,
+    exposure: 1.2,
   },
   Crepúsculo: {
     sunElevation: 1.2,
@@ -220,7 +220,7 @@ export const ATMOSPHERE_PRESETS: Record<PresetName, AtmospherePresetValues> = {
     cirrusDensity: 0.7,
     windSpeed: 0.55,
     fov: 45,
-    exposure: 1.18,
+    exposure: 1.3,
   },
 };
 

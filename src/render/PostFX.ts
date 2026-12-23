@@ -185,7 +185,7 @@ export class PostFX {
 
     // Subtle boost when entering dark sea caves / under arches (max +1.05 EV clamped so caves stay moody!)
     const caveDarkness = 1.0 - skyOpen;
-    const sunElevBoost = sunDir.y < 0.18 ? (0.18 - Math.max(sunDir.y, 0.0)) * 0.75 : 0.0;
+    const sunElevBoost = Math.max(0.0, 0.35 - Math.max(sunDir.y, 0.0)) * 1.5;
     const targetMul = 1.0 + (caveDarkness * 1.15 + sunElevBoost) * s.autoExposureStrength;
     const clampedTarget = Math.max(0.88, Math.min(2.1, targetMul));
 

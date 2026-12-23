@@ -1,7 +1,9 @@
 import {
   abs,
+  asin,
   cameraPosition,
   clamp,
+  degrees,
   dot,
   exp,
   float,
@@ -20,17 +22,22 @@ import {
   vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
+import type { WebGPURenderer } from 'three/webgpu';
 import type { AtmosphereUniforms } from './atmosphereParams.js';
+import { CloudMap } from './CloudMap.js';
 import {
   CLOUD_EARTH_RADIUS_KM,
   createVolumetricClouds,
+  overcastAt,
   type VolumetricCloudsNodes,
 } from './VolumetricClouds.js';
 
 export interface SkyShaderNodes {
   clouds: VolumetricCloudsNodes;
+  cloudMap: CloudMap;
+  /** Once per frame. `key` changes when someone picks another weather. */
+  updateClouds: (renderer: WebGPURenderer, time: number, key: string) => void;
   computeAtmosphereScattering: (rayDir: Node<'vec3'>) => Node<'vec3'>;
-  computeCirrusLayer: (rayDir: Node<'vec3'>) => Node<'vec4'>;
   computeSkyRadiance: (
     rayDir: Node<'vec3'>,
     includeSun?: boolean,
@@ -58,6 +65,7 @@ const henyeyGreenstein = Fn(([cosTheta, g]: [Node<'float'>, Node<'float'>]) => {
 
 export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
   const { uSunDir, uHaze, uOzone, uCloudCoverage, uSeaMist, uSeaMistHeight } = uniforms;
+  const overcast = overcastAt(uCloudCoverage);
 
   // Physical Earth + Atmosphere constants in kilometers (exact IEEE f32 arithmetic)
   const R_EARTH = CLOUD_EARTH_RADIUS_KM;
@@ -75,13 +83,9 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
    * Computes solar optical transmittance at altitude `altKm` and local sun cosine `sunMu`.
    */
   const computeLightTransmittance = Fn(([altKm, sunMu]: [Node<'float'>, Node<'float'>]) => {
-    const clampedMu = max(sunMu, -0.1);
-    const effMu = max(clampedMu.add(0.062), 0.022);
-    const airmass = clamp(
-      float(1.0).div(effMu.add(float(0.015).mul(pow(max(effMu.add(0.085), 0.03), -1.253)))),
-      0.5,
-      36.0,
-    );
+    // Kasten and Young (1989): 1 air mass overhead, 6.5 with the sun at 8.5 degrees, 38 on the horizon.
+    const elevation = degrees(asin(clamp(sunMu, -0.02, 1.0)));
+    const airmass = float(1.0).div(max(sunMu, 0.0).add(float(0.50572).mul(pow(elevation.add(6.07995), -1.6364))));
 
     const dR = exp(altKm.negate().div(H_RAYLEIGH)).mul(H_RAYLEIGH);
     const dM = exp(altKm.negate().div(H_MIE)).mul(H_MIE);
@@ -98,6 +102,25 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     const shadowFade = smoothstep(-0.08, 0.02, sunMu);
     return exp(tau.negate()).mul(shadowFade);
   });
+
+  /** 0-1: how much of the sky, on the sun's side (1) or across from it (0), a direction belongs to. */
+  const towardsSun = (rd: Node<'vec3'>): Node<'float'> =>
+    dot(rd.xz.div(max(length(rd.xz), 0.001)), uSunDir.xz.div(max(length(uSunDir.xz), 0.001))).mul(0.5).add(0.5);
+
+  /** Light the haze over the sea adds near the horizon: blue by day, amber around a low sun and pink across from it. */
+  const horizonTint = (rd: Node<'vec3'>, dayClear: Node<'float'>): Node<'vec3'> => {
+    const towards = towardsSun(rd);
+    const low = mix(vec3(0.3, 0.24, 0.3), vec3(0.95, 0.5, 0.2), towards.mul(towards));
+    return mix(low, vec3(0.18, 0.44, 0.72), dayClear);
+  };
+
+  /** What eight steps of single scattering miss while the sun goes down: the whole lower sky turns to gold. */
+  const goldenHour = (rd: Node<'vec3'>): Node<'vec3'> => {
+    const low = smoothstep(0.34, 0.1, uSunDir.y).mul(smoothstep(-0.12, 0.03, uSunDir.y));
+    const towards = towardsSun(rd);
+    const near = pow(clamp(rd.y.oneMinus(), 0.0, 1.0), 3.2).mul(towards.mul(towards).mul(0.72).add(0.28));
+    return mix(vec3(1.0), mix(vec3(1.06, 0.9, 0.86), vec3(1.16, 0.8, 0.42), towards), near.mul(low));
+  };
 
   /**
    * 8-step physical atmospheric scattering (Rayleigh + Ozone + dual-lobe Mie HG + multi-scattering):
@@ -169,7 +192,7 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     // Crisp cool Atlantic marine horizon (ZERO warm beige/cream washout -> fresh pale cyan #b8d4e3!)
     const horizonGlow = pow(clamp(float(1.0).sub(rd.y), 0.0, 1.0), 7.5);
     const dayClear = smoothstep(0.04, 0.34, uSunDir.y);
-    const marineHorizonLift = mix(vec3(0.14, 0.17, 0.24), vec3(0.18, 0.44, 0.72), dayClear)
+    const marineHorizonLift = horizonTint(rd, dayClear)
       .mul(horizonGlow)
       .mul(float(0.28).add(uHaze.mul(0.14)))
       .mul(sunDay);
@@ -184,7 +207,7 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
 
     // Fresh clean Cantabrian sky blue gradient (cool pale cyan horizon -> crisp azure zenith)
     const upperZenith = smoothstep(0.04, 0.58, rd.y).mul(dayClear);
-    return skyColor.mul(mix(vec3(0.92, 0.98, 1.04), vec3(0.64, 0.85, 1.18), upperZenith));
+    return skyColor.mul(mix(vec3(0.92, 0.98, 1.04), vec3(0.64, 0.85, 1.18), upperZenith)).mul(goldenHour(rd));
   });
 
   /**
@@ -208,22 +231,23 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     const rayTerm = betaRayleigh.mul(phaseR).mul(16.0).mul(sunTrans);
     const mieTerm = betaM.mul(phaseM).mul(8.2).mul(sunTrans);
     const msTerm = msTint.mul(float(0.024).add(uHaze.mul(0.005))).mul(17.0);
-    const marineHorizonLift = mix(vec3(0.14, 0.16, 0.22), vec3(0.24, 0.45, 0.74), dayClear)
+    const marineHorizonLift = horizonTint(rd, dayClear)
       .mul(float(0.36).add(uHaze.mul(0.24)))
       .mul(sunDay);
 
-    const overcastHorizon = mix(vec3(0.1, 0.13, 0.18), vec3(0.4, 0.48, 0.58), sunDay);
+    const overcastHorizon = mix(vec3(0.04, 0.05, 0.06), vec3(0.33, 0.365, 0.4), sunDay);
     const clearHorizon = rayTerm.add(mieTerm).add(msTerm).mul(SUN_INTENSITY).add(marineHorizonLift);
-    return mix(clearHorizon, overcastHorizon, smoothstep(0.68, 1.0, uCloudCoverage).mul(0.45));
+    return mix(clearHorizon.mul(goldenHour(rd)), overcastHorizon, overcast);
   });
 
-  // Dedicated Nubis-style Volumetric Clouds module (Base 64^3 + Detail 32^3 + Weather 512^2)
-  const clouds = createVolumetricClouds(uniforms, computeLightTransmittance, computeFastHorizonColor);
+  const clouds = createVolumetricClouds(uniforms, computeLightTransmittance);
+  const cloudMap = new CloudMap(clouds.computeClouds, clouds.wind);
 
   const computeBaseSkyWithSun = Fn(
     ([rd, includeSunFlag, sunPeakEnergy]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
       const upperDir = normalize(vec3(rd.x, max(rd.y, 0.006), rd.z));
-      const sky = computeAtmosphereScattering(upperDir).toVar();
+      // Behind a closed deck there is no blue to show through.
+      const sky = mix(computeAtmosphereScattering(upperDir), computeFastHorizonColor(upperDir), overcast).toVar();
 
       // True 0.53° angular-radius solar disk seamlessly melted into physical Mie aureole (ZERO sticker ring!)
       const cosSun = dot(rd, uSunDir);
@@ -231,7 +255,7 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       const sunTrans = computeLightTransmittance(float(0.05), uSunDir.y);
       const horizonMask = smoothstep(-0.006, 0.012, rd.y);
       const sunDisc = sunTrans
-        .mul(sunCore.mul(sunPeakEnergy))
+        .mul(sunCore.mul(sunPeakEnergy).mul(overcast.oneMinus()))
         .mul(horizonMask)
         .mul(includeSunFlag);
 
@@ -241,7 +265,7 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
   );
 
   /**
-   * Full physical sky + 1-tap high cirrus + adaptive Nubis 3D volumetric clouds
+   * Full physical sky + the clouds of `CloudMap`
    * (used by SkyDome and reflected automatically by HorizonWater's planar reflector()!).
    */
   const computeSkyRadianceFull = Fn(
@@ -250,11 +274,8 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       const upperDir = normalize(vec3(rd.x, max(rd.y, 0.006), rd.z));
       const sky = computeBaseSkyWithSun(rd, includeSunFlag, sunPeakEnergy);
 
-      const cirrus = clouds.computeCirrusLayer(upperDir);
-      const skyWithCirrus = mix(sky, vec3(cirrus.x, cirrus.y, cirrus.z), cirrus.w);
-
-      const volCloud = clouds.computeVolumetricClouds(upperDir);
-      const withClouds = skyWithCirrus.mul(volCloud.w).add(vec3(volCloud.x, volCloud.y, volCloud.z));
+      const seen = cloudMap.sample(upperDir);
+      const withClouds = sky.mul(seen.w).add(seen.xyz);
 
       const sunDay = smoothstep(-0.08, 0.35, uSunDir.y);
       const abyssOcean = mix(vec3(0.005, 0.014, 0.026), vec3(0.016, 0.044, 0.072), sunDay);
@@ -297,10 +318,8 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     const rd = normalize(rayDir);
     const upperDir = normalize(vec3(rd.x, max(rd.y, 0.006), rd.z));
     const sky = computeBaseSkyWithSun(rd, float(1.0), float(4.0));
-    const cirrus = clouds.computeCirrusLayer(upperDir);
-    const withCirrus = mix(sky, vec3(cirrus.x, cirrus.y, cirrus.z), cirrus.w);
-    const fastCloud = clouds.computeFastCloudReflection(upperDir);
-    const withClouds = mix(withCirrus, vec3(fastCloud.x, fastCloud.y, fastCloud.z), fastCloud.w);
+    const seen = cloudMap.sample(upperDir);
+    const withClouds = sky.mul(seen.w).add(seen.xyz);
 
     const sunDay = smoothstep(-0.08, 0.35, uSunDir.y);
     const abyssOcean = mix(vec3(0.005, 0.014, 0.026), vec3(0.018, 0.05, 0.082), sunDay);
@@ -366,7 +385,11 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     // Crisp Atlantic horizon: minimal Mie washout so distant sea cuts a sharp blue line against pale cyan sky!
     const tauR = betaRayleigh.mul(effDistKm.mul(1.8).mul(rhoR));
     const tauM = vec3(betaMieBase.mul(uHaze)).mul(effDistKm.mul(2.4).mul(rhoM));
-    const tauTotal = tauR.add(tauM.mul(1.05));
+    // Salt and damp in the air set each headland apart from the one behind. The sea keeps its deep blue: it gets a third.
+    const damp = exp(hAvg.div(-140.0)).mul(0.65).add(0.35);
+    const land = smoothstep(1.0, 9.0, wPos.y).mul(0.7).add(0.3);
+    const tauDamp = uHaze.mul(0.2).mul(damp).mul(land).mul(effDistKm);
+    const tauTotal = tauR.add(tauM.mul(1.05)).add(tauDamp);
 
     const farFade = smoothstep(16000.0, 26000.0, dist);
     const transmittance = exp(tauTotal.negate()).mul(float(1.0).sub(farFade));
@@ -429,8 +452,12 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
   return {
     applySeaMistToSky,
     clouds,
+    cloudMap,
+    updateClouds: (renderer, time, key) => {
+      cloudMap.update(renderer, time, key, uSunDir.value.y);
+      clouds.updateShade(renderer, key);
+    },
     computeAtmosphereScattering,
-    computeCirrusLayer: clouds.computeCirrusLayer,
     computeSkyRadiance,
     computeSkyRadianceForIBL,
     computeCloudShadow: clouds.computeCloudShadow,

@@ -35,6 +35,10 @@ export function createAtmosphereUniforms(initialState: AtmosphereState) {
 
 export type AtmosphereUniforms = ReturnType<typeof createAtmosphereUniforms>;
 
+/** Changes when someone picks another weather, not with the slow turn of the sun (see `CloudMap.update`). */
+export const weatherKey = (s: AtmosphereState): string =>
+  [s.preset, s.haze, s.ozone, s.cloudCoverage, s.cloudWindSpeed, s.cirrusCoverage, s.cirrusDensity].join();
+
 const _tmpSunDir = new Vector3();
 
 export function syncAtmosphereUniforms(
@@ -57,15 +61,16 @@ export function syncAtmosphereUniforms(
   uniforms.uTime.value = elapsedTime;
 }
 
-/**
- * Smooth Kasten-Young style airmass approximation for grazing angles.
- * Avoids singularities near or slightly below the horizon.
- */
-function computeAirmass(sunDirY: number, scaleFactor = 1.0): number {
-  const clampedY = Math.max(sunDirY, -0.04);
-  const effectiveY = Math.max(clampedY + 0.045, 0.012);
-  const denom = effectiveY + 0.15 * Math.pow(effectiveY + 0.068, -1.253) * 0.08;
-  return Math.min(40.0, (1.0 / Math.max(denom, 0.025)) * scaleFactor);
+/** Air masses the sun's light crosses (Kasten and Young, 1989), as `computeLightTransmittance` in skyShader.ts. */
+function computeAirmass(sunDirY: number): number {
+  const elevation = (Math.asin(Math.min(1, Math.max(-0.02, sunDirY))) * 180) / Math.PI;
+  return 1 / (Math.max(sunDirY, 0) + 0.50572 * Math.pow(elevation + 6.07995, -1.6364));
+}
+
+/** 0-1: from scattered clouds to a closed grey sky. Twin of `overcastAt` in VolumetricClouds.ts. */
+export function overcastFor(coverage: number): number {
+  const t = Math.min(1, Math.max(0, (coverage - 0.66) / 0.18));
+  return t * t * (3 - 2 * t);
 }
 
 /**
@@ -78,9 +83,10 @@ export function computeSunTransmittanceCPU(
   target: Color = new Color(),
 ): Color {
   const horizonFade = Math.min(1.0, Math.max(0.0, (sunDirY + 0.035) / 0.08));
-  const airmassR = computeAirmass(sunDirY, ATMO_CONSTANTS.hRayleigh);
-  const airmassM = computeAirmass(sunDirY, ATMO_CONSTANTS.hMie * 1.15);
-  const airmassO = computeAirmass(sunDirY, 15000);
+  const airmass = computeAirmass(sunDirY);
+  const airmassR = airmass * ATMO_CONSTANTS.hRayleigh;
+  const airmassM = airmass * ATMO_CONSTANTS.hMie * 1.15;
+  const airmassO = airmass * 15000;
 
   const [bRr, bRg, bRb] = ATMO_CONSTANTS.betaRayleigh;
   const bM = ATMO_CONSTANTS.betaMieBase * haze;

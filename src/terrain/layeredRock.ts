@@ -15,6 +15,7 @@ import {
   max,
   min,
   mix,
+  pow,
   sin,
   smoothstep,
   step,
@@ -24,14 +25,16 @@ import {
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
+import { SPRAY_TOP } from '../sdf/realMap.js';
 import { BED_NORMAL, BED_THICKNESS } from '../sdf/rockBeds.js';
-import { hash21, valueNoise2D } from './cliffGeology.js';
+import { hash21, valueNoise2D, valueNoise3D } from './cliffGeology.js';
 import {
   fieldColour,
   fieldNode,
   PEBBLE_REACH,
   PLANTED_BELT,
   shingleBankNode,
+  wrackLineNode,
   STONE_REACH,
   tussockNode,
   grassPatches,
@@ -166,14 +169,14 @@ function strataDetail(o: {
   return { tilt, tone: mix(float(0.96), tone, seen), sun: float(1.0).sub(shaded.mul(seen).mul(0.88 * o.ink)) };
 }
 
-/** Layered rock, colour and fine relief. The layers are of about a metre and, close up, of a hand's width. */
+/** Layered rock, colour and fine relief. The layers are of about a metre and, close up, of a hand's width and a finger's. */
 export function layeredRock(o: {
   /** 0-1: how much of the pixel is rock. */
   shown: Node<'float'>;
   normal: Node<'vec3'>;
   sunDir: Node<'vec3'>;
-  /** Also draw the thinnest layers (lost beyond 120 m). */
-  close: boolean;
+  /** Also draw what is lost beyond 120 m: the thinnest layers and, from this scan of cracked rock, the grain. */
+  close: Texture | null;
   look: RockLook;
 }): { albedo: Node<'vec3'>; tilt: Node<'vec3'>; sun: Node<'float'> } {
   const { sunDir, look } = o;
@@ -187,25 +190,60 @@ export function layeredRock(o: {
         detail: look.detail.toVar(),
         strata: look.strata.toVar(),
         wall: look.wall.toVar(),
+        spray: look.spray.toVar(),
         camDist: look.camDist.toVar(),
         detailWeight: look.detailWeight.toVar(),
         sunCrevice: look.sunCrevice.toVar(),
       },
+      dx: dFdx(look.wPos).toVar(),
+      dy: dFdy(look.wPos).toVar(),
     }),
     (ready) => {
       const { strata, camDist, wall } = ready.look;
       const at = { strata, normal: ready.normal, sunDir, camDist };
       const thick = strataDetail({ ...at, perBed: 5.5, step: 0.42, ink: 1 });
-      const thin = o.close ? strataDetail({ ...at, perBed: 21, step: 0.08, ink: 0.45 }) : null;
-      const tone = thin ? thick.tone.mul(thin.tone) : thick.tone;
-      return [
-        layeredRockAlbedo(ready.look).mul(mix(float(1.0), tone, wall)),
-        (thin ? thick.tilt.add(thin.tilt) : thick.tilt).mul(wall),
-        vec3(mix(float(1.0), thin ? thick.sun.mul(thin.sun) : thick.sun, wall)),
-      ];
+      const tone = thick.tone.toVar();
+      const tilt = thick.tilt.toVar();
+      const sunlit = thick.sun.toVar();
+      const add = (layers: StrataDetail): void => {
+        tone.mulAssign(layers.tone);
+        tilt.addAssign(layers.tilt);
+        sunlit.mulAssign(layers.sun);
+      };
+      const grain = float(1.0).toVar();
+      if (o.close) {
+        const scan = o.close;
+        If(camDist.lessThan(118.0), () => add(strataDetail({ ...at, perBed: 21, step: 0.08, ink: 0.45 })));
+        If(camDist.lessThan(24.0), () => {
+          add(strataDetail({ ...at, perBed: 77, step: 0.022, ink: 0.5 }));
+          grain.assign(rockGrain(scan, ready.look.wPos, ready.normal, ready.dx, ready.dy, camDist));
+          // At arm's length the grain of the stone itself is what one sees.
+          tone.assign(mix(float(1.0), tone, smoothstep(2.5, 14.0, camDist).mul(0.5).add(0.5)));
+        });
+      }
+      const albedo = layeredRockAlbedo(ready.look).mul(mix(float(1.0), tone, wall)).mul(grain);
+      return [albedo, tilt.mul(wall), vec3(mix(float(1.0), sunlit, wall))];
     },
   );
   return { albedo, tilt, sun: sun.x };
+}
+
+/** The same scan shrunk to 80 cm, seen on the side the surface faces most: what a hand would feel. About 1 on average. */
+function rockGrain(
+  scan: Texture,
+  p: Node<'vec3'>,
+  normal: Node<'vec3'>,
+  dx: Node<'vec3'>,
+  dy: Node<'vec3'>,
+  camDist: Node<'float'>,
+): Node<'float'> {
+  const n = normal.abs();
+  const byX = step(max(n.y, n.z), n.x);
+  const byY = step(n.z, n.y).mul(byX.oneMinus());
+  const flat = (v: Node<'vec3'>): Node<'vec2'> => mix(mix(v.xy, v.xz, byY), v.zy, byX).div(0.8);
+  const read = texture(scan, flat(p).add(vec2(byX, byY).mul(0.37))).grad(flat(dx), flat(dy)).xyz;
+  const light = clamp(dot(read, vec3(0.299, 0.587, 0.114)).div(0.36), 0.42, 1.5);
+  return mix(float(1.0), light, smoothstep(17.0, 4.0, camDist).mul(0.72));
 }
 
 interface RockLook {
@@ -216,8 +254,10 @@ interface RockLook {
   /** Bed coordinates stored in the mesh (see rockBeds.ts): tones and seams fall exactly on the edges of the slabs. */
   strata: Node<'vec3'>;
   wPos: Node<'vec3'>;
-  /** 1 on walls, 0 on level ground. */
+  /** 1 on walls and swept rock, 0 on level ground inland. */
   wall: Node<'float'>;
+  /** Reach of the sea on bare rock: 1 level with the beach, 0 from SPRAY_TOP above it. */
+  spray: Node<'float'>;
   camDist: Node<'float'>;
   /** 0-1: how much of `detail` to show. */
   detailWeight: Node<'float'>;
@@ -233,8 +273,13 @@ function layeredRockAlbedo(o: RockLook): Node<'vec3'> {
   const r2 = hash11(bed.add(57.3));
   const r3 = hash11(bed.add(113.9));
 
-  const detailLuma = dot(o.detail, vec3(0.299, 0.587, 0.114));
-  let c: Node<'vec3'> = o.face.mul(mix(float(1.0), clamp(detailLuma.div(0.42), 0.35, 1.4), o.detailWeight));
+  const luma = vec3(0.299, 0.587, 0.114);
+  const detailLuma = dot(o.detail, luma);
+  // At arm's length the big scan is a blur two centimetres to the pixel: it gives the tone there, and the other the grain.
+  const near = smoothstep(75.0, 16.0, camDist);
+  const faceLuma = clamp(dot(o.face, luma), 0.02, 1.0);
+  const face = o.face.mul(mix(float(1.0), pow(faceLuma.div(0.36), -0.62), near));
+  let c: Node<'vec3'> = face.mul(mix(float(1.0), clamp(detailLuma.div(0.42), 0.35, 1.4), o.detailWeight));
 
   const patch = valueNoise2D(vec2(wPos.x.mul(0.021).add(wPos.y.mul(0.013)), wPos.z.mul(0.021)).add(vec2(4.2, 9.1)));
   // Hard beds are pale quartzite, weak ones grey slate; iron stains some of them.
@@ -263,7 +308,38 @@ function layeredRockAlbedo(o: RockLook): Node<'vec3'> {
     .mul(smoothstep(4.0, 22.0, wPos.y));
   c = mix(c, c.mul(vec3(0.4, 0.42, 0.44)), stain.mul(0.5));
 
-  return c.mul(mix(float(1.0), o.sunCrevice, 0.4));
+  c = c.mul(mix(float(1.0), o.sunCrevice, mix(float(0.4), float(0.12), near)));
+  const worn = c.toVar();
+  If(o.spray.greaterThan(0.01), () => {
+    worn.assign(seaWorn(worn, o, r3));
+  });
+  return worn;
+}
+
+/**
+ * The foot of a cliff, from the beach up: damp and bare where storms throw the shingle, a dark belt of lichen black as
+ * tar, then the first yellow and grey lichens. Every bed takes it at its own height.
+ */
+function seaWorn(rock: Node<'vec3'>, o: RockLook, own: Node<'float'>): Node<'vec3'> {
+  const { wPos, spray } = o;
+  const along = vec2(wPos.x.add(wPos.z.mul(0.6)), wPos.z.sub(wPos.x.mul(0.4)));
+  const ragged = valueNoise2D(along.mul(0.37).add(vec2(2.1, 5.6)))
+    .mul(0.6)
+    .add(valueNoise2D(along.mul(1.9).add(vec2(8.8, wPos.y.mul(1.3)))).mul(0.4));
+  // Metres above the beach, or above the sea where there is none.
+  const up = spray.oneMinus().mul(SPRAY_TOP).add(ragged.sub(0.5).mul(2.6)).add(own.sub(0.5).mul(1.6));
+  const reached = smoothstep(0.02, 0.2, spray);
+  const damp = smoothstep(1.9, 0.3, up).mul(reached);
+  const tar = smoothstep(0.4, 1.8, up).mul(smoothstep(6.4, 2.9, up)).mul(reached).mul(smoothstep(0.24, 0.5, ragged.mul(0.7).add(own.mul(0.3))));
+  // Crusts the size of a hand, in loose colonies.
+  const crust = valueNoise3D(wPos.mul(6.3)).mul(0.62).add(valueNoise3D(wPos.mul(17.0).add(3.7)).mul(0.38));
+  const yellow = smoothstep(3.0, 4.6, up)
+    .mul(smoothstep(10.0, 6.0, up))
+    .mul(reached)
+    .mul(smoothstep(0.55, 0.64, crust.add(ragged.sub(0.5).mul(0.22))));
+  let c: Node<'vec3'> = rock.mul(mix(vec3(1.0), vec3(0.44, 0.4, 0.35), damp));
+  c = mix(c, c.mul(0.24).add(vec3(0.004, 0.0045, 0.004)), tar.mul(0.86));
+  return mix(c, vec3(0.3, 0.23, 0.07).mul(dot(rock, vec3(0.8))).add(0.03), yellow.mul(0.5));
 }
 
 /** Scrub from the air (scripts/paint-canopy.py): width of the painted patch and height of its tallest bush, metres. */
@@ -472,6 +548,11 @@ function layStones(o: { sand: Node<'vec3'>; grain: Node<'float'>; wPos: Node<'ve
   let albedo: Node<'vec3'> = mix(grit, vec3(0.2, 0.193, 0.182), coarse.mul(0.4).add(0.26))
     .mul(mix(float(0.84), float(1.14), patches))
     .mul(mix(float(0.92), float(1.08), streaks));
+  // Every storm sorts the stones by size and leaves them in steps along the shore.
+  const level = wPos.y.add(patches.sub(0.5).mul(1.3)).add(streaks.sub(0.5).mul(0.5));
+  const steps = valueNoise2D(vec2(level.mul(2.3), wPos.x.add(wPos.z).mul(0.021))).mul(0.65).add(valueNoise2D(vec2(level.mul(6.7), wPos.x.sub(wPos.z).mul(0.05))).mul(0.35));
+  const mottle = valueNoise2D(wPos.xz.mul(1.9)).mul(0.5).add(valueNoise2D(wPos.xz.mul(4.7).add(3.3)).mul(0.5));
+  albedo = albedo.mul(smoothstep(0.22, 0.74, steps).mul(0.52).add(0.68)).mul(mottle.mul(0.5).add(0.75));
   let slope: Node<'vec2'> = vec2(0.0);
   const lay = (l: ReturnType<typeof layer>, seen: Node<'float'>): void => {
     albedo = mix(albedo, l.albedo, l.there.mul(seen));
@@ -487,5 +568,10 @@ function layStones(o: { sand: Node<'vec3'>; grain: Node<'float'>; wPos: Node<'ve
   // From the cliff top the beach is one tone: leave the stones out altogether.
   const drawn = onlyWhere(smoothstep(118.0, 112.0, camDist), () => null, () => [albedo, vec3(slope.x, float(0.0), slope.y), vec3(1.0)]);
   const painted = step(camDist, 112.0);
-  return [mix(plain, drawn[0], painted), drawn[1].mul(painted), vec3(1.0)];
+  // Seaweed: up close its ribbons lie on top (Driftline.ts) and this is the wet mush under them.
+  const fibres = valueNoise2D(wPos.xz.mul(5.1)).mul(0.5).add(valueNoise2D(wPos.xz.mul(vec2(19.0, 13.0))).mul(0.5));
+  const torn = valueNoise2D(wPos.xz.mul(1.35).add(7.7)).mul(0.6).add(valueNoise2D(wPos.xz.mul(2.9).add(1.9)).mul(0.4));
+  const weed = smoothstep(0.62, 1.02, wrackLineNode(wPos).mul(0.62).add(fibres.mul(0.3)).add(torn.mul(0.42)));
+  const brown = mix(vec3(0.026, 0.016, 0.009), vec3(0.082, 0.052, 0.022), fibres);
+  return [mix(mix(plain, drawn[0], painted), brown, weed.mul(0.8)), drawn[1].mul(painted).mul(weed.oneMinus()), vec3(1.0)];
 }

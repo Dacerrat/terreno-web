@@ -6,6 +6,7 @@ import {
   RepeatWrapping,
   RGBAFormat,
   UnsignedByteType,
+  Vector2,
 } from 'three';
 import {
   Break,
@@ -15,8 +16,6 @@ import {
   float,
   Fn,
   If,
-  int,
-  length,
   Loop,
   max,
   min,
@@ -27,19 +26,20 @@ import {
   sqrt,
   texture,
   texture3D,
+  uniform,
   vec2,
   vec3,
   vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
-import type { AtmosphereUniforms } from './atmosphereParams.js';
+import type { WebGPURenderer } from 'three/webgpu';
+import { valueNoise2D } from '../terrain/cliffGeology.js';
+import { type AtmosphereUniforms, overcastFor } from './atmosphereParams.js';
+import type { CloudRay } from './CloudMap.js';
+import { CloudShade } from './CloudShade.js';
 
 const PI = 3.14159265359;
 export const CLOUD_EARTH_RADIUS_KM = 6371.0;
-export const CLOUD_BASE_KM = 1.4;
-export const CLOUD_TOP_KM = 2.8;
-const CLOUD_THICK_KM = CLOUD_TOP_KM - CLOUD_BASE_KM;
-const WEATHER_SCALE = 0.082; // ~12.2 km per tile -> realistic 400-1100 m Atlantic cumulus banks & coastal shadows
 
 export interface NubisCloudTextures {
   base3D: Data3DTexture;
@@ -50,10 +50,15 @@ export interface NubisCloudTextures {
 
 export interface VolumetricCloudsNodes {
   textures: NubisCloudTextures;
-  computeVolumetricClouds: (rayDir: Node<'vec3'>) => Node<'vec4'>;
-  computeCirrusLayer: (rayDir: Node<'vec3'>) => Node<'vec4'>;
+  /** Km per second. */
+  wind: Node<'vec2'>;
+  /** 0-1: from scattered clouds to a closed grey sky. */
+  overcast: Node<'float'>;
+  computeClouds: CloudRay;
   computeFastCloudReflection: (rayDir: Node<'vec3'>) => Node<'vec4'>;
   computeCloudShadow: (worldPos: Node<'vec3'>) => Node<'float'>;
+  /** Once per frame, for `computeCloudShadow`. `key` changes with the weather. */
+  updateShade: (renderer: WebGPURenderer, key: string) => void;
 }
 
 function hash3(ix: number, iy: number, iz: number, seed: number): number {
@@ -434,379 +439,246 @@ const henyeyGreenstein = Fn(([cosTheta, g]: [Node<'float'>, Node<'float'>]) => {
   return float(1.0 / (4.0 * PI)).mul(float(1.0).sub(g2)).div(pow(denom, 1.5));
 });
 
-const remapClamp = (val: Node<'float'>, lo: Node<'float'>, hi: Node<'float'>): Node<'float'> =>
-  clamp(val.sub(lo).div(max(hi.sub(lo), 0.0001)), 0.0, 1.0);
+/** Noise repeats every so many km: heaps, banks of them and clear regions, then the billows from 700 to 15 m wide. */
+const HEAPS = 1 / 4.7;
+const BANKS = 1 / 15;
+const REGIONS = 1 / 47;
+const BILLOWS = 1 / 2.9;
+const LUMPS = 1 / 0.78;
+const WISPS = 1 / 0.21;
+/** Optical depth of a kilometre of solid cloud. */
+const THICKNESS = 34;
+/** Light of the sun on the clouds, in the units of the scene's own sun (SunLighting.ts). */
+const SUN = 6.6;
+const FARTHEST = 58; // km
+/** How thick the weather map must be for a cloud to stand there, with no clouds at all and with all of them. */
+const RIMS = [0.87, 0.47] as const;
+
+/** 0: heaps with blue between them; 1: a closed grey deck, lower and thinner. Twin of `overcastFor`. */
+export const overcastAt = (coverage: Node<'float'>): Node<'float'> => smoothstep(0.66, 0.84, coverage);
 
 /**
- * Nubis-style 3D Volumetric Atlantic Clouds directly in the SkyDome (works identically in main camera,
- * planar water reflector(), and PMREM IBL with ZERO blue-noise grain and ZERO half-res artifacts!):
- * - Adaptive empty-space skipping + 16-22 fine steps strictly inside cloud density > 0
- * - Base 64^3 Perlin-Worley volume eroded via remap() with Detail 32^3 cellular Worley for crisp puffy borders
- * - 3-octave multi-scattering + dual-lobe Henyey-Greenstein (g=+0.72 silver lining, g=-0.25 back-relief)
- * - Warm bright sunlit cumulus domes vs rich dark slate-blue shadowed undersides
- * - Synchronized 1-tap Cloud Shadows projected from y = 1.4 km cloud base along sunDir
+ * Fair-weather cumulus that close into a grey lid as the coverage grows, and cirrus far above. Each heap stands on a flat
+ * base, as wide as the weather map says, and rises in a dome that billows of every size eat into. Rays take up to 120
+ * steps, small ones where they enter a cloud: far too many for every pixel of every frame, hence `CloudMap`.
  */
 export function createVolumetricClouds(
   uniforms: AtmosphereUniforms,
   computeLightTransmittance: (altKm: Node<'float'>, sunMu: Node<'float'>) => Node<'vec3'>,
-  computeFastHorizonColor: (dir: Node<'vec3'>) => Node<'vec3'>,
 ): VolumetricCloudsNodes {
-  const {
-    uSunDir,
-    uHaze,
-    uCloudCoverage,
-    uCloudWindSpeed,
-    uCirrusCoverage,
-    uCirrusDensity,
-    uWindSpeed,
-    uTime,
-  } = uniforms;
-
+  const { uSunDir, uHaze, uCloudCoverage, uCloudWindSpeed, uCirrusCoverage, uCirrusDensity, uTime } = uniforms;
   const textures = bakeNubisCloudTextures();
-  const R_CLOUD_MIN = CLOUD_EARTH_RADIUS_KM + CLOUD_BASE_KM;
-  const R_CLOUD_MAX = CLOUD_EARTH_RADIUS_KM + CLOUD_TOP_KM;
 
-  const getCloudWindDrift = () => {
-    const drift = uTime.mul(uCloudWindSpeed).mul(0.0024);
-    return vec2(drift.mul(0.92), drift.mul(0.39));
+  const overcast = overcastAt(uCloudCoverage);
+  const base = mix(float(1.1), float(0.75), overcast);
+  const depth = mix(float(1.7), float(0.75), overcast);
+  const wind = vec2(0.92, 0.39).mul(uCloudWindSpeed.mul(0.009));
+  const day = smoothstep(-0.06, 0.32, uSunDir.y);
+
+  /** How much of a cloud stands over a point (0 at its rim, 1 in the middle), how tall it may grow, and how dense. */
+  const cloudAt = Fn(([q]: [Node<'vec2'>]) => {
+    const read = (scale: number, turn: number, shift: number): Node<'vec4'> => {
+      const [c, s] = [Math.cos(turn) * scale, Math.sin(turn) * scale];
+      const at = vec2(q.x.mul(c).sub(q.y.mul(s)), q.x.mul(s).add(q.y.mul(c))).add(vec2(shift, shift * 0.3));
+      return texture(textures.weather2D, at).level(float(0.0));
+    };
+    const heap = read(HEAPS, 0.6, 0.0);
+    const bank = read(BANKS, 2.1, 0.37);
+    const region = read(REGIONS, 0.2, 0.71);
+    const raw = heap.x.mul(0.5).add(bank.x.mul(0.3)).add(region.x.mul(0.2));
+    const rim = mix(float(RIMS[0]), float(RIMS[1]), clamp(uCloudCoverage, 0.0, 1.0));
+    const cover = smoothstep(rim, rim.add(0.2), raw);
+    return vec3(mix(cover, raw.mul(0.5).add(0.6), overcast), bank.y.mul(0.5).add(heap.y.mul(0.5)), bank.z);
+  });
+
+  /** Solid cloud at height `h` (0 base, 1 highest top), 0-1. `fine`: how much of the smallest billows to add. */
+  const density = Fn(([q, h, cloud, fine]: [Node<'vec2'>, Node<'float'>, Node<'vec3'>, Node<'float'>]) => {
+    const solid = float(0.0).toVar();
+    If(cloud.x.greaterThan(0.004).and(h.greaterThan(0.0)).and(h.lessThan(1.0)), () => {
+      const top = mix(mix(float(0.24), float(1.0), cloud.y.mul(cloud.y)), float(0.9), overcast).mul(sqrt(cloud.x));
+      const up = h.mul(depth);
+      const billow = texture3D(textures.base3D, vec3(q.x, up.mul(1.15), q.y).mul(BILLOWS)).level(float(0.0));
+      const lump = texture3D(textures.detail3D, vec3(q.x, up.mul(1.1), q.y).mul(LUMPS)).level(float(0.0)).w;
+      const eaten = float(1.0).sub(billow.y.mul(0.35).add(billow.z.mul(0.65))).mul(0.45).add(lump.oneMinus().mul(0.5)).toVar();
+      If(fine.greaterThan(0.02), () => {
+        const wisp = texture3D(textures.detail3D, vec3(q.x, up, q.y).mul(WISPS)).level(float(0.0)).w;
+        eaten.addAssign(wisp.oneMinus().sub(0.55).mul(0.3).mul(fine));
+      });
+      // Kilometres to the nearest side: rim, dome and base. Billows eat up to half a kilometre into the first two.
+      const lid = float(0.0).toVar();
+      lid.assign(lump.oneMinus().mul(mix(float(0.07), float(0.0), overcast)).add(billow.z.mul(0.2).mul(overcast)));
+      const side = min(cloud.x.mul(0.95), top.sub(h).mul(depth).mul(1.1));
+      const inside = side.sub(eaten.mul(mix(float(0.78), float(0.22), overcast)).mul(smoothstep(-0.12, 0.22, h)));
+      // Crisp billows above, frayed skirts below.
+      solid.assign(clamp(inside.div(mix(float(0.13), float(0.045), smoothstep(0.1, 0.45, h))), 0.0, 1.0).mul(smoothstep(lid, lid.add(mix(float(0.05), float(0.25), overcast)), h)));
+    });
+    return solid;
+  });
+
+  const heightAt = (dirY: Node<'float'>, t: Node<'float'>): Node<'float'> =>
+    dirY.mul(t).add(t.mul(t).div(2 * CLOUD_EARTH_RADIUS_KM));
+  /** Distance to a layer `alt` km up, over a round Earth. */
+  const reach = (dirY: Node<'float'>, alt: Node<'float'>): Node<'float'> => {
+    const c = alt.mul(alt.add(2 * CLOUD_EARTH_RADIUS_KM));
+    const b = dirY.mul(CLOUD_EARTH_RADIUS_KM);
+    return c.div(b.add(sqrt(b.mul(b).add(c))));
   };
 
-  /**
-   * Cheap base cloud density (Weather2D + Base3D Perlin-Worley):
-   * Used both for fast empty-space skipping and the 5-step sun light march.
-   * Returns vec2(baseCloudDensity, weatherDensityB).
-   */
-  const sampleBaseCloud = Fn(([posKm, hNorm]: [Node<'vec3'>, Node<'float'>]) => {
-    const outRes = vec2(0.0, 0.7).toVar();
+  const marchHeaps = Fn(([rd, time]: [Node<'vec3'>, Node<'float'>]) => {
+    const light = vec3(0.0).toVar();
+    const through = float(1.0).toVar();
+    const far = float(0.0).toVar();
 
-    If(hNorm.greaterThan(0.002).and(hNorm.lessThan(0.998)), () => {
-      const drift = getCloudWindDrift();
-      const weather = texture(textures.weather2D, posKm.xz.mul(WEATHER_SCALE).add(drift)).level(
-        float(0.0),
-      );
+    const drift = wind.mul(time);
+    const end = min(reach(rd.y, base.add(depth)), FARTHEST);
+    const t = reach(rd.y, base).toVar();
+    /** 0 in the open; above 1, small steps left while entering a cloud; 1 inside. */
+    const entering = float(0.0).toVar();
 
-      // Map user coverage (0..1) cleanly onto weather.r (broken cumulus at 0.55, overcast at 0.90)
-      const covThresh = mix(float(0.94), float(0.1), clamp(uCloudCoverage, 0.0, 1.0));
-      const covSignal = smoothstep(covThresh, min(covThresh.add(0.32), float(0.99)), weather.x);
+    const mu = dot(rd, uSunDir);
+    const p0 = mix(henyeyGreenstein(mu, float(-0.2)), henyeyGreenstein(mu, float(0.8)), 0.82);
+    const p1 = henyeyGreenstein(mu, float(0.42)).mul(0.6);
+    const p2 = henyeyGreenstein(mu, float(0.16)).mul(0.42);
+    const p3 = float(0.2 / (4.0 * PI));
+    // Film turns bright colours white: a deeper one is needed for the clouds to look golden.
+    const sun = pow(computeLightTransmittance(float(2.0), uSunDir.y), vec3(mix(float(1.35), float(1.0), day))).mul(SUN);
+    const zenith = mix(vec3(0.02, 0.03, 0.06), vec3(0.17, 0.225, 0.32), day);
+    const below = mix(vec3(0.004, 0.006, 0.01), vec3(0.055, 0.07, 0.08), day);
 
-      If(covSignal.greaterThan(0.002), () => {
-        // Nubis vertical height gradient: flat crisp condensation base + rounded billowing crown
-        const topCap = mix(float(0.46), float(0.98), weather.y);
-        const flatBase = smoothstep(0.0, 0.13, hNorm);
-        const roundTop = smoothstep(topCap, topCap.mul(0.46), hNorm);
-        const hGrad = flatBase.mul(roundTop);
-
-        // 64^3 Base Perlin-Worley macro cumulus volume + gentle altitude wind shear
-        const shearXZ = vec2(hNorm.mul(0.24), hNorm.mul(0.1));
-        const baseUVW = vec3(
-          posKm.x.mul(0.35).add(drift.x.mul(1.85)).add(shearXZ.x),
-          hNorm.mul(0.74),
-          posKm.z.mul(0.35).add(drift.y.mul(1.85)).add(shearXZ.y),
-        );
-        const sBase = texture3D(textures.base3D, baseUVW).level(float(0.0));
-        const lowFreqFbm = sBase.y.mul(0.625).add(sBase.z.mul(0.25)).add(sBase.w.mul(0.125));
-        const baseShape = remapClamp(sBase.x, float(1.0).sub(lowFreqFbm).mul(0.42), float(1.0));
-
-        // Combine height gradient + weather coverage via Nubis remap for defined, separated cumulus bodies
-        const shaped = baseShape.mul(hGrad);
-        const baseCloud = remapClamp(shaped, float(1.0).sub(covSignal), float(1.0)).mul(covSignal);
-
-        outRes.assign(vec2(baseCloud, weather.z));
+    Loop({ start: 0, end: 120, type: 'int' }, () => {
+      If(t.greaterThan(end).or(through.lessThan(0.01)), () => {
+        Break();
       });
-    });
+      const stride = t.mul(0.0075).add(0.045).toVar();
+      const alt = heightAt(rd.y, t);
+      const h = alt.sub(base).div(depth);
+      const q = rd.xz.mul(t).add(drift);
+      const cloud = cloudAt(q);
+      const fine = smoothstep(16.0, 4.0, t);
+      const solid = density(q, h, cloud, fine);
 
-    return outRes;
-  });
+      If(solid.greaterThan(0.004), () => {
+        If(entering.lessThan(0.5), () => {
+          t.subAssign(stride.mul(0.8));
+          entering.assign(7.0);
+        }).Else(() => {
+          stride.mulAssign(entering.greaterThan(1.5).select(float(0.2), float(1.0)));
 
-  /**
-   * Full Nubis eroded cloud density (strictly evaluated inside fine steps where baseCloud > 0):
-   * Subtracts high-frequency 32^3 cellular Worley FBM via remap() for crisp cauliflower edges (NEVER blurry smoke!).
-   */
-  const sampleDetailedCloud = Fn(([posKm, hNorm, distKm]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
-    const outDens = vec2(0.0, 0.7).toVar();
-    const baseInfo = sampleBaseCloud(posKm, hNorm);
-    const baseCloud = baseInfo.x;
-    const wDens = baseInfo.y;
-
-    If(baseCloud.greaterThan(0.002), () => {
-      const drift = getCloudWindDrift();
-      const detUVW = vec3(
-        posKm.x.mul(1.28).add(drift.x.mul(3.4)).add(hNorm.mul(0.35)),
-        hNorm.mul(1.45),
-        posKm.z.mul(1.28).add(drift.y.mul(3.4)).add(hNorm.mul(0.16)),
-      );
-      const detFbm = texture3D(textures.detail3D, detUVW).level(float(0.0)).w;
-
-      // Nubis height-dependent edge modifier: wispy near base, crisp puffy cauliflower billows on domes!
-      const detMod = mix(detFbm, float(1.0).sub(detFbm), clamp(hNorm.mul(2.4), 0.0, 1.0));
-      // Distance-damped erosion keeps horizon stratocumulus silky without aliasing/banding
-      const distFade = smoothstep(26.0, 4.5, distKm);
-      const eroded = remapClamp(baseCloud, detMod.mul(0.38).mul(distFade), float(1.0));
-
-      // Height + weather density ramp -> dense sculptural cauliflower tops & solid shadowed undersides
-      const heightRamp = mix(float(0.85), float(1.42), smoothstep(0.06, 0.62, hNorm));
-      const finalD = eroded.mul(heightRamp).mul(mix(float(0.75), float(1.3), wDens)).mul(3.6);
-      outDens.assign(vec2(finalD, wDens));
-    });
-
-    return outDens;
-  });
-
-  /**
-   * Adaptive Nubis Volumetric Cloud Raymarcher (1.4 km -> 2.8 km curved shell):
-   * - Coarse empty-space skipping + ~16-22 fine detailed steps strictly inside density > 0
-   * - 3-octave multi-scattering + dual Henyey-Greenstein (g=+0.72 silver lining, g=-0.25 back relief)
-   * - Warm bright sunlit domes vs rich dark blue-grey shadowed bellies
-   * - ZERO blue-noise dithering (clean smooth motion without TAA!)
-   * Returns vec4(scatteredRGB, transmittance).
-   */
-  const computeVolumetricClouds = Fn(([rayDirRaw]: [Node<'vec3'>]) => {
-    const rd = normalize(rayDirRaw);
-    const accumLight = vec3(0.0, 0.0, 0.0).toVar();
-    const transmittance = float(1.0).toVar();
-
-    If(rd.y.greaterThan(0.008).and(uCloudCoverage.greaterThan(0.01)), () => {
-      const p0 = vec3(0.0, CLOUD_EARTH_RADIUS_KM + 0.05, 0.0);
-      const b = dot(p0, rd);
-      const r0Sq = (CLOUD_EARTH_RADIUS_KM + 0.05) * (CLOUD_EARTH_RADIUS_KM + 0.05);
-
-      const discMin = max(b.mul(b).sub(r0Sq - R_CLOUD_MIN * R_CLOUD_MIN), 0.0);
-      const discMax = max(b.mul(b).sub(r0Sq - R_CLOUD_MAX * R_CLOUD_MAX), 0.0);
-      const tEnter = max(b.negate().add(sqrt(discMin)), 0.0);
-      const tExit = max(b.negate().add(sqrt(discMax)), tEnter.add(0.05));
-
-      If(tEnter.lessThan(46.0), () => {
-        const marchLen = min(tExit.sub(tEnter), float(15.0));
-        const tEnd = tEnter.add(marchLen);
-        const dtCoarse = marchLen.div(float(20.0));
-        const dtFine = dtCoarse.mul(0.45);
-
-        const cosTheta = dot(rd, uSunDir);
-        // Precompute 3-octave dual-lobe Henyey-Greenstein phase values ONCE per ray!
-        // Forward g = +0.72 (crisp solar silver lining) + Backward g = -0.25 (sculpted opposite-sun relief)
-        const phaseOct0 = mix(
-          henyeyGreenstein(cosTheta, float(-0.25)),
-          henyeyGreenstein(cosTheta, float(0.72)),
-          0.68,
-        );
-        const phaseOct1 = mix(
-          henyeyGreenstein(cosTheta, float(-0.125)),
-          henyeyGreenstein(cosTheta, float(0.36)),
-          0.68,
-        );
-        const phaseOct2 = mix(
-          henyeyGreenstein(cosTheta, float(-0.062)),
-          henyeyGreenstein(cosTheta, float(0.18)),
-          0.68,
-        );
-
-        const sunTransCloud = computeLightTransmittance(float(2.1), uSunDir.y);
-        const sunDay = smoothstep(-0.06, 0.32, uSunDir.y);
-        // Slightly warm sunlit cloud domes calibrated for ACESFilmic (crisp bright tops without clipping!)
-        const directSunCol = sunTransCloud
-          .mul(mix(vec3(1.24, 0.7, 0.36), vec3(1.18, 1.12, 1.02), sunDay))
-          .mul(3.15);
-
-        // Strong vertical ambient gradient: dark moody blue-grey bellies -> bright sunlit azure crowns
-        const darkBellyAmb = mix(vec3(0.014, 0.022, 0.042), vec3(0.042, 0.072, 0.14), sunDay);
-        const brightCrownAmb = mix(vec3(0.05, 0.075, 0.13), vec3(0.26, 0.43, 0.68), sunDay);
-        const sigmaExt = float(2.95);
-
-        const t = tEnter.add(dtCoarse.mul(0.25)).toVar();
-        const inCloud = float(0.0).toVar();
-        const emptyStreak = int(0).toVar();
-        const fineCount = int(0).toVar();
-
-        // Adaptive march: coarse empty-space skip with full step-back (ZERO grazing edge cutouts!)
-        // + ~16-22 fine Nubis steps strictly inside density > 0!
-        Loop({ start: 0, end: 42, type: 'int' }, () => {
-          If(t.greaterThanEqual(tEnd).or(transmittance.lessThan(0.015)), () => {
-            Break();
+          // How much cloud lies between here and the sun.
+          const shade = float(0.0).toVar();
+          const leg = float(0.045).toVar();
+          const gone = float(0.0).toVar();
+          Loop({ start: 0, end: 6, type: 'int' }, ({ i }) => {
+            gone.addAssign(leg.mul(0.5));
+            const lq = q.add(uSunDir.xz.mul(gone));
+            const lh = h.add(uSunDir.y.mul(gone).div(depth));
+            shade.addAssign(density(lq, lh, cloudAt(lq), float(i).lessThan(2.0).select(fine, float(0.0))).mul(leg));
+            gone.addAssign(leg.mul(0.5));
+            leg.mulAssign(1.75);
           });
+          const tau = shade.mul(THICKNESS);
 
-          const pos = p0.add(rd.mul(t));
-          const altKm = length(pos).sub(CLOUD_EARTH_RADIUS_KM);
-          const hNorm = clamp(altKm.sub(CLOUD_BASE_KM).div(CLOUD_THICK_KM), 0.0, 1.0);
+          // Light that has bounced once, a few times, or so often that it comes from everywhere.
+          const lit = p0.mul(exp(tau.negate()))
+            .add(p1.mul(exp(tau.mul(-0.32))))
+            .add(p2.mul(exp(tau.mul(-0.1))))
+            .add(float(p3).mul(exp(tau.mul(-0.026))))
+            .mul(3.1);
+          const buried = max(sqrt(cloud.x).mul(mix(float(0.3), float(1.0), cloud.y)).sub(h), 0.0).mul(depth);
+          const open = exp(buried.mul(-1.5));
+          const around = zenith.mul(open.mul(0.75).add(0.2)).add(below.mul(h.oneMinus()));
+          const glow = sun.mul(lit).add(around);
 
-          If(inCloud.lessThan(0.5), () => {
-            const probe = sampleBaseCloud(pos, hNorm).x;
-            If(probe.greaterThan(0.001), () => {
-              // Step back a FULL coarse step with negative emptyStreak grace window -> ZERO ping-pong & ZERO clipped edges!
-              t.assign(max(tEnter.add(0.01), t.sub(dtCoarse.mul(0.85))));
-              inCloud.assign(1.0);
-              emptyStreak.assign(-3);
-            }).Else(() => {
-              t.addAssign(dtCoarse);
-            });
-          }).Else(() => {
-            const detInfo = sampleDetailedCloud(pos, hNorm, t);
-            const dens = detInfo.x;
-            const wDens = detInfo.y;
-
-            If(dens.greaterThan(0.002), () => {
-              emptyStreak.assign(0);
-              fineCount.addAssign(1);
-
-              // 5-step exponentially spaced sun light march (cheap base shape)
-              const sunTau = float(0.0).toVar();
-              const stepLen = float(0.085).toVar();
-              const sunDist = float(0.0).toVar();
-              Loop({ start: 0, end: 5, type: 'int' }, () => {
-                sunDist.addAssign(stepLen);
-                const lPos = pos.add(uSunDir.mul(sunDist));
-                const lAlt = length(lPos).sub(CLOUD_EARTH_RADIUS_KM);
-                const lH = clamp(lAlt.sub(CLOUD_BASE_KM).div(CLOUD_THICK_KM), 0.0, 1.0);
-                const lBase = sampleBaseCloud(lPos, lH).x;
-                sunTau.addAssign(lBase.mul(3.15).mul(stepLen));
-                stepLen.mulAssign(1.75);
-              });
-
-              // 3-Octave Multi-Scattering (Oz / Nubis) + Dual Henyey-Greenstein phase
-              // Stronger self-shadowing gives sculptural warm white domes & genuine dark blue-grey bellies!
-              const oct0 = exp(sunTau.negate().mul(1.75)).mul(phaseOct0);
-              const oct1 = exp(sunTau.negate().mul(0.82)).mul(phaseOct1).mul(0.46);
-              const oct2 = exp(sunTau.negate().mul(0.32)).mul(phaseOct2).mul(0.16);
-              const powder = float(1.0).sub(exp(sunTau.negate().mul(2.5)).mul(0.42));
-              const scatterEnergy = oct0.add(oct1).add(oct2).mul(powder).mul(3.05);
-
-              // Rich vertical ambient gradient: dark moody slate-blue undersides, sunlit crown bounce
-              const underbellyOcclusion = exp(sunTau.negate().mul(0.42));
-              const thickDarken = mix(float(1.0), float(0.68), wDens);
-              const ambientCol = mix(darkBellyAmb.mul(thickDarken), brightCrownAmb, smoothstep(0.08, 0.88, hNorm))
-                .mul(mix(float(0.42), float(1.0), underbellyOcclusion));
-
-              const stepLight = directSunCol.mul(scatterEnergy).add(ambientCol);
-              const stepDt = fineCount.greaterThan(22).select(dtFine.mul(1.5), dtFine);
-              const stepTrans = exp(dens.mul(stepDt).mul(sigmaExt).negate());
-              const stepScatter = stepLight.mul(float(1.0).sub(stepTrans));
-
-              accumLight.addAssign(transmittance.mul(stepScatter));
-              transmittance.mulAssign(stepTrans);
-              t.addAssign(stepDt);
-            }).Else(() => {
-              emptyStreak.addAssign(1);
-              If(emptyStreak.greaterThanEqual(3), () => {
-                inCloud.assign(0.0);
-              });
-              t.addAssign(dtFine);
-            });
-          });
+          const kept = exp(solid.mul(stride).mul(-THICKNESS));
+          const caught = through.mul(kept.oneMinus());
+          light.addAssign(glow.mul(caught));
+          far.addAssign(t.mul(caught));
+          through.mulAssign(kept);
+          t.addAssign(stride);
+          entering.assign(max(entering.sub(1.0), 1.0));
         });
-
-        // Seamless horizon aerial blend into marine sky (ZERO hard horizon cutoff!)
-        const midDistKm = min(tEnter.add(marchLen.mul(0.32)), 44.0);
-        const cloudAlphaRaw = float(1.0).sub(transmittance);
-        const horizonMask = smoothstep(0.065, 0.19, rd.y).mul(smoothstep(42.0, 15.0, tEnter));
-        const hazeBlend = float(1.0).sub(exp(midDistKm.negate().mul(float(0.014).add(uHaze.mul(0.018)))));
-
-        const horizonCol = computeFastHorizonColor(rd);
-        const avgCloudCol = accumLight.div(max(cloudAlphaRaw, 0.0005));
-        const hazedCloudCol = mix(avgCloudCol, horizonCol, clamp(hazeBlend, 0.0, 0.88));
-        const finalAlpha = clamp(cloudAlphaRaw.mul(horizonMask), 0.0, 1.0);
-
-        accumLight.assign(hazedCloudCol.mul(finalAlpha));
-        transmittance.assign(float(1.0).sub(finalAlpha));
+      }).Else(() => {
+        t.addAssign(stride.mul(entering.greaterThan(1.5).select(float(0.2), float(1.0))));
+        entering.assign(max(entering.sub(1.0), 0.0));
       });
     });
 
-    return vec4(accumLight.x, accumLight.y, accumLight.z, transmittance);
+    // Far clouds melt into the air in front of them, which has the colour of the sky behind.
+    const cover = through.oneMinus();
+    const away = far.div(max(cover, 0.001));
+    const clear = exp(away.mul(uHaze.mul(0.022).add(0.012)).negate()).mul(smoothstep(FARTHEST, FARTHEST * 0.7, away));
+    return vec4(light.mul(clear), cover.mul(clear).oneMinus());
   });
 
-  /**
-   * 1-lookup high-altitude cirrus veil on curved 8.8 km shell (pre-baked in weather2D.a!).
-   */
-  const computeCirrusLayer = Fn(([rayDir]: [Node<'vec3'>]) => {
-    const rd = normalize(rayDir);
-    // Clean horizon fade eliminates grazing horizontal projection striping near the top of low-angle frames!
-    const valid = smoothstep(0.08, 0.24, rd.y);
-
-    const R_CIRRUS = CLOUD_EARTH_RADIUS_KM + 8.8;
-    const p0 = vec3(0.0, CLOUD_EARTH_RADIUS_KM + 0.05, 0.0);
-    const b = dot(p0, rd);
-    const c = (CLOUD_EARTH_RADIUS_KM + 0.05) * (CLOUD_EARTH_RADIUS_KM + 0.05) - R_CIRRUS * R_CIRRUS;
-    const disc = max(b.mul(b).sub(c), 0.0);
-    const tCloud = max(b.negate().add(sqrt(disc)), 0.0);
-    const hitPos = p0.add(rd.mul(tCloud));
-
-    const drift = uTime.mul(uWindSpeed.add(uCloudWindSpeed.mul(0.45))).mul(0.0014);
-    const cirrusUV = vec2(hitPos.x.mul(0.011).add(drift), hitPos.z.mul(0.011).add(drift.mul(0.34)));
-    const rawCirrus = texture(textures.weather2D, cirrusUV).w;
-
-    const thresh = mix(float(0.88), float(0.18), clamp(uCirrusCoverage, 0.0, 1.0));
-    const mask = smoothstep(thresh, thresh.add(0.32), rawCirrus);
-    const alpha = clamp(mask.mul(uCirrusDensity).mul(0.32).mul(valid), 0.0, 0.48);
-
-    const sunTransCloud = computeLightTransmittance(float(8.8), uSunDir.y);
-    const cosTheta = dot(rd, uSunDir);
-    const hgFwd = henyeyGreenstein(cosTheta, float(0.72)).mul(2.4);
-    const sunDay = smoothstep(-0.08, 0.35, uSunDir.y);
-    const amb = mix(vec3(0.03, 0.045, 0.09), vec3(0.16, 0.26, 0.44), sunDay);
-    const direct = sunTransCloud
-      .mul(mix(vec3(1.15, 0.82, 0.6), vec3(1.22, 1.16, 1.06), sunDay))
-      .mul(float(0.95).add(hgFwd));
-    const cirrusCol = direct.add(amb);
-
-    const hazeFade = exp(tCloud.negate().mul(0.0045).mul(float(0.6).add(uHaze.mul(0.6))));
-    return vec4(cirrusCol.x, cirrusCol.y, cirrusCol.z, alpha.mul(hazeFade));
+  /** Ice clouds 9 km up: streaks combed by the wind, in patches. */
+  const cirrus = Fn(([rd, time]: [Node<'vec3'>, Node<'float'>]) => {
+    const t = reach(rd.y, float(9.0));
+    const q = rd.xz.mul(t).add(wind.mul(time).mul(1.6));
+    const patches = valueNoise2D(q.mul(0.021).add(vec2(5.1, 2.7))).mul(0.6).add(valueNoise2D(q.mul(0.053).add(vec2(1.3, 8.9))).mul(0.4));
+    const bend = vec2(valueNoise2D(q.mul(0.045)), valueNoise2D(q.mul(0.045).add(vec2(31.0, 17.0)))).sub(0.5).mul(16.0);
+    const p = q.add(bend);
+    const along = p.x.mul(0.91).add(p.y.mul(0.41));
+    const across = p.y.mul(0.91).sub(p.x.mul(0.41));
+    const comb = (n: number): Node<'float'> => valueNoise2D(vec2(along.mul(0.035 * n), across.mul(0.15 * n)).add(n * 3.7));
+    const streaks = comb(1).mul(0.36).add(comb(2.1).mul(0.27)).add(comb(4.3).mul(0.2)).add(comb(9.1).mul(0.11)).add(comb(19).mul(0.06));
+    const need = mix(float(0.8), float(0.36), clamp(uCirrusCoverage, 0.0, 1.0));
+    const ice = smoothstep(need, need.add(0.42), streaks.mul(0.62).add(patches.mul(0.5)));
+    const mu = dot(rd, uSunDir);
+    const glow = computeLightTransmittance(float(9.0), uSunDir.y)
+      .mul(SUN)
+      .mul(henyeyGreenstein(mu, float(0.7)).mul(0.9).add(0.11))
+      .add(mix(vec3(0.02, 0.03, 0.06), vec3(0.12, 0.16, 0.24), day));
+    const cover = ice.mul(uCirrusDensity).mul(0.75).mul(exp(t.mul(-0.011))).mul(overcast.oneMinus());
+    return vec4(glow.mul(cover), cover.oneMinus());
   });
 
-  /**
-   * 1-lookup fast analytic cloud reflection for far ocean outside planar reflector bounds & wet-sand Fresnel.
-   */
+  const computeClouds = (dir: Node<'vec3'>, time: Node<'float'>): Node<'vec4'> =>
+    Fn(() => {
+      const rd = normalize(vec3(dir.x, max(dir.y, 0.006), dir.z)).toVar();
+      const high = cirrus(rd, time);
+      const low = vec4(0.0, 0.0, 0.0, 1.0).toVar();
+      If(uCloudCoverage.greaterThan(0.01), () => {
+        low.assign(marchHeaps(rd, time));
+      });
+      return vec4(high.xyz.mul(low.w).add(low.xyz), high.w.mul(low.w));
+    })();
+
+  const shade = new CloudShade((at) => {
+    const cloud = cloudAt(at);
+    return vec3(smoothstep(0.18, 0.62, cloud.x).mul(mix(float(0.45), float(0.7), cloud.z)), smoothstep(0.1, 0.6, cloud.x), cloud.y);
+  });
+
+  /** One lookup, for reflections that need no detail: colour and cover. */
   const computeFastCloudReflection = Fn(([rayDir]: [Node<'vec3'>]) => {
     const rd = normalize(rayDir);
-    const result = vec4(0.0, 0.0, 0.0, 0.0).toVar();
-
-    If(rd.y.greaterThan(0.015).and(uCloudCoverage.greaterThan(0.01)), () => {
-      const tHit = float(1.9).div(max(rd.y, 0.03));
-      const hitXZ = rd.xz.mul(tHit);
-      const drift = getCloudWindDrift();
-      const weather = texture(textures.weather2D, hitXZ.mul(WEATHER_SCALE).add(drift)).level(
-        float(0.0),
-      );
-      const covThresh = mix(float(0.94), float(0.12), clamp(uCloudCoverage, 0.0, 1.0));
-      const cov = smoothstep(covThresh, min(covThresh.add(0.32), float(0.99)), weather.x);
-      const alpha = smoothstep(0.05, 0.72, cov)
-        .mul(smoothstep(0.015, 0.11, rd.y))
-        .mul(exp(tHit.negate().mul(0.02)))
-        .mul(0.88);
-
-      const sunDay = smoothstep(-0.06, 0.32, uSunDir.y);
-      const sunTrans = computeLightTransmittance(float(2.1), uSunDir.y);
-      const warmTop = sunTrans.mul(mix(vec3(1.15, 0.72, 0.45), vec3(1.38, 1.32, 1.24), sunDay));
-      const coolBelly = mix(vec3(0.04, 0.06, 0.1), vec3(0.24, 0.34, 0.48), sunDay);
-      const col = mix(coolBelly, warmTop, clamp(weather.y.mul(0.72).add(0.2), 0.0, 1.0));
-      result.assign(vec4(col.x, col.y, col.z, alpha));
-    });
-
-    return result;
+    const t = base.add(0.4).div(max(rd.y, 0.03));
+    const cloud = shade.sample(rd.xz.mul(t).add(wind.mul(uTime)));
+    const cover = cloud.y
+      .mul(smoothstep(0.01, 0.08, rd.y))
+      .mul(exp(t.mul(-0.02)))
+      .mul(smoothstep(0.0, 0.02, uCloudCoverage));
+    const sun = computeLightTransmittance(float(2.0), uSunDir.y);
+    const lit = sun.mul(mix(float(1.05), float(0.3), overcast));
+    const dim = mix(vec3(0.03, 0.04, 0.07), vec3(0.3, 0.37, 0.46), day);
+    return vec4(mix(dim, lit, cloud.z.mul(0.6).add(0.15)), cover.mul(0.92));
   });
 
-  /**
-   * Synchronized 1-lookup Cloud Shadows projected from exact cloud base altitude (1.4 km) along sunDir:
-   * Shares the EXACT same Weather Map 2D & wind drift as the 3D sky clouds!
-   */
-  const computeCloudShadow = Fn(([wPos]: [Node<'vec3'>]) => {
-    const sunY = max(uSunDir.y, 0.2);
-    const projXZKm = wPos.xz.add(uSunDir.xz.mul(float(CLOUD_BASE_KM * 1000.0).div(sunY))).mul(0.001);
-    const drift = getCloudWindDrift();
-    const weather = texture(textures.weather2D, projXZKm.mul(WEATHER_SCALE).add(drift)).level(
-      float(0.0),
-    );
-
-    const covThresh = mix(float(0.94), float(0.12), clamp(uCloudCoverage, 0.0, 1.0));
-    const covSignal = smoothstep(covThresh, min(covThresh.add(0.32), float(0.99)), weather.x);
-    const shadowDensity = smoothstep(0.12, 0.84, covSignal).mul(mix(float(0.55), float(1.0), weather.z));
-
-    const active = smoothstep(0.01, 0.08, uCloudCoverage).mul(smoothstep(0.03, 0.22, uSunDir.y));
-    return clamp(float(1.0).sub(shadowDensity.mul(0.56).mul(active)), 0.44, 1.0);
-  });
-
-  return {
-    textures,
-    computeVolumetricClouds,
-    computeCirrusLayer,
-    computeFastCloudReflection,
-    computeCloudShadow,
+  /** Where the sunlight that falls on the middle of the world comes through the clouds, km. */
+  const uAbove = uniform(new Vector2());
+  const updateShade = (renderer: WebGPURenderer, key: string): void => {
+    const sun = uSunDir.value;
+    const t = overcastFor(uCloudCoverage.value);
+    const rise = (1.35 - 0.35 * t) / Math.max(sun.y, 0.2);
+    const drift = uCloudWindSpeed.value * 0.009 * uTime.value;
+    uAbove.value.set(sun.x * rise + 0.92 * drift, sun.z * rise + 0.39 * drift);
+    shade.update(renderer, uAbove.value.x, uAbove.value.y, key);
   };
+  /** Sunlight left under the clouds at a point of the ground, 0-1. */
+  const computeCloudShadow = Fn(([wPos]: [Node<'vec3'>]) => {
+    const active = smoothstep(0.01, 0.08, uCloudCoverage).mul(smoothstep(0.03, 0.22, uSunDir.y));
+    // Under a closed deck the sun itself is dimmed instead (SunLighting.ts).
+    return shade.sample(wPos.xz.mul(0.001).add(uAbove)).x.mul(active).mul(overcast.oneMinus()).oneMinus();
+  });
+
+  return { textures, wind, overcast, computeClouds, computeFastCloudReflection, computeCloudShadow, updateShade };
 }

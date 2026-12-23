@@ -62,6 +62,7 @@ import {
   evaluateCoastalSurfaceBlend,
   plantSlope,
   REAL_SALT_DROP,
+  SPRAY_SALT,
   rotateUV2D,
   samplePrecomputedTriplanarNormalOffset,
 } from '../terrain/cliffGeology.js';
@@ -272,7 +273,9 @@ export class KarstTerrainMesh {
       // Shade cliffs by the plane of each facet: broken rock has edges, not curves.
       const facet = normalize(cross(dFdx(positionWorld), dFdy(positionWorld)));
       const outward = facet.mul(sign(dot(facet, smoothNormal)));
-      baseNormal = normalize(mix(smoothNormal, outward, smoothstep(0.92, 0.72, smoothNormal.y).mul(0.8)));
+      // Up close the triangles themselves would show.
+      const edges = smoothstep(6.0, 45.0, length(cameraPosition.sub(wPos))).mul(0.4).add(0.4);
+      baseNormal = normalize(mix(smoothNormal, outward, smoothstep(0.92, 0.72, smoothNormal.y).mul(edges)));
     }
     const sdfAO = vKarstAO;
     const curvature = vKarstCurv;
@@ -341,7 +344,7 @@ export class KarstTerrainMesh {
 
       const sunSlope = max(rockHeightSun.sub(rockHeight), 0.0);
       const sunUpMask = smoothstep(-0.02, 0.16, uSunDir.y).mul(creviceFade);
-      const slopeGain = mix(float(3.6), float(6.0), nearCreviceBoost);
+      const slopeGain = layered ? float(1.6) : mix(float(3.6), float(6.0), nearCreviceBoost);
       creviceSunShadow = mix(
         float(1.0),
         clamp(float(1.0).sub(sunSlope.mul(slopeGain)), 0.3, 1.0),
@@ -350,7 +353,8 @@ export class KarstTerrainMesh {
     }
 
     const cliffRoughMask = smoothstep(0.84, 0.4, baseNormal.y);
-    const microCreviceAO = mix(float(0.44), float(1.0), smoothstep(0.08, 0.62, rockHeight));
+    // The height map is a blur next to the photograph: on real maps the lines of the layers do this work.
+    const microCreviceAO = mix(float(layered ? 0.8 : 0.44), float(1.0), smoothstep(0.08, 0.62, rockHeight));
     const combinedIndirectAO = clamp(
       sdfAO.mul(mix(float(1.0), microCreviceAO, cliffRoughMask)),
       0.08,
@@ -389,9 +393,11 @@ export class KarstTerrainMesh {
     );
 
     const strata = varying(layered ? attribute('aStrata', 'vec4') : vec4(0.0), 'vStrata');
+    // Bare rock within reach of the waves: 1 at the foot of a cliff (see `groundMask`).
+    const spray = clamp(strata.w.add(2.0), 0.0, 1.0).mul(smoothstep(20.4, 19.0, wPos.y));
     const wall = max(smoothstep(0.92, 0.7, smoothNormal.y), smoothstep(5.0, 2.0, wPos.y));
     const scanDetail = highDetail
-      ? smoothstep(75.0, 12.0, camDist).mul(0.7)
+      ? smoothstep(75.0, 12.0, camDist).mul(layered ? smoothstep(12.0, 3.0, camDist).mul(0.25).add(0.7) : 0.7)
       : smoothstep(170.0, 260.0, camDist).mul(0.6);
     const overhangMask = smoothstep(-0.05, -0.65, baseNormal.y);
     const cliffShade = mix(float(1.0), float(0.82), overhangMask);
@@ -422,7 +428,7 @@ export class KarstTerrainMesh {
     );
 
     let cliffNor: Node<'vec3'> = layered
-      ? cliffNorSlate.mul(1.2).add(cliffNorPale.mul(scanDetail.mul(1.2).add(0.1)))
+      ? cliffNorSlate.mul(smoothstep(75.0, 16.0, camDist).mul(-1.1).add(1.2)).add(cliffNorPale.mul(scanDetail.mul(0.32).add(0.1)))
       : mix(cliffNorPale, cliffNorSlate, geology.rockMix).add(geology.strataBump);
     let nearRockGrainContrast: Node<'float'> = float(1.0);
     if (highDetail) {
@@ -441,7 +447,7 @@ export class KarstTerrainMesh {
         cRot,
         sRot,
       );
-      cliffNor = cliffNor.add(cliffNorMicro.mul(microFade));
+      cliffNor = cliffNor.add(cliffNorMicro.mul(layered ? microFade.mul(0.45) : microFade));
 
       // Derive crisp dry limestone mineral grain & hairline fissures directly from cliffNorMicro (0 extra texture fetches!)
       const grainFade = smoothstep(96.0, 20.0, camDist);
@@ -528,7 +534,7 @@ export class KarstTerrainMesh {
       sdfAO,
       // The rock's own relief frays the patches, or they would end in straight lines along the mesh.
       layered ? plantSlope(smoothNormal.y.add(rockHeight.sub(0.5).mul(0.24))) : undefined,
-      layered ? REAL_SALT_DROP : 0,
+      layered ? float(REAL_SALT_DROP).sub(spray.mul(SPRAY_SALT)) : undefined,
     );
     const wGrass = surface.wGrass;
     // Real maps know where the shore is loose beach; elsewhere low ground is bare rock.
@@ -540,13 +546,14 @@ export class KarstTerrainMesh {
           shown: wCliff,
           normal: baseNormal,
           sunDir: uSunDir,
-          close: highDetail,
+          close: highDetail ? textures.cliffPale.diffHeight : null,
           look: {
             face: cliffSlateRaw.mul(vec3(0.98, 0.94, 0.87)),
             detail: cliffPaleRaw,
             strata: strata.xyz,
             wPos,
-            wall,
+            wall: max(wall, smoothstep(0.02, 0.3, spray)),
+            spray,
             camDist,
             detailWeight: scanDetail,
             sunCrevice: creviceSunShadow,
@@ -573,7 +580,7 @@ export class KarstTerrainMesh {
     const shingle = layered ? shingleBeach({ shown: wSand, sand: surface.sandAlbedo, grain: stoneGrain, wPos, camDist }) : null;
     let turfAlbedo: Node<'vec3'> = surface.grassAlbedo.mul(grassMacro).mul(nearGrassGrainContrast);
     if (layered) {
-      const pasture = strata.w.mul(smoothstep(18.0, 26.0, wPos.y));
+      const pasture = max(strata.w, 0.0).mul(smoothstep(18.0, 26.0, wPos.y));
       const planted = plantedGround({
         shown: wGrass,
         xz: wPos.xz,
@@ -614,6 +621,7 @@ export class KarstTerrainMesh {
       uWindDir,
       foamTex,
       swashClockVertex(positionWorld, uTime),
+      layered ? 0 : 1,
     );
 
     // Physical beach normal zoning:
@@ -687,7 +695,10 @@ export class KarstTerrainMesh {
         tidal.wetMirrorMask.mul(0.92),
       ).mul(shine ? wetSandSky.mul(shine) : wetSandSky);
       material.clearcoatNode = clamp(
-        tidal.wetMirrorMask.mul(wetSandSky).add(tidal.tidalWetRock.mul(0.55).mul(lagardeSpecOcc)),
+        tidal.wetMirrorMask
+          .mul(wetSandSky)
+          // On a beach the cliffs start metres above the water: no film of it there to mirror the sun.
+          .add(tidal.tidalWetRock.mul(layered ? smoothstep(2.6, 1.2, wPos.y).mul(0.55) : 0.55).mul(lagardeSpecOcc)),
         0.0,
         1.0,
       );

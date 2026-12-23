@@ -12,6 +12,7 @@ import { WebGPURenderer } from 'three/webgpu';
 import {
   createAtmosphereUniforms,
   syncAtmosphereUniforms,
+  weatherKey,
 } from './atmosphere/atmosphereParams.js';
 import { createSkyShader } from './atmosphere/skyShader.js';
 import { SkyDome } from './atmosphere/SkyDome.js';
@@ -233,6 +234,7 @@ async function bootstrap(): Promise<void> {
 
   // Initial sync + bake real PMREM IBL from physical sky + 3D volumetric clouds ONCE at startup!
   syncAtmosphereUniforms(uniforms, state, isBenchmarkMode ? 4.2 : 0.0);
+  skyShader.updateClouds(renderer, uniforms.uTime.value, weatherKey(state));
   sunLighting.update(state, scene);
   skyIBL.bakeNow(scene);
 
@@ -634,6 +636,7 @@ async function bootstrap(): Promise<void> {
     interaction.updateCursor(dtSec);
     if (!isBenchmarkMode) advanceDayCycle(state, dtSec);
     syncAtmosphereUniforms(uniforms, state, elapsedSeconds);
+    skyShader.updateClouds(renderer, elapsedSeconds, weatherKey(state));
     horizonWater.update(renderer, elapsedSeconds, state.windSpeed, state.water, sunLighting.sunLight);
     if (sunLighting.update(state, scene)) {
       skyIBL.requestRebake(now, 180);
