@@ -562,14 +562,14 @@ export class ProceduralGrass {
     this.group.name = 'ProceduralCantabrianEcosystem';
 
     const loader = new TextureLoader();
-    this.atlasAlbedo = loader.load('/textures/foliage/atlas_albedo.png');
+    this.atlasAlbedo = loader.load(`${import.meta.env.BASE_URL}textures/foliage/atlas_albedo.png`);
     this.atlasAlbedo.colorSpace = SRGBColorSpace;
     this.atlasAlbedo.wrapS = ClampToEdgeWrapping;
     this.atlasAlbedo.wrapT = ClampToEdgeWrapping;
     this.atlasAlbedo.minFilter = LinearMipmapLinearFilter;
     this.atlasAlbedo.anisotropy = 4;
 
-    this.atlasNormal = loader.load('/textures/foliage/atlas_normal.png');
+    this.atlasNormal = loader.load(`${import.meta.env.BASE_URL}textures/foliage/atlas_normal.png`);
     this.atlasNormal.colorSpace = NoColorSpace;
     this.atlasNormal.wrapS = ClampToEdgeWrapping;
     this.atlasNormal.wrapT = ClampToEdgeWrapping;

@@ -15,6 +15,7 @@ import {
   timestampedName,
 } from './sceneIO.js';
 import { createInitialState, type AtmosphereState } from './state.js';
+import { L } from './i18n.js';
 import type { TerrainSync } from './TerrainSync.js';
 
 /** Small transient message in the bottom-right corner, with an optional action button. */
@@ -159,9 +160,9 @@ export class ScenePersistence {
     try {
       this.applyLoadedScene(await deserializeScene(file));
       this.savedKey = '';
-      showToast(`Escena cargada: ${file.name}`);
+      showToast(L(`Scene loaded: ${file.name}`, `Escena cargada: ${file.name}`));
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'No se pudo cargar la escena.');
+      showToast(err instanceof Error ? err.message : L('Could not load scene.', 'No se pudo cargar la escena.'));
     }
   }
 
@@ -171,7 +172,7 @@ export class ScenePersistence {
       save: async () => {
         const blob = await serializeScene(this.d.karstWorld, this.d.state, this.cameraView());
         downloadBlob(blob, timestampedName('terreno'));
-        showToast(`Escena guardada (${(blob.size / 1024 / 1024).toFixed(1)} MB)`);
+        showToast(L(`Scene saved (${(blob.size / 1024 / 1024).toFixed(1)} MB)`, `Escena guardada (${(blob.size / 1024 / 1024).toFixed(1)} MB)`));
       },
       load: async () => {
         const file = await pickFile('.terreno');
@@ -179,27 +180,27 @@ export class ScenePersistence {
       },
       exportGlb: async () => {
         if (this.d.karstTerrain.hasPendingChunks()) {
-          showToast('Espera a que termine de reconstruirse el terreno y vuelve a probar.');
+          showToast(L('Wait for terrain rebuild to finish and try again.', 'Espera a que termine de reconstruirse el terreno y vuelve a probar.'));
           return;
         }
         try {
           const blob = await exportTerrainGLB(this.d.karstTerrain.getChunkMeshes());
           downloadBlob(blob, timestampedName('glb'));
-          showToast(`Malla exportada (${(blob.size / 1024 / 1024).toFixed(1)} MB)`);
+          showToast(L(`Mesh exported (${(blob.size / 1024 / 1024).toFixed(1)} MB)`, `Malla exportada (${(blob.size / 1024 / 1024).toFixed(1)} MB)`));
         } catch (err) {
-          showToast(err instanceof Error ? err.message : 'No se pudo exportar la malla.');
+          showToast(err instanceof Error ? err.message : L('Could not export mesh.', 'No se pudo exportar la malla.'));
         }
       },
       startOver: () => {
-        if (confirm('¿Volver a la costa inicial? Se perderán los cambios no guardados en archivo.')) {
+        if (confirm(L('Reset to initial coastline? Unsaved changes will be lost.', '¿Volver a la costa inicial? Se perderán los cambios no guardados en archivo.'))) {
           this.startOver();
         }
       },
     };
-    folder.add(actions, 'save').name('💾 Guardar escena (.terreno)');
-    folder.add(actions, 'load').name('📂 Cargar escena…');
-    folder.add(actions, 'exportGlb').name('📦 Exportar malla (.glb)');
-    folder.add(actions, 'startOver').name('↺ Empezar de cero');
+    folder.add(actions, 'save').name('save');
+    folder.add(actions, 'load').name('load');
+    folder.add(actions, 'exportGlb').name('exportGlb');
+    folder.add(actions, 'startOver').name('startOver');
     folder.close();
   }
 
@@ -214,7 +215,7 @@ export class ScenePersistence {
       if (file.name.endsWith('.terreno')) {
         void this.loadFile(file);
       } else {
-        showToast('Arrastra un archivo .terreno para cargar una escena.');
+        showToast(L('Drop a .terreno file to load a scene.', 'Arrastra un archivo .terreno para cargar una escena.'));
       }
     });
   }

@@ -19,6 +19,7 @@ import { SunLighting } from './atmosphere/SunLighting.js';
 import { applyGrassBenchmarkCamera, resolveInitialCamera, WORLD_VIEWS } from './core/cameraViews.js';
 import { createSceneControls, type SceneControls, type WorldViewId } from './core/controls.js';
 import { Hud, hideOverlaysForBenchmark, setGpuStatus, showError } from './core/hud.js';
+import { L } from './core/i18n.js';
 import { createAssetLoadingManager, hideLoading, nextPaint, setLoading } from './core/loadingScreen.js';
 import { SculptInteraction } from './core/SculptInteraction.js';
 import { importIntoWorld, loadAutosave, ScenePersistence, showToast } from './core/ScenePersistence.js';
@@ -123,15 +124,20 @@ async function bootstrap(): Promise<void> {
   const hud = new Hud(adapter, renderer);
   hud.updateHardware();
 
-  setGpuStatus('Cargando texturas y rocas 3D...');
-  setLoading('Descargando texturas y rocas 3D…', 0.05);
+  setGpuStatus(L('Loading textures and 3D rocks...', 'Cargando texturas y rocas 3D...'));
+  setLoading(L('Downloading textures and 3D rocks…', 'Descargando texturas y rocas 3D…'), 0.05);
   const assetManager = createAssetLoadingManager(0.05, 0.7);
   const [textures, rockAssets] = await Promise.all([
     loadTerrainTextures(assetManager),
     loadRockAssets(assetManager),
   ]);
-  setGpuStatus('WebGPU Activo', true);
-  setLoading(savedScene ? 'Restaurando tu última escena…' : 'Generando la costa kárstica…', 0.75);
+  setGpuStatus(L('WebGPU Active', 'WebGPU Activo'), true);
+  setLoading(
+    savedScene
+      ? L('Restoring your last scene…', 'Restaurando tu última escena…')
+      : L('Generating karst coastline…', 'Generando la costa kárstica…'),
+    0.75,
+  );
   await nextPaint();
 
   const scene = new Scene();
@@ -210,7 +216,7 @@ async function bootstrap(): Promise<void> {
     proceduralGrass,
     sunLighting,
   });
-  setLoading('Mallando acantilados, rocas y hierba…', 0.82);
+  setLoading(L('Meshing cliffs, rocks & grass…', 'Mallando acantilados, rocas y hierba…'), 0.82);
   await nextPaint();
   sync.rebuildKarstAndSyncWater();
   sync.syncTerrainModeVisibility();
@@ -435,13 +441,13 @@ async function bootstrap(): Promise<void> {
     persistence.start();
   }
   if (savedScene) {
-    showToast('Se ha restaurado tu última escena.', {
-      label: 'Empezar de cero',
+    showToast(L('Your last scene has been restored.', 'Se ha restaurado tu última escena.'), {
+      label: L('Start over', 'Empezar de cero'),
       run: () => persistence.startOver(),
     });
   }
 
-  setLoading('Compilando shaders…', 0.92);
+  setLoading(L('Compiling shaders…', 'Compilando shaders…'), 0.92);
   await nextPaint();
   try {
     // Build every render pipeline up front so the first visible frame already has the full scene.

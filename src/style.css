@@ -265,11 +265,31 @@ body {
   color: var(--lcd-text);
 }
 
-#menu-toggle-btn {
+#top-right-controls {
   position: fixed;
   top: 14px;
   right: 14px;
   z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#top-right-controls.hidden {
+  display: none;
+}
+
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.lang-btn {
+  padding: 6px 9px;
+  letter-spacing: 0.06em;
+  font-size: 11.5px;
+}
+
+#menu-toggle-btn {
   padding: 6px 14px;
   letter-spacing: 0.06em;
   text-transform: uppercase;

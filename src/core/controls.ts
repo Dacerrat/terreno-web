@@ -4,12 +4,9 @@ import type { AtmosphereState, BrushTool, FormationKind, PresetName } from './st
 import {
   applyPresetToState,
   applyTimeOfDay,
-  CAMERA_MODE_LABELS,
-  FORMATION_KIND_LABELS,
-  OVERHANG_MODE_LABELS,
   PRESET_NAMES,
-  TONE_MAPPING_LABELS,
 } from './state.js';
+import { getControlsHint, getLang, L, onLangChange, setLang, type Lang } from './i18n.js';
 
 /** Minimal adapter compatible with ScenePersistence.ts (`gui.addFolder().add().name()`). */
 export interface GuiFolderAdapter {
@@ -98,17 +95,38 @@ const TOOL_ORDER: BrushTool[] = [
 ];
 
 const TAB_ORDER: TabId[] = ['terrain', 'formations', 'atmo', 'water', 'optics', 'system'];
-const TAB_TITLES: Record<TabId, string> = {
-  terrain: 'Terreno y Pincel',
-  formations: 'Formaciones y Cuevas',
-  atmo: 'Atmósfera y Sol',
-  water: 'Opciones de Mar',
-  optics: 'Cámara y Óptica',
-  system: 'Vistas y Sistema',
-};
 
-function recordToOptions<T extends string | number>(rec: Record<string, T>): Array<{ label: string; value: T }> {
-  return Object.entries(rec).map(([label, value]) => ({ label, value }));
+function getTabTitle(tab: TabId): string {
+  switch (tab) {
+    case 'terrain': return L('Terrain & Brush', 'Terreno y Pincel');
+    case 'formations': return L('Formations & Caves', 'Formaciones y Cuevas');
+    case 'atmo': return L('Atmosphere & Sun', 'Atmósfera y Sol');
+    case 'water': return L('Sea Options', 'Opciones de Mar');
+    case 'optics': return L('Camera & Optics', 'Cámara y Óptica');
+    case 'system': return L('Views & System', 'Vistas y Sistema');
+  }
+}
+
+function getTabShortLabel(tab: TabId): string {
+  switch (tab) {
+    case 'terrain': return L('BRSH', 'PINC');
+    case 'formations': return 'FORM';
+    case 'atmo': return L('SUN', 'SOL');
+    case 'water': return L('SEA', 'MAR');
+    case 'optics': return L('OPT', 'ÓPT');
+    case 'system': return 'SYS';
+  }
+}
+
+function getPresetLabel(p: PresetName): string {
+  switch (p) {
+    case 'Tarde Cantábrica': return L('Cantabrian Afternoon', 'Tarde Cantábrica');
+    case 'Costa Cantábrica (Mediodía)': return L('Cantabrian Coast (Noon)', 'Costa Cantábrica (Mediodía)');
+    case 'Hora Dorada Atlántica': return L('Atlantic Golden Hour', 'Hora Dorada Atlántica');
+    case 'Nublado Costero': return L('Coastal Overcast', 'Nublado Costero');
+    case 'Crepúsculo': return L('Twilight', 'Crepúsculo');
+    default: return p;
+  }
 }
 
 export function createSceneControls(
@@ -257,6 +275,10 @@ export function createSceneControls(
   const formationButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>('#formation-subbar .sub-btn'),
   );
+  const topRightControls = document.getElementById('top-right-controls');
+  const langButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('#lang-switch .lang-btn'),
+  );
   const menuToggleBtn = document.getElementById('menu-toggle-btn') as HTMLButtonElement | null;
   const menuEl = document.getElementById('cam-menu');
   const menuTitleEl = document.getElementById('cam-menu-title');
@@ -270,7 +292,75 @@ export function createSceneControls(
   const isBenchMode = window.location.search.includes('bench=');
   if (isBenchMode) {
     menuEl?.classList.add('hidden');
-    menuToggleBtn?.classList.add('hidden');
+    topRightControls?.classList.add('hidden');
+  }
+
+  const syncStaticLabels = (): void => {
+    const lang = getLang();
+    document.documentElement.lang = lang;
+    document.title = L('TerrenoWeb — WebGPU Coastal Sculptor', 'TerrenoWeb — Editor Costero WebGPU');
+
+    for (const btn of langButtons) {
+      btn.classList.toggle('active', btn.dataset.lang === lang);
+    }
+
+    for (const btn of tabButtons) {
+      const tab = btn.dataset.tab as TabId | undefined;
+      if (!tab) continue;
+      btn.textContent = getTabShortLabel(tab);
+      btn.title = getTabTitle(tab);
+    }
+
+    const footLeft = document.getElementById('cam-foot-left');
+    const footRight = document.getElementById('cam-foot-right');
+    if (footLeft) footLeft.textContent = L('[ [ ] ] Radius · Shift: Invert', '[ [ ] ] Radio · Shift: Invertir');
+    if (footRight) footRight.textContent = L('WASD: Fly', 'WASD: Volar');
+
+    const subbarLabel = document.getElementById('subbar-label');
+    if (subbarLabel) subbarLabel.textContent = L('Type:', 'Tipo:');
+
+    const toolLabels: Partial<Record<BrushTool, [string, string]>> = {
+      strata: [L('Raise', 'Alzar'), L('Add mass · Raise cliffs (Shift: Dig)', 'Dar masa · Levantar acantilados (Shift: Excavar)')],
+      carve: [L('Dig', 'Excavar'), L('Remove mass · Carve coves & beaches (Shift: Raise)', 'Quitar masa · Tajar calas y playas (Shift: Alzar)')],
+      smooth: [L('Smooth', 'Suavizar'), L('Fast multi-radius smoothing', 'Suavizado rápido multi-radio')],
+      flatten: [L('Flatten', 'Aplanar'), L('Flatten plateaus or beaches (Shift: Beach level)', 'Aplanar mesetas o playas (Shift: Nivel playa)')],
+      overhang: [L('Caves / 3D', 'Cuevas / 3D'), L('Sculpt 3D overhangs (Shift: Carve cave)', 'Esculpir voladizos 3D (Shift: Excavar cueva)')],
+      formation: [L('Formations ▸', 'Formaciones ▸'), L('Place geological formations', 'Colocar formaciones geológicas')],
+    };
+    for (const btn of toolButtons) {
+      const tool = btn.dataset.tool as BrushTool | undefined;
+      if (tool && toolLabels[tool]) {
+        btn.textContent = toolLabels[tool][0];
+        btn.title = toolLabels[tool][1];
+      }
+    }
+
+    const formationLabels: Record<FormationKind, string> = {
+      arch: L('Arch (2 clicks)', 'Arco (2 clics)'),
+      spire: L('Sea Stack', 'Farallón'),
+      blowhole: L('Blowhole', 'Bufón / Sima'),
+      islet: L('Islet', 'Islote'),
+      grotto: L('Sea Cave', 'Gruta'),
+    };
+    for (const btn of formationButtons) {
+      const kind = btn.dataset.formation as FormationKind | undefined;
+      if (kind && formationLabels[kind]) {
+        btn.textContent = formationLabels[kind];
+      }
+    }
+
+    const hint = document.getElementById('controls-hint');
+    if (hint) {
+      hint.textContent = getControlsHint(state.cameraMode);
+    }
+  };
+
+  for (const btn of langButtons) {
+    btn.addEventListener('click', () => {
+      const lang = btn.dataset.lang as Lang | undefined;
+      if (lang) setLang(lang);
+      btn.blur();
+    });
   }
 
   const syncToolHotbar = (): void => {
@@ -286,7 +376,23 @@ export function createSceneControls(
   };
 
   // Dynamic external system actions registered via `gui.addFolder()` (e.g. ScenePersistence Save/Load/Export!)
-  const extraSystemItems: MenuItem[] = [];
+  const extraSystemActions: Array<{ id: string; run: () => void }> = [];
+
+  const getExtraSystemItems = (): MenuItem[] =>
+    extraSystemActions.map(({ id, run }) => {
+      switch (id) {
+        case 'save':
+          return { kind: 'action', label: L('Save scene (.terreno)', 'Guardar escena (.terreno)'), btn: L('Save', 'Guardar'), run };
+        case 'load':
+          return { kind: 'action', label: L('Load scene…', 'Cargar escena…'), btn: L('Open', 'Abrir'), run };
+        case 'exportGlb':
+          return { kind: 'action', label: L('Export mesh (.glb)', 'Exportar malla (.glb)'), btn: L('Export', 'Exportar'), run };
+        case 'startOver':
+          return { kind: 'action', label: L('Start over', 'Empezar de cero'), btn: L('Reset', 'Reset'), run };
+        default:
+          return { kind: 'action', label: id, btn: L('Run', 'Abrir'), run };
+      }
+    });
 
   const buildTabItems = (tab: TabId): MenuItem[] => {
     switch (tab) {
@@ -294,7 +400,7 @@ export function createSceneControls(
         return [
           {
             kind: 'range',
-            label: 'Radio pincel',
+            label: L('Brush radius', 'Radio pincel'),
             min: 6,
             max: 140,
             step: 2,
@@ -307,7 +413,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Fuerza',
+            label: L('Strength', 'Fuerza'),
             min: 0.1,
             max: 2.0,
             step: 0.05,
@@ -319,7 +425,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Ángulo estratos',
+            label: L('Strata angle', 'Ángulo estratos'),
             min: 0,
             max: 180,
             step: 2,
@@ -333,7 +439,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Fractura roca 3D',
+            label: L('3D rock fracture', 'Fractura roca 3D'),
             min: 0,
             max: 1.8,
             step: 0.05,
@@ -346,7 +452,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Socavón oleaje',
+            label: L('Wave undercut', 'Socavón oleaje'),
             min: 0,
             max: 2.4,
             step: 0.1,
@@ -360,17 +466,17 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Mostrar cursor 3D',
+            label: L('Show 3D cursor', 'Mostrar cursor 3D'),
             get: () => state.terrain.showCursor,
             set: (v) => {
               state.terrain.showCursor = v;
               terrainActions.onBrushSettingsChange();
             },
           },
-          { kind: 'section', title: 'Vegetación y Rocas' },
+          { kind: 'section', title: L('Vegetation & Rocks', 'Vegetación y Rocas') },
           {
             kind: 'toggle',
-            label: 'Vegetación 3D',
+            label: L('3D vegetation', 'Vegetación 3D'),
             get: () => state.vegetation.enabled,
             set: (v) => {
               state.vegetation.enabled = v;
@@ -379,7 +485,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Densidad vegetación',
+            label: L('Grass density', 'Densidad vegetación'),
             min: 0.2,
             max: 1.8,
             step: 0.05,
@@ -392,7 +498,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Altura hierba',
+            label: L('Grass height', 'Altura hierba'),
             min: 0.5,
             max: 1.8,
             step: 0.05,
@@ -404,7 +510,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Viento vegetación',
+            label: L('Grass wind', 'Viento vegetación'),
             min: 0,
             max: 2.2,
             step: 0.05,
@@ -416,7 +522,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Rocas 3D orilla',
+            label: L('Shoreline 3D rocks', 'Rocas 3D orilla'),
             get: () => state.terrain.rocksEnabled,
             set: (v) => {
               state.terrain.rocksEnabled = v;
@@ -425,7 +531,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Densidad rocas',
+            label: L('Rock density', 'Densidad rocas'),
             min: 0.15,
             max: 1.0,
             step: 0.05,
@@ -436,16 +542,16 @@ export function createSceneControls(
               terrainActions.onRocksSettingsChange();
             },
           },
-          { kind: 'section', title: 'Presets de Mapa' },
+          { kind: 'section', title: L('Map Presets', 'Presets de Mapa') },
           {
             kind: 'action',
-            label: 'Costa Asturiana',
-            btn: 'Cargar',
+            label: L('Asturian Coast', 'Costa Asturiana'),
+            btn: L('Load', 'Cargar'),
             run: () => terrainActions.onPresetCala(),
           },
           {
             kind: 'action',
-            label: 'Plano desde cero',
+            label: L('Flat from scratch', 'Plano desde cero'),
             btn: 'Reset',
             run: () => terrainActions.onPresetFlat(),
           },
@@ -455,8 +561,14 @@ export function createSceneControls(
         return [
           {
             kind: 'select',
-            label: 'Formación activa',
-            options: recordToOptions(FORMATION_KIND_LABELS),
+            label: L('Active formation', 'Formación activa'),
+            options: [
+              { label: L('Stone Arch (2 clicks)', 'Arco de piedra (2 clics)'), value: 'arch' },
+              { label: L('Procedural Sea Stack', 'Farallón procedural'), value: 'spire' },
+              { label: L('Blowhole / Sinkhole', 'Bufón / Sima'), value: 'blowhole' },
+              { label: L('Coastal Islet', 'Islote costero'), value: 'islet' },
+              { label: L('Sea Cave / Grotto', 'Gruta marina'), value: 'grotto' },
+            ],
             get: () => state.terrain.formationKind,
             set: (v) => {
               state.terrain.formationKind = v as FormationKind;
@@ -465,10 +577,10 @@ export function createSceneControls(
               terrainActions.onBrushSettingsChange();
             },
           },
-          { kind: 'section', title: 'Arcos de Piedra' },
+          { kind: 'section', title: L('Stone Arches', 'Arcos de Piedra') },
           {
             kind: 'range',
-            label: 'Altura clave arco',
+            label: L('Arch keystone height', 'Altura clave arco'),
             min: 4,
             max: 46,
             step: 1,
@@ -481,7 +593,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Grosor arco',
+            label: L('Arch thickness', 'Grosor arco'),
             min: 0.55,
             max: 2.1,
             step: 0.05,
@@ -494,7 +606,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Abertura túnel',
+            label: L('Tunnel opening', 'Abertura túnel'),
             min: 0.45,
             max: 1.55,
             step: 0.05,
@@ -507,20 +619,20 @@ export function createSceneControls(
           },
           {
             kind: 'action',
-            label: 'Último arco',
-            btn: 'Deshacer',
+            label: L('Last arch', 'Último arco'),
+            btn: L('Undo', 'Deshacer'),
             run: () => terrainActions.onUndoArch(),
           },
           {
             kind: 'action',
-            label: 'Todos los arcos',
-            btn: 'Borrar',
+            label: L('All arches', 'Todos los arcos'),
+            btn: L('Clear', 'Borrar'),
             run: () => terrainActions.onClearArches(),
           },
-          { kind: 'section', title: 'Farallones Procedurales' },
+          { kind: 'section', title: L('Procedural Sea Stacks', 'Farallones Procedurales') },
           {
             kind: 'range',
-            label: 'Altura farallón',
+            label: L('Stack height', 'Altura farallón'),
             min: 8,
             max: 64,
             step: 2,
@@ -533,7 +645,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Ancho farallón',
+            label: L('Stack width', 'Ancho farallón'),
             min: 4,
             max: 24,
             step: 0.5,
@@ -547,7 +659,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Inclinación',
+            label: L('Tilt angle', 'Inclinación'),
             min: -35,
             max: 35,
             step: 2,
@@ -560,15 +672,18 @@ export function createSceneControls(
           },
           {
             kind: 'action',
-            label: 'Último farallón',
-            btn: 'Deshacer',
+            label: L('Last sea stack', 'Último farallón'),
+            btn: L('Undo', 'Deshacer'),
             run: () => terrainActions.onUndoSpire(),
           },
-          { kind: 'section', title: 'Cuevas y Salientes 3D' },
+          { kind: 'section', title: L('3D Caves & Overhangs', 'Cuevas y Salientes 3D') },
           {
             kind: 'select',
-            label: 'Modo 3D',
-            options: recordToOptions(OVERHANG_MODE_LABELS),
+            label: L('3D mode', 'Modo 3D'),
+            options: [
+              { label: L('Push overhang', 'Empujar cornisa (Voladizo)'), value: 'push' },
+              { label: L('Carve cave / shelter', 'Socavar cueva / Abrigo'), value: 'carve' },
+            ],
             get: () => state.terrain.overhangMode,
             set: (v) => {
               state.terrain.overhangMode = v as 'push' | 'carve';
@@ -576,7 +691,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Altura vertical',
+            label: L('Vertical height', 'Altura vertical'),
             min: 0.25,
             max: 1.15,
             step: 0.05,
@@ -588,7 +703,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Alcance empuje',
+            label: L('Push reach', 'Alcance empuje'),
             min: 0.4,
             max: 2.2,
             step: 0.05,
@@ -600,8 +715,8 @@ export function createSceneControls(
           },
           {
             kind: 'action',
-            label: 'Cuevas y salientes',
-            btn: 'Limpiar',
+            label: L('Caves & overhangs', 'Cuevas y salientes'),
+            btn: L('Clear', 'Limpiar'),
             run: () => terrainActions.onClearOverhangs(),
           },
         ];
@@ -610,8 +725,8 @@ export function createSceneControls(
         return [
           {
             kind: 'select',
-            label: 'Preset clima',
-            options: PRESET_NAMES.map((p) => ({ label: p, value: p })),
+            label: L('Weather preset', 'Preset clima'),
+            options: PRESET_NAMES.map((p) => ({ label: getPresetLabel(p), value: p })),
             get: () => state.preset,
             set: (v) => {
               applyPresetToState(state, v as PresetName);
@@ -622,7 +737,10 @@ export function createSceneControls(
           {
             kind: 'select',
             label: 'Tone Mapping',
-            options: recordToOptions(TONE_MAPPING_LABELS),
+            options: [
+              { label: L('ACES Filmic (Contrast)', 'ACES Filmic (Contraste)'), value: 'aces' },
+              { label: L('AgX (Neutral)', 'AgX (Neutro)'), value: 'agx' },
+            ],
             get: () => state.toneMapping,
             set: (v) => {
               state.toneMapping = v as 'aces' | 'agx';
@@ -631,7 +749,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Exposición',
+            label: L('Exposure', 'Exposición'),
             min: 0.4,
             max: 2.2,
             step: 0.04,
@@ -644,7 +762,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Elevación solar',
+            label: L('Sun elevation', 'Elevación solar'),
             min: -4,
             max: 85,
             step: 1,
@@ -656,7 +774,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Azimut solar',
+            label: L('Sun azimuth', 'Azimut solar'),
             min: 0,
             max: 360,
             step: 5,
@@ -668,7 +786,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Cobertura nubes',
+            label: L('Cloud coverage', 'Cobertura nubes'),
             min: 0,
             max: 1,
             step: 0.04,
@@ -680,7 +798,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Viento nubes',
+            label: L('Cloud wind', 'Viento nubes'),
             min: 0,
             max: 3,
             step: 0.1,
@@ -692,7 +810,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Niebla marina',
+            label: L('Sea mist', 'Niebla marina'),
             min: 0,
             max: 1,
             step: 0.04,
@@ -704,7 +822,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Altura niebla',
+            label: L('Mist height', 'Altura niebla'),
             min: 4,
             max: 60,
             step: 2,
@@ -716,7 +834,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Calima lejana',
+            label: L('Distance haze', 'Calima lejana'),
             min: 0.15,
             max: 3.5,
             step: 0.1,
@@ -726,10 +844,10 @@ export function createSceneControls(
               state.haze = v;
             },
           },
-          { kind: 'section', title: 'Ciclo Día / Noche y Lente' },
+          { kind: 'section', title: L('Day / Night Cycle & Lens', 'Ciclo Día / Noche y Lente') },
           {
             kind: 'toggle',
-            label: 'Ciclo día activo',
+            label: L('Day cycle active', 'Ciclo día activo'),
             get: () => state.dayCycle.enabled,
             set: (v) => {
               state.dayCycle.enabled = v;
@@ -737,7 +855,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Hora solar',
+            label: L('Solar hour', 'Hora solar'),
             min: 0,
             max: 24,
             step: 0.25,
@@ -752,7 +870,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'FOV lente',
+            label: L('Lens FOV', 'FOV lente'),
             min: 24,
             max: 75,
             step: 1,
@@ -769,7 +887,7 @@ export function createSceneControls(
         return [
           {
             kind: 'toggle',
-            label: 'Olas FFT (GPU)',
+            label: L('FFT waves (GPU)', 'Olas FFT (GPU)'),
             get: () => state.water.fftEnabled,
             set: (v) => {
               state.water.fftEnabled = v;
@@ -777,7 +895,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Reflejo planar',
+            label: L('Planar reflections', 'Reflejo planar'),
             get: () => state.water.planarReflections,
             set: (v) => {
               state.water.planarReflections = v;
@@ -785,7 +903,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Altura oleaje',
+            label: L('Wave height', 'Altura oleaje'),
             min: 0.3,
             max: 1.8,
             step: 0.05,
@@ -797,7 +915,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Afilado crestas',
+            label: L('Crest choppiness', 'Afilado crestas'),
             min: 0.25,
             max: 1.8,
             step: 0.05,
@@ -809,7 +927,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Dirección oleaje',
+            label: L('Swell direction', 'Dirección oleaje'),
             min: 0,
             max: 360,
             step: 5,
@@ -821,7 +939,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Intensidad espuma',
+            label: L('Foam intensity', 'Intensidad espuma'),
             min: 0.3,
             max: 1.6,
             step: 0.05,
@@ -833,7 +951,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Salpicaduras rocas',
+            label: L('Rock sea spray', 'Salpicaduras rocas'),
             get: () => state.water.spray,
             set: (v) => {
               state.water.spray = v;
@@ -845,7 +963,7 @@ export function createSceneControls(
         return [
           {
             kind: 'toggle',
-            label: 'Postproceso activo',
+            label: L('Post-processing', 'Postproceso activo'),
             get: () => state.postfx.enabled,
             set: (v) => {
               state.postfx.enabled = v;
@@ -853,7 +971,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Oclusión GTAO',
+            label: L('GTAO occlusion', 'Oclusión GTAO'),
             get: () => state.postfx.ao,
             set: (v) => {
               state.postfx.ao = v;
@@ -861,7 +979,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Antialiasing SMAA',
+            label: L('SMAA antialiasing', 'Antialiasing SMAA'),
             get: () => state.postfx.smaa,
             set: (v) => {
               state.postfx.smaa = v;
@@ -869,7 +987,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Bloom HDR',
+            label: 'HDR Bloom',
             get: () => state.postfx.bloom,
             set: (v) => {
               state.postfx.bloom = v;
@@ -877,7 +995,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Intensidad bloom',
+            label: L('Bloom strength', 'Intensidad bloom'),
             min: 0,
             max: 0.6,
             step: 0.02,
@@ -889,7 +1007,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Saturación',
+            label: L('Saturation', 'Saturación'),
             min: 0.5,
             max: 1.3,
             step: 0.02,
@@ -899,10 +1017,10 @@ export function createSceneControls(
               state.postfx.saturation = v;
             },
           },
-          { kind: 'section', title: 'Óptica y Sensor Fotográfico' },
+          { kind: 'section', title: L('Camera Optics & Sensor', 'Óptica y Sensor Fotográfico') },
           {
             kind: 'toggle',
-            label: 'Contraste AgX Punchy',
+            label: L('AgX Punchy contrast', 'Contraste AgX Punchy'),
             get: () => state.postfx.agxPunchy,
             set: (v) => {
               state.postfx.agxPunchy = v;
@@ -910,7 +1028,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Auto-exposición cuevas',
+            label: L('Cave auto-exposure', 'Auto-exposición cuevas'),
             get: () => state.postfx.autoExposure,
             set: (v) => {
               state.postfx.autoExposure = v;
@@ -918,7 +1036,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Halation físico',
+            label: L('Physical halation', 'Halation físico'),
             get: () => state.postfx.halation,
             set: (v) => {
               state.postfx.halation = v;
@@ -926,7 +1044,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Velo solar (glare)',
+            label: L('Sun veiling glare', 'Velo solar (glare)'),
             get: () => state.postfx.veilingGlare,
             set: (v) => {
               state.postfx.veilingGlare = v;
@@ -934,7 +1052,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Viñeteo óptico cos⁴',
+            label: L('Optical cos⁴ vignette', 'Viñeteo óptico cos⁴'),
             get: () => state.postfx.vignette,
             set: (v) => {
               state.postfx.vignette = v;
@@ -942,7 +1060,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Intensidad viñeteo',
+            label: L('Vignette strength', 'Intensidad viñeteo'),
             min: 0,
             max: 1,
             step: 0.04,
@@ -954,7 +1072,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Nitidez RCAS',
+            label: L('RCAS sharpening', 'Nitidez RCAS'),
             get: () => state.postfx.sharpen,
             set: (v) => {
               state.postfx.sharpen = v;
@@ -962,7 +1080,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Fuerza nitidez',
+            label: L('Sharpen strength', 'Fuerza nitidez'),
             min: 0,
             max: 0.6,
             step: 0.02,
@@ -974,7 +1092,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Distorsión de barril',
+            label: L('Barrel distortion', 'Distorsión de barril'),
             get: () => state.postfx.lensDistortion,
             set: (v) => {
               state.postfx.lensDistortion = v;
@@ -982,7 +1100,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Aberración cromática',
+            label: L('Chromatic aberration', 'Aberración cromática'),
             get: () => state.postfx.chromaticAberration,
             set: (v) => {
               state.postfx.chromaticAberration = v;
@@ -990,7 +1108,7 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Grano sensor + dither',
+            label: L('Sensor grain + dither', 'Grano sensor + dither'),
             get: () => state.postfx.sensorGrain,
             set: (v) => {
               state.postfx.sensorGrain = v;
@@ -998,7 +1116,7 @@ export function createSceneControls(
           },
           {
             kind: 'range',
-            label: 'Intensidad grano',
+            label: L('Grain strength', 'Intensidad grano'),
             min: 0,
             max: 0.04,
             step: 0.002,
@@ -1012,17 +1130,32 @@ export function createSceneControls(
 
       case 'system':
         return [
-          { kind: 'section', title: 'Vistas del Mundo' },
-          { kind: 'action', label: 'Puente del Diablo', btn: 'Ir', run: () => terrainActions.onJumpView('diablo') },
-          { kind: 'action', label: 'Playa del Silencio', btn: 'Ir', run: () => terrainActions.onJumpView('silencio') },
-          { kind: 'action', label: 'Poza de Gulpiyuri', btn: 'Ir', run: () => terrainActions.onJumpView('gulpiyuri') },
-          { kind: 'action', label: 'Bufones de Pría', btn: 'Ir', run: () => terrainActions.onJumpView('bufones') },
-          { kind: 'action', label: 'Costa de Llanes', btn: 'Ir', run: () => terrainActions.onJumpView('pradera') },
-          { kind: 'section', title: 'Cámara y Rendimiento' },
           {
             kind: 'select',
-            label: 'Modo cámara',
-            options: recordToOptions(CAMERA_MODE_LABELS),
+            label: L('Language', 'Idioma'),
+            options: [
+              { label: 'English (EN)', value: 'en' },
+              { label: 'Español (ES)', value: 'es' },
+            ],
+            get: () => getLang(),
+            set: (v) => {
+              setLang(v as Lang);
+            },
+          },
+          { kind: 'section', title: L('World Views', 'Vistas del Mundo') },
+          { kind: 'action', label: 'Puente del Diablo', btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView('diablo') },
+          { kind: 'action', label: 'Playa del Silencio', btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView('silencio') },
+          { kind: 'action', label: 'Poza de Gulpiyuri', btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView('gulpiyuri') },
+          { kind: 'action', label: 'Bufones de Pría', btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView('bufones') },
+          { kind: 'action', label: 'Costa de Llanes', btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView('pradera') },
+          { kind: 'section', title: L('Camera & Performance', 'Cámara y Rendimiento') },
+          {
+            kind: 'select',
+            label: L('Camera mode', 'Modo cámara'),
+            options: [
+              { label: L('WASD Free-fly (Right-click look)', 'WASD Libre (Clic der: mirar)'), value: 'wasd' },
+              { label: L('Classic Orbit (Right-click)', 'Órbita clásica (Clic der)'), value: 'orbit' },
+            ],
             get: () => state.cameraMode,
             set: (v) => {
               state.cameraMode = v as 'wasd' | 'orbit';
@@ -1030,16 +1163,13 @@ export function createSceneControls(
               syncFromCamera();
               const hint = document.getElementById('controls-hint');
               if (hint) {
-                hint.textContent =
-                  state.cameraMode === 'wasd'
-                    ? 'WASD + Q/E: Mover cámara · Clic der: Mirar · Clic izq: Esculpir / Formaciones · Shift: Invertir / Nivel playa'
-                    : 'Clic izq: Esculpir / Formaciones · Shift: Invertir · Clic der: Orbitar · Rueda: Zoom';
+                hint.textContent = getControlsHint(state.cameraMode);
               }
             },
           },
           {
             kind: 'range',
-            label: 'Velocidad WASD',
+            label: L('WASD speed', 'Velocidad WASD'),
             min: 20,
             max: 260,
             step: 10,
@@ -1050,11 +1180,11 @@ export function createSceneControls(
           },
           {
             kind: 'select',
-            label: 'Escala DPR',
+            label: L('DPR scale', 'Escala DPR'),
             options: [
-              { label: '1.0 (Máx FPS)', value: 1.0 },
-              { label: '1.5 (Equilibrado)', value: 1.5 },
-              { label: '2.0 (Nativo)', value: 2.0 },
+              { label: L('1.0 (Max FPS)', '1.0 (Máx FPS)'), value: 1.0 },
+              { label: L('1.5 (Balanced)', '1.5 (Equilibrado)'), value: 1.5 },
+              { label: L('2.0 (Native)', '2.0 (Nativo)'), value: 2.0 },
             ],
             get: () => state.performance.maxPixelRatio,
             set: (v) => {
@@ -1064,7 +1194,7 @@ export function createSceneControls(
           },
           {
             kind: 'select',
-            label: 'Resolución render',
+            label: L('Render scale', 'Resolución render'),
             options: [
               { label: 'Auto (< 60 FPS)', value: 'auto' },
               { label: '100 %', value: 1 },
@@ -1080,14 +1210,16 @@ export function createSceneControls(
           },
           {
             kind: 'toggle',
-            label: 'Sombras CSM',
+            label: L('CSM shadows', 'Sombras CSM'),
             get: () => state.performance.shadowsEnabled,
             set: (v) => {
               state.performance.shadowsEnabled = v;
               terrainActions.onPerformanceChange();
             },
           },
-          ...(extraSystemItems.length > 0 ? [{ kind: 'section' as const, title: 'Escena (Archivo)' }, ...extraSystemItems] : []),
+          ...(extraSystemActions.length > 0
+            ? [{ kind: 'section' as const, title: L('Scene File', 'Escena (Archivo)') }, ...getExtraSystemItems()]
+            : []),
         ];
     }
   };
@@ -1096,7 +1228,7 @@ export function createSceneControls(
 
   const renderActiveTab = (): void => {
     if (!menuContentEl) return;
-    if (menuTitleEl) menuTitleEl.textContent = TAB_TITLES[activeTab];
+    if (menuTitleEl) menuTitleEl.textContent = getTabTitle(activeTab);
     if (menuPageEl) menuPageEl.textContent = `${TAB_ORDER.indexOf(activeTab) + 1} / ${TAB_ORDER.length}`;
 
     menuContentEl.innerHTML = '';
@@ -1320,11 +1452,8 @@ export function createSceneControls(
     addFolder: () => ({
       add: (obj, key) => ({
         name: (rawLabel: string) => {
-          const clean = rawLabel.replace(/^[^\p{L}\p{N}]+/u, '').trim();
-          extraSystemItems.push({
-            kind: 'action',
-            label: clean,
-            btn: 'Abrir',
+          extraSystemActions.push({
+            id: rawLabel.replace(/^[^\p{L}\p{N}]+/u, '').trim() || key,
             run: () => {
               obj[key]?.();
             },
@@ -1336,13 +1465,19 @@ export function createSceneControls(
     }),
     hide: () => {
       menuEl?.classList.add('hidden');
-      menuToggleBtn?.classList.add('hidden');
+      topRightControls?.classList.add('hidden');
     },
     destroy: () => {
       menuEl?.classList.add('hidden');
     },
   };
 
+  const unsubLang = onLangChange(() => {
+    syncStaticLabels();
+    renderActiveTab();
+  });
+
+  syncStaticLabels();
   syncToolHotbar();
   renderActiveTab();
 
@@ -1426,6 +1561,7 @@ export function createSceneControls(
     update: updateControls,
     syncFromCamera,
     dispose: () => {
+      unsubLang();
       domElement.removeEventListener('pointerdown', onCanvasPointerDown);
       domElement.removeEventListener('wheel', onCanvasWheel);
       window.removeEventListener('pointermove', onWindowPointerMove);

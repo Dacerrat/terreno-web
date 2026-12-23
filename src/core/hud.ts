@@ -1,5 +1,6 @@
 import { Vector2 } from 'three';
 import type { WebGPURenderer } from 'three/webgpu';
+import { L, onLangChange } from './i18n.js';
 import { hideLoading } from './loadingScreen.js';
 
 interface AdapterInfoLike {
@@ -40,7 +41,7 @@ export function showError(message: string): void {
     dot.classList.add('error');
   }
   if (status) {
-    status.textContent = 'WebGPU no disponible';
+    status.textContent = L('WebGPU unavailable', 'WebGPU no disponible');
   }
   if (msgEl) {
     msgEl.textContent = message;
@@ -61,7 +62,7 @@ export function setGpuStatus(text: string, ready = false): void {
 }
 
 export function hideOverlaysForBenchmark(): void {
-  for (const id of ['hud', 'tool-hotbar', 'controls-hint', 'loading']) {
+  for (const id of ['hud', 'top-right-controls', 'tool-hotbar', 'controls-hint', 'loading']) {
     const el = document.getElementById(id);
     if (el) el.style.display = 'none';
   }
@@ -74,7 +75,7 @@ export class Hud {
   private readonly msEl = document.getElementById('ms-value');
   private readonly drawingSize = new Vector2();
   private readonly gpuLabel: string;
-  private readonly cpuThreads: string | null;
+  private readonly cpuCount: number | null;
   private readonly ramLabel: string | null;
   private lastUpdate = 0;
 
@@ -83,16 +84,24 @@ export class Hud {
     private readonly renderer: WebGPURenderer,
   ) {
     this.gpuLabel = formatGpuLabel(adapter);
-    this.cpuThreads = navigator.hardwareConcurrency ? `${navigator.hardwareConcurrency} hilos` : null;
+    this.cpuCount = navigator.hardwareConcurrency || null;
     const deviceMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
     this.ramLabel = typeof deviceMem === 'number' ? `≥${deviceMem} GB RAM` : null;
+    onLangChange(() => {
+      this.updateHardware();
+      const dot = document.getElementById('gpu-dot');
+      if (dot?.classList.contains('ready')) {
+        setGpuStatus(L('WebGPU Active', 'WebGPU Activo'), true);
+      }
+    });
   }
 
   updateHardware(): void {
     if (!this.hwEl) return;
     this.renderer.getDrawingBufferSize(this.drawingSize);
     const resLabel = `${Math.round(this.drawingSize.x)}×${Math.round(this.drawingSize.y)}`;
-    const parts = [this.gpuLabel, resLabel, this.cpuThreads, this.ramLabel].filter(Boolean);
+    const cpuThreads = this.cpuCount ? `${this.cpuCount} ${L('threads', 'hilos')}` : null;
+    const parts = [this.gpuLabel, resLabel, cpuThreads, this.ramLabel].filter(Boolean);
     this.hwEl.textContent = parts.join(' · ');
   }
 
