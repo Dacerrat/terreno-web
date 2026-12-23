@@ -23,12 +23,13 @@ Editor de costa kárstica asturiana en tiempo real, en el navegador: esculpe aca
   - **Aplanar (`Flatten`)**: crea mesetas planas en acantilados o nivela playas al ras del mar con `Shift + Clic`.
   - **Cuevas / 3D (`Caves / 3D`)**: empuja cornisas/voladizos o excava cuevas reales sobre `deltaSDF` con coste constante.
   - **Formaciones (`Formations`)**: **Arco de piedra** (2 clics con previsualización 3D), **Farallón procedural** (4 arquetipos alineados a la tectónica local), **Bufón / Sima**, **Islote costero** y **Gruta marina**.
-- **Interfaz de cámara de campo vintage (EN / ES)**: menú LCD estilo cámara digital retro gastada con 7 pestañas (`BRSH`/`PINC`, `FORM`, `MAP`/`MAPA`, `SKY`/`TIEMPO`, `SEA`/`MAR`, `OPT`/`ÓPT`, `SYS`), barra inferior de herramientas sin ruido visual y **selector de idioma `EN | ES` en vivo** arriba a la derecha (inglés por defecto).
+- **Interfaz de cámara de campo vintage (EN / ES)**: menú LCD estilo cámara digital retro gastada con 8 pestañas (`BRSH`/`PINC`, `FORM`, `MAP`/`MAPA`, `SKY`/`TIEMPO`, `SEA`/`MAR`, `SOUND`/`SONIDO`, `OPT`/`ÓPT`, `SYS`), barra inferior de herramientas sin ruido visual y **selector de idioma `EN | ES` en vivo** arriba a la derecha (inglés por defecto).
 - **Océano espectral FFT (GPU)** en 3 cascadas (`128×128`), refracción en espacio de pantalla con profundidad óptica Beer-Lambert, reflejos planares, Specular AA (Toksvig), frentes de rompiente con *swash* sincronizado sobre la arena mojada y **salpicaduras** contra las rocas.
 - **Ecosistema vegetal PBR 2K (5 especies)**: prado verde asturiano, espigas doradas en colonias Voronoi, cobertura baja de trébol/musgo, helechos atlánticos y matorral volumétrico 3D de tojo/brezo con sombras reales, ondas de viento coherentes y sincronización automática al esculpir.
 - **Luz, cielo y óptica fotográfica**: cielo físico Rayleigh/Mie + **nubes volumétricas 3D (Nubis)** con sombras proyectadas e IBL (PMREM), sombras solares en cascada (CSM), visibilidad del cielo sobre el SDF, ciclo día/noche opcional y suite de **Cámara & Óptica** en `PostFX` (GTAO, SMAA, Bloom HDR, **AgX Punchy**, auto-exposición en cuevas, halation físico, velo solar, viñeteo $\cos^4$, nitidez RCAS, distorsión de barril + aberración cromática opcionales y grano de sensor a 24 Hz).
 - **Tiempo y hora a elegir** (pestaña `TIEMPO`): despejado, nubes y claros, nublado, niebla o temporal, a cualquier hora del día. El sol se desplaza hasta la hora elegida, el objetivo se abre solo cuando falta luz, y en temporal crecen el viento, las olas y la espuma. Cada valor se puede ajustar luego por separado.
-- **Volver al mapa original** (pestaña `MAPA`): quita todo lo esculpido en menos de un segundo, porque solo se rehacen los trozos cambiados, y se puede deshacer.
+- **Volver al mapa original** (pestaña `MAPA`): quita todo lo esculpido en menos de un segundo, porque solo se rehacen los trozos cambiados. Otro botón restaura todas las opciones. Los dos se pueden deshacer.
+- **Sonido sintetizado en el navegador**, sin grabaciones: cada rompiente, cada subida y resaca de cantos y cada golpe contra la roca suena en el sitio y el momento en que se ve, con el retraso de la distancia. El acantilado tapa el mar, las cuevas y las calas devuelven eco, las rachas que mueven la hierba se oyen pasar, y hay gaviotas, grillos y tarabillas. Empieza al primer clic; `M` lo silencia y la pestaña `SONIDO` regula cada parte.
 - **Lugares reales y mapa con relieve IGN**: vistas rápidas (*Puente del Diablo*, *Playa del Silencio*, *Poza de Gulpiyuri*, *Bufones de Pría* y *Costa de Llanes*) y mapa de la **Playa del Silencio (Cudillero)** construido con el modelo de elevaciones del IGN (`?map=playa-silencio`), con paredes de estratos verticales, bloques caídos al pie, playa de cantos con línea de algas/madera y matorral costero adaptado al viento.
 - **Guardar y exportar**: autoguardado en IndexedDB, guardar/cargar escenas `.terreno` (también arrastrando archivos a la ventana) y exportación de la malla a `.glb` desde la pestaña `SYS`.
 
@@ -43,6 +44,7 @@ Editor de costa kárstica asturiana en tiempo real, en el navegador: esculpe aca
 | Cambiar de herramienta | **1–6** (atajos silenciosos) |
 | Radio del pincel | **`[`** y **`]`** |
 | Cancelar arco (2 clics) | **Esc** o clic derecho |
+| Silenciar | **M** |
 
 ### Parámetros de URL
 
@@ -75,6 +77,7 @@ src/
   scene/               océano espectral FFT (GPU), agua del horizonte, espuma y salpicaduras
   render/              PostFX fotográfico (GTAO, Bloom, Halation, Glare, AgX Punchy, RCAS, SMAA, grano)
   lighting/            visibilidad del cielo y sombra del sol trazadas sobre el SDF
+  audio/               síntesis de mar, viento, piedras y animales, y mezcla 3D según lo que hay alrededor
   atmosphere/          cielo físico, nubes volumétricas 3D, niebla marina, sol CSM, ciclo día/noche e IBL
   rocks/               rocas de orilla compactadas con LOD, escollos y bloques caídos
   vegetation/          ecosistema procedural PBR 2K de 5 especies con viento coherente

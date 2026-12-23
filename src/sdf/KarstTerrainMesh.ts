@@ -363,7 +363,7 @@ export class KarstTerrainMesh {
 
     // Fragment textures must stay <= 16, the limit every WebGPU device guarantees:
     // cliffPale (diff+height, nor), noise lattice, cliffSlate (diff, nor), sand (diff, nor), grass (diff, nor),
-    // weather2D (cloud shadow), foamTex (beach swash), 3 shadow cascades, PMREM envMap, BRDF table.
+    // CloudShade map (cloud shadow), foamTex (beach swash), 3 shadow cascades, PMREM envMap, BRDF table.
     const cliffPaleRaw = texture(textures.cliffPale.diffHeight, uvX)
       .xyz.mul(triWeights.x)
       .add(texture(textures.cliffPale.diffHeight, uvY).xyz.mul(triWeights.y))

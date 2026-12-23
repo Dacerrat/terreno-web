@@ -278,6 +278,16 @@ body {
   display: none;
 }
 
+#sound-btn {
+  min-width: 34px;
+  padding: 5px 9px;
+  font-size: 14px;
+}
+#sound-btn:not(.active) {
+  color: var(--lcd-muted);
+  text-decoration: line-through;
+}
+
 .lang-switch {
   display: inline-flex;
   align-items: center;

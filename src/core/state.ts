@@ -289,6 +289,15 @@ export function createInitialState(): AtmosphereState {
   };
 }
 
+/** Gives `to` every option of `from`, inside the very objects that the rest of the app holds on to. */
+export function copyOptions(from: AtmosphereState, to: AtmosphereState): void {
+  const own = to as unknown as Record<string, unknown>;
+  for (const [key, value] of Object.entries(from)) {
+    if (value !== null && typeof value === 'object') Object.assign(own[key] as object, structuredClone(value));
+    else own[key] = value;
+  }
+}
+
 /** The sea settings with what the weather makes of them. */
 export function seaSettings({ water, swell, whitecaps }: AtmosphereState): WaterSettingsState {
   return { ...water, waveHeight: Math.min(2.4, water.waveHeight * swell), foamIntensity: water.foamIntensity * whitecaps };

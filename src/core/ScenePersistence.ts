@@ -14,7 +14,7 @@ import {
   serializeScene,
   timestampedName,
 } from './sceneIO.js';
-import { createInitialState, type AtmosphereState } from './state.js';
+import type { AtmosphereState } from './state.js';
 import { L } from './i18n.js';
 import { type MapId, rememberMap } from './maps.js';
 
@@ -81,6 +81,8 @@ interface PersistenceDeps {
   openMap: (id: MapId, scene: LoadedScene | null) => Promise<void>;
   /** The open map without anything sculpted on it. */
   resetGround: () => Promise<unknown>;
+  /** Every option as it comes, and the scene with them. */
+  resetOptions: () => void;
   isBusy: () => boolean;
   /** Re-applies everything derived from `state` (GUI, exposure, brush cursor...). */
   onSettingsApplied: () => void;
@@ -160,9 +162,8 @@ export class ScenePersistence {
 
   /** The current map and the settings as they come, and forget its autosave. */
   async startOver(): Promise<void> {
-    const { state, karstWorld, resetGround } = this.d;
-    applySettings(state, pickSettings(createInitialState()));
-    this.d.onSettingsApplied();
+    const { karstWorld, resetGround, resetOptions } = this.d;
+    resetOptions();
     await resetGround();
     void autosaveStore.clear(karstWorld.mapId).catch(() => undefined);
     this.savedKey = this.currentKey();

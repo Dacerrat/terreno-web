@@ -5,6 +5,7 @@ import type { AtmosphereState, BrushTool, FormationKind, WeatherName } from './s
 import { applyTimeOfDay, applyWeather, WEATHER_NAMES } from './state.js';
 import { getControlsHint, getLang, L, onLangChange, setLang, type Lang } from './i18n.js';
 import { isRealMap, type MapId, REAL_MAPS, type RealMapId } from './maps.js';
+import type { SoundSettings } from '../audio/soundSettings.js';
 
 /** Minimal adapter compatible with ScenePersistence.ts (`gui.addFolder().add().name()`). */
 export interface GuiFolderAdapter {
@@ -36,7 +37,12 @@ export interface TerrainActions {
   onPresetReal: (id: RealMapId) => void;
   /** The open map without anything sculpted on it. */
   onResetMap: () => void;
+  /** Every option as it comes; the ground stays. */
+  onResetOptions: () => void;
   currentMap: () => MapId;
+  /** Changed in place; `onSoundChange` makes it heard. */
+  sound: SoundSettings;
+  onSoundChange: () => void;
   onErodeBurst: () => void;
   onBrushSettingsChange: () => void;
   onRocksSettingsChange: () => void;
@@ -51,7 +57,7 @@ export interface TerrainActions {
   onPerformanceChange: () => void;
 }
 
-type TabId = 'terrain' | 'formations' | 'map' | 'atmo' | 'water' | 'optics' | 'system';
+type TabId = 'terrain' | 'formations' | 'map' | 'atmo' | 'water' | 'sound' | 'optics' | 'system';
 
 type MenuItem =
   | { kind: 'section'; title: string }
@@ -113,7 +119,7 @@ const TOOL_ORDER: BrushTool[] = [
   'formation',
 ];
 
-const TAB_ORDER: TabId[] = ['terrain', 'formations', 'map', 'atmo', 'water', 'optics', 'system'];
+const TAB_ORDER: TabId[] = ['terrain', 'formations', 'map', 'atmo', 'water', 'sound', 'optics', 'system'];
 
 function getTabTitle(tab: TabId): string {
   switch (tab) {
@@ -122,6 +128,7 @@ function getTabTitle(tab: TabId): string {
     case 'map': return L('Map', 'Mapa');
     case 'atmo': return L('Weather & Time of Day', 'Tiempo y Hora');
     case 'water': return L('Sea Options', 'Opciones de Mar');
+    case 'sound': return L('Sound', 'Sonido');
     case 'optics': return L('Camera & Optics', 'Cámara y Óptica');
     case 'system': return L('Views & System', 'Vistas y Sistema');
   }
@@ -134,6 +141,7 @@ function getTabShortLabel(tab: TabId): string {
     case 'map': return L('MAP', 'MAPA');
     case 'atmo': return L('SKY', 'TIEMPO');
     case 'water': return L('SEA', 'MAR');
+    case 'sound': return L('SOUND', 'SONIDO');
     case 'optics': return L('OPT', 'ÓPT');
     case 'system': return 'SYS';
   }
@@ -399,6 +407,25 @@ export function createSceneControls(
       btn.blur();
     });
   }
+
+  const soundButton = document.getElementById('sound-btn') as HTMLButtonElement | null;
+  const syncSoundButton = (): void => {
+    if (!soundButton) return;
+    const { on } = terrainActions.sound;
+    soundButton.classList.toggle('active', on);
+    soundButton.setAttribute('aria-pressed', String(on));
+    soundButton.title = on ? L('Mute (M)', 'Silenciar (M)') : L('Turn the sound on (M)', 'Activar el sonido (M)');
+  };
+  const setSound = (on: boolean): void => {
+    terrainActions.sound.on = on;
+    terrainActions.onSoundChange();
+    syncSoundButton();
+    syncRows();
+  };
+  soundButton?.addEventListener('click', () => {
+    soundButton.blur();
+    setSound(!terrainActions.sound.on);
+  });
 
   const syncToolHotbar = (): void => {
     for (const btn of toolButtons) {
@@ -765,6 +792,15 @@ export function createSceneControls(
             ),
             run: () => terrainActions.onResetMap(),
           },
+          {
+            kind: 'button',
+            label: L('Restore the options', 'Restaurar las opciones'),
+            note: L(
+              'Weather, sea, camera, performance and brushes as they came. The ground is left alone.',
+              'Tiempo, mar, cámara, rendimiento y pinceles como venían. El terreno no se toca.',
+            ),
+            run: () => terrainActions.onResetOptions(),
+          },
           { kind: 'section', title: L('Change map', 'Cambiar de mapa') },
           load('karst', L('Asturian Coast', 'Costa Asturiana'), () => terrainActions.onPresetCala()),
           ...(Object.keys(REAL_MAPS) as RealMapId[]).map((id) =>
@@ -1034,6 +1070,36 @@ export function createSceneControls(
             },
           },
         ];
+
+      case 'sound': {
+        const { sound } = terrainActions;
+        const part = (label: string, key: 'volume' | 'sea' | 'wind' | 'animals'): MenuItem => ({
+          kind: 'range',
+          label,
+          min: 0,
+          max: 100,
+          step: 5,
+          unit: '%',
+          get: () => sound[key] * 100,
+          set: (v) => {
+            sound[key] = v / 100;
+            terrainActions.onSoundChange();
+          },
+        });
+        return [
+          {
+            kind: 'toggle',
+            label: L('Sound (M)', 'Sonido (M)'),
+            get: () => sound.on,
+            set: (v) => setSound(v),
+          },
+          part(L('Volume', 'Volumen'), 'volume'),
+          { kind: 'section', title: L('What is heard', 'Qué se oye') },
+          part(L('Sea', 'Mar'), 'sea'),
+          part(L('Wind & plants', 'Viento y plantas'), 'wind'),
+          part(L('Animals', 'Animales'), 'animals'),
+        ];
+      }
 
       case 'optics':
         return [
@@ -1545,6 +1611,7 @@ export function createSceneControls(
   });
 
   const refreshGUI = (): void => {
+    syncStaticLabels();
     syncToolHotbar();
     renderActiveTab();
   };
@@ -1604,10 +1671,12 @@ export function createSceneControls(
 
   const unsubLang = onLangChange(() => {
     syncStaticLabels();
+    syncSoundButton();
     renderActiveTab();
   });
 
   syncStaticLabels();
+  syncSoundButton();
   syncToolHotbar();
   renderActiveTab();
 
@@ -1645,6 +1714,11 @@ export function createSceneControls(
       if (e.code === 'Space' || e.code.startsWith('Arrow')) {
         e.preventDefault();
       }
+      return;
+    }
+
+    if (e.code === 'KeyM' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      setSound(!terrainActions.sound.on);
       return;
     }
 

@@ -24,13 +24,15 @@ import { createSceneControls, type SceneControls, type WorldViewId } from './cor
 import { Hud, hideOverlaysForBenchmark, setGpuStatus, showError } from './core/hud.js';
 import { L } from './core/i18n.js';
 import { createAssetLoadingManager, hideLoading, loadingSteps, nextPaint, setLoading, showLoading } from './core/loadingScreen.js';
+import { loadSoundSettings, saveSoundSettings } from './audio/soundSettings.js';
+import { SoundScape } from './audio/SoundScape.js';
 import { MapLoader } from './core/MapLoader.js';
 import { isRealMap, lastMap, type MapId, REAL_MAPS, rememberMap } from './core/maps.js';
 import { SculptInteraction } from './core/SculptInteraction.js';
 import { hideToast, importIntoWorld, loadAutosave, ScenePersistence, showToast } from './core/ScenePersistence.js';
 import type { LoadedScene } from './core/sceneIO.js';
 import { applySettings } from './core/sceneIO.js';
-import { advanceDayCycle, applyTimeOfDay, createInitialState, seaSettings } from './core/state.js';
+import { advanceDayCycle, applyTimeOfDay, type AtmosphereState, copyOptions, createInitialState, seaSettings } from './core/state.js';
 import { TerrainSync } from './core/TerrainSync.js';
 import { BeachStones } from './rocks/BeachStones.js';
 import { CliffRocksGPU, ROCK_DETAIL_LAYER } from './rocks/CliffRocksGPU.js';
@@ -39,7 +41,7 @@ import { loadRockAssets } from './rocks/rockAssets.js';
 import { StoneArchManager } from './rocks/StoneArchManager.js';
 import { HorizonWater } from './scene/HorizonWater.js';
 import { KarstSDFWorld } from './sdf/KarstSDF.js';
-import type { KarstWorldSnapshot } from './sdf/karstTypes.js';
+import { type KarstWorldSnapshot, SDF_HALF_XZ } from './sdf/karstTypes.js';
 import { KarstTerrainMesh } from './sdf/KarstTerrainMesh.js';
 import { TerrainGPU } from './terrain/TerrainGPU.js';
 import { TerrainMesh } from './terrain/TerrainMesh.js';
@@ -401,6 +403,26 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  /** Sets every option and brings up to date whatever hangs from the ones that changed. */
+  const applyOptions = (next: AtmosphereState): void => {
+    const was = structuredClone(state);
+    copyOptions(next, state);
+    state.dayCycle.heading = null;
+    const { terrain: t, vegetation: v } = state;
+    if (t.sdfFracture !== was.terrain.sdfFracture || t.sdfNotchDepth !== was.terrain.sdfNotchDepth || t.strataAngleDeg !== was.terrain.strataAngleDeg) {
+      const half = SDF_HALF_XZ;
+      sync.markRegionDirty({ minX: -half, maxX: half, minZ: -half, maxZ: half }, focusX(), focusZ());
+    }
+    if (t.rocksEnabled !== was.terrain.rocksEnabled || t.rockDensity !== was.terrain.rockDensity) sync.rebuildRocksAndShadows();
+    if (v.enabled !== was.vegetation.enabled || v.density !== was.vegetation.density) sync.rebuildAllGrass();
+    syncPerformance();
+    syncCameraAndExposure();
+    syncBrushVisuals();
+    controls.syncFromCamera();
+    controls.refreshGUI();
+    interaction.rayPickDirty = true;
+  };
+
   /** Panel buttons: maps open as they were left. */
   const switchMap = async (id: MapId): Promise<void> => {
     if (karstWorld.mapId === id) return;
@@ -439,6 +461,23 @@ async function bootstrap(): Promise<void> {
     showToast(done, { label: L('Undo', 'Deshacer'), run: () => void undo() }, 14000);
   };
 
+  // ---- Sound ----
+  const soundSettings = loadSoundSettings();
+  const sound = new SoundScape(
+    {
+      world: karstWorld,
+      waves: horizonWater.coastalWaves,
+      spray: seaSpray,
+      windDir: horizonWater.uWindDir,
+      state,
+      brush: () => (interaction.isSculpting && isSDF() ? karstTerrain.uPickPos.value : null),
+    },
+    soundSettings,
+  );
+  if (!isBenchmarkMode) {
+    for (const gesture of ['pointerdown', 'keydown'] as const) window.addEventListener(gesture, () => sound.wake(), { capture: true });
+  }
+
   controls = createSceneControls(camera, renderer.domElement, state, syncCameraAndExposure, {
     onTerrainModeChange: () => {
       sync.syncTerrainModeVisibility();
@@ -476,7 +515,21 @@ async function bootstrap(): Promise<void> {
         sync.rebuildRocksAndShadows();
       }
     },
+    onResetOptions: () => {
+      const was = structuredClone(state);
+      applyOptions(createInitialState());
+      showToast(
+        L('Every option is as it came.', 'Todas las opciones están como venían.'),
+        { label: L('Undo', 'Deshacer'), run: () => applyOptions(was) },
+        14000,
+      );
+    },
     currentMap: () => karstWorld.mapId,
+    sound: soundSettings,
+    onSoundChange: () => {
+      sound.setSettings(soundSettings);
+      saveSoundSettings(soundSettings);
+    },
     onPresetFlat: () => {
       if (isSDF()) {
         // It takes the place of the island, which stays a click away.
@@ -584,6 +637,7 @@ async function bootstrap(): Promise<void> {
     karstTerrain,
     openMap,
     resetGround: () => replaceGround(() => maps.restoreGround()),
+    resetOptions: () => applyOptions(createInitialState()),
     isBusy: () => openingMap || interaction.isSculpting || karstTerrain.hasPendingChunks(),
     onSettingsApplied: () => {
       controls.refreshGUI();
@@ -655,6 +709,7 @@ async function bootstrap(): Promise<void> {
       grass: proceduralGrass.group,
       spray: seaSpray.sprite,
       oldTerrain: terrainMesh.mesh,
+      sound,
     };
   }
 
@@ -715,7 +770,8 @@ async function bootstrap(): Promise<void> {
     }
 
     seaSpray.sprite.visible = state.water.spray;
-    seaSpray.update(sunLighting.sunLight, sunLighting.hemiLight, sea.waveHeight, now);
+    seaSpray.update(sunLighting.sunLight, sunLighting.hemiLight, sea.waveHeight, now, horizonWater.coastalWaves.coast);
+    if (!isBenchmarkMode) sound.update(elapsedSeconds, camera);
     if (!interaction.isSculpting) {
       skyVisBaker.update(now, uniforms.uSunDir.value, sunLighting.sunLight);
     }
@@ -726,6 +782,7 @@ async function bootstrap(): Promise<void> {
     renderedFrames++;
     if (renderedFrames === 2) {
       hideLoading();
+      if (!isBenchmarkMode) sound.prepare();
     }
     if (isBenchmarkMode && renderedFrames === 4) {
       document.body.dataset.renderReady = 'true';

@@ -105,6 +105,46 @@ const hash11 = (v: Node<'float'>): Node<'float'> => {
   return fract(q.mul(q.add(q)));
 };
 
+/** Metres of sea before the crest of a wave at a point, and its place in the wave where it topples. Twin of `waveShape`. */
+export function breakingAt(depth: number, energy: number, wind: number, waveHeight: number): { height: number; front: number } {
+  const ramp = (a: number, b: number, x: number): number => {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  const green = Math.min(1.7, Math.max(1, Math.pow(9 / Math.max(depth, 0.3), 0.25)));
+  const height = (0.55 + wind) * waveHeight * (0.05 + 0.95 * Math.sqrt(energy)) * green * (1 - ramp(5.5, 15, depth));
+  const steep = ramp(0.1, 0.62, height / Math.max(depth, 0.12));
+  return { height, front: (0.5 - 0.21 * steep) * 0.6 };
+}
+
+/** Twin of `waveSize`. */
+export function waveSizeAt(x: number, z: number, idx: number): number {
+  const fr = (v: number): number => v - Math.floor(v);
+  const p = fr((idx * 7.3 + 3.1) * 0.1031);
+  const q = p * (p + 33.33);
+  const along = Math.sin(x * 0.047 + idx * 2.4) * Math.sin(z * 0.039 - idx * 1.7);
+  return Math.min(1.3, Math.max(0.12, 0.45 + 0.55 * fr(q * (q + q)) + along * 0.34));
+}
+
+/** Seconds by which crests wander from the straight line. Twin of `wander` in `coastalClock`. */
+const wanderAt = (x: number, z: number): number =>
+  0.42 * (Math.sin(x * 0.041 + Math.sin(z * 0.033) * 1.9) + Math.sin(z * 0.057 - Math.sin(x * 0.026) * 2.3));
+
+/** The coast as the swell finds it, for what has to happen in step with the waves outside the shaders. */
+export interface CoastField {
+  /** Cells along each side, their size, and the position of the first (metres). */
+  n: number;
+  cell: number;
+  start: number;
+  depth: Float32Array;
+  /** 0-1: open to the swell or sheltered. */
+  energy: Float32Array;
+  /** Seconds: wave `idx` is at phase `u` when the water clock reads `arrival + (idx + u - 64) * SWELL_PERIOD`. */
+  arrival: Float32Array;
+  /** Goes up with each solve. */
+  version: number;
+}
+
 /** Height factor of wave number `idx` at a point: sets of bigger and smaller waves, uneven along the crest. */
 export const waveSize = Fn(([xz, idx]: [Node<'vec2'>, Node<'float'>]) => {
   const along = sin(xz.x.mul(0.047).add(idx.mul(2.4))).mul(sin(xz.y.mul(0.039).sub(idx.mul(1.7))));
@@ -233,6 +273,8 @@ export class CoastalWaves {
   private readonly time = new Float32Array(N * N);
   private readonly energy = new Float32Array(N * N);
   private job: Generator<void, void> | null = null;
+  /** Null until the first solve is done. */
+  public coast: CoastField | null = null;
   /** Milliseconds of work in the last solve, spread over many frames (profiling). */
   public lastSolveMs = 0;
 
@@ -349,6 +391,7 @@ export class CoastalWaves {
     yield;
 
     // 4. Pack.
+    const arrival = new Float32Array(N * N);
     const out = field.image.data as unknown as Uint16Array;
     const at = (i: number, j: number) => time[Math.max(0, Math.min(N - 1, j)) * N + Math.max(0, Math.min(N - 1, i))];
     for (let j = 0; j < N; j++) {
@@ -365,6 +408,8 @@ export class CoastalWaves {
           gz *= cap / len;
         }
         const residual = Math.max(-400, Math.min(400, c - 1000 - plane(i, j)));
+        const [x, z] = [i * CELL - TERRAIN_HALF_WORLD, j * CELL - TERRAIN_HALF_WORLD];
+        arrival[n] = residual + plane(i, j) + wanderAt(x, z);
         out[n * 4] = DataUtils.toHalfFloat(residual);
         out[n * 4 + 1] = DataUtils.toHalfFloat(energy[n]);
         out[n * 4 + 2] = DataUtils.toHalfFloat(gx);
@@ -373,6 +418,15 @@ export class CoastalWaves {
     }
     field.needsUpdate = true;
     uSwellDir.value.set(dx, dz);
+    this.coast = {
+      n: N,
+      cell: CELL,
+      start: -TERRAIN_HALF_WORLD,
+      depth: depth.slice(),
+      energy: energy.slice(),
+      arrival,
+      version: (this.coast?.version ?? 0) + 1,
+    };
   }
 
   /** Fast sweeping (Zhao 2005) of the eikonal equation; cells with `slow` 0 are walls. */
