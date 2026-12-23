@@ -2,7 +2,7 @@ import { Euler, MOUSE, PerspectiveCamera, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { formatHour } from '../atmosphere/solarPosition.js';
 import type { AtmosphereState, BrushTool, FormationKind, WeatherName } from './state.js';
-import { applyTimeOfDay, applyWeather, WEATHER_NAMES } from './state.js';
+import { applyGale, applyTimeOfDay, applyWeather, WEATHER_NAMES } from './state.js';
 import { getControlsHint, getLang, L, onLangChange, setLang, type Lang } from './i18n.js';
 import { isRealMap, type MapId, REAL_MAPS, type RealMapId } from './maps.js';
 import type { SoundSettings } from '../audio/soundSettings.js';
@@ -153,7 +153,8 @@ function getWeatherLabel(w: WeatherName): string {
     case 'fair': return L('Fair', 'Nubes y claros');
     case 'overcast': return L('Overcast', 'Nublado');
     case 'fog': return L('Fog', 'Niebla');
-    case 'storm': return L('Storm', 'Temporal');
+    case 'gale': return L('Gale', 'Temporal');
+    case 'storm': return L('Thunderstorm', 'Tormenta');
   }
 }
 
@@ -825,6 +826,16 @@ export function createSceneControls(
             options: WEATHER_NAMES.map((w) => ({ label: getWeatherLabel(w), value: w })),
             isOn: (v) => state.weather === v,
             set: (v) => applyWeather(state, v as WeatherName),
+          },
+          {
+            kind: 'range',
+            label: L('Gale (wind & sea)', 'Temporal (mar)'),
+            min: 0,
+            max: 100,
+            step: 5,
+            unit: '%',
+            get: () => state.gale * 100,
+            set: (v) => applyGale(state, v / 100),
           },
           { kind: 'section', title: L('Time of day', 'Hora del día') },
           {

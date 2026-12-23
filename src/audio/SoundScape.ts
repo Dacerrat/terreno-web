@@ -583,7 +583,7 @@ export class SoundScape {
   private wildlife(ctx: AudioContext, bank: SoundBank, now: number, roof: number): void {
     const { state } = this.from;
     const day = ramp(-3, 3, state.sunElevation);
-    const calm = { clear: 1, fair: 1, overcast: 0.8, fog: 0.6, storm: 0.25 }[state.weather];
+    const calm = ({ clear: 1, fair: 1, overcast: 0.8, fog: 0.6, gale: 0.8, storm: 0.8 })[state.weather] * (1 - 0.8 * Math.max(ramp(0.35, 0.8, state.gale), ramp(0, 0.3, state.storm)));
     const { x, y, z } = this.ear;
     if (this.settings.animals > 0 && day > 0.2 && now > this.nextGull) this.gull(ctx, bank, now, calm, y);
 

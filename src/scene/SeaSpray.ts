@@ -5,11 +5,15 @@ import {
   InstancedBufferAttribute,
   NormalBlending,
   Sprite,
+  TextureLoader,
 } from 'three';
 import {
+  abs,
+  atan,
   cameraPosition,
   cameraFar,
   cameraNear,
+  cameraViewMatrix,
   clamp,
   dot,
   exp,
@@ -27,26 +31,30 @@ import {
   pow,
   sin,
   smoothstep,
+  step,
+  texture,
   uint,
   uniform,
   uv,
+  varying,
   vec2,
   vec3,
+  vec4,
   viewportDepthTexture,
 } from 'three/tsl';
 import { SpriteNodeMaterial } from 'three/webgpu';
 import type Node from 'three/src/nodes/core/Node.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
-import { valueNoise2D } from '../terrain/cliffGeology.js';
 import type { AtmosphereUniforms } from '../atmosphere/atmosphereParams.js';
 import { type CoastField, SWELL_PERIOD, waveSize, waveSizeAt } from './CoastalWaves.js';
 import type { HorizonWater } from './HorizonWater.js';
 
 import { seaSunVisibilityAt, skyVisibilityAt } from '../lighting/skyVisibility.js';
 const MAX_SITES = 260;
-const PARTICLES_PER_SITE = 36;
-const MAX_PARTICLES = MAX_SITES * PARTICLES_PER_SITE;
+const MAX_PARTICLES = 24000;
+/** Those of one rock: all there are room for, and not more than it takes to look like water. */
+const perSite = (sites: number): number => Math.min(320, Math.floor(MAX_PARTICLES / Math.max(1, sites)));
 const SCAN_STEP = 2.5; // metres between coastline probes
 const SCAN_CELLS_PER_FRAME = 3500;
 const MIN_SITE_SPACING = 7.0;
@@ -96,7 +104,7 @@ export class SeaSpray {
   public readonly sprite: Sprite;
 
   private readonly siteAttr: InstancedBufferAttribute; // origin.x, origin.z, outward angle, seed
-  private readonly paramAttr: InstancedBufferAttribute; // windward 0-1, lateral jitter, speed rand, size rand
+  private readonly paramAttr: InstancedBufferAttribute; // windward 0-1, which jet, place along it, chance
   private readonly timingAttr: InstancedBufferAttribute; // per site: arrival of the waves, luck
   private readonly uSunLight = uniform(new Color(1, 1, 1));
   private readonly uSkyLight = uniform(new Color(1, 1, 1));
@@ -110,6 +118,7 @@ export class SeaSpray {
   /** Where it can happen now. */
   public sites: readonly SpraySite[] = [];
   private facing: number[] = [];
+  private readonly pictures = new TextureLoader().load(`${import.meta.env.BASE_URL}textures/spray.webp`);
   private coastVersion = -1;
 
   constructor(
@@ -138,77 +147,95 @@ export class SeaSpray {
     const timing = instancedBufferAttribute(this.timingAttr, 'vec2') as unknown as Node<'vec2'>;
     const clock = uniforms.uTime.sub(timing.x).div(SWELL_PERIOD).add(64 - CREST);
     const eventIdx = floor(clock);
-    const delay = seed.mul(0.35); // the burst unfolds over a third of a second
-    const age = fract(clock).mul(SWELL_PERIOD).sub(delay);
+    const age = fract(clock).mul(SWELL_PERIOD);
     const hitChance = mix(float(0.22), float(0.7), windward).mul(min(this.uStrength, 1.3));
     const hit = luckNode(eventIdx, timing.y).lessThan(hitChance).select(float(1.0), float(0.0));
     const eventPower = mix(float(0.55), float(1.0), luckNode(eventIdx, timing.y.add(65536)))
       .mul(clamp(waveSize(site.xy, eventIdx).mul(0.75).add(0.4), 0.45, 1.25));
 
-    // Three kinds of particle, so a burst reads as one plume from any distance:
-    //  core    - dense white water thrown up the face, collapsing back (the part you see from afar)
-    //  droplet - small flung drops, close-range detail
-    //  mist    - faint veil left hanging and drifting downwind
-    const kind = fract(seed.mul(13.7).add(prm.w.mul(0.31)));
-    const isCore = kind.lessThan(0.42).select(float(1.0), float(0.0));
-    const isMist = kind.greaterThan(0.78).select(float(1.0), float(0.0));
-    const pick = (core: number, drop: number, mist: number) =>
-      mix(mix(float(drop), float(core), isCore), float(mist), isMist);
+    // Four kinds of picture (see scripts/paint-spray-atlas.py), so that a burst reads as one body of water:
+    //  sheet  - the wall of white water that goes up first, right off the rock
+    //  finger - clumps strung along a few jets, the fast ones ahead: they draw out into ragged fingers
+    //  fall   - streaks of drops on their way down
+    //  mist   - what is left hanging, that the wind carries off
+    const share = seed.toVar();
+    const isSheet = step(share, 0.14);
+    const isFinger = step(0.14, share).mul(step(share, 0.64));
+    const isFall = step(0.64, share).mul(step(share, 0.87));
+    const isMist = step(0.87, share);
+    const pick = (sheet: number, finger: number, fall: number, mist: number): Node<'float'> =>
+      isSheet.mul(sheet).add(isFinger.mul(finger)).add(isFall.mul(fall)).add(isMist.mul(mist));
+    const any = (a: Node<'float'>, b: number): Node<'float'> => fract(sin(a.mul(12.9898).add(b)).mul(43758.5453));
 
-    const life = mix(pick(1.3, 0.9, 2.4), pick(2.0, 1.6, 3.6), prm.w);
     const power = mix(float(0.5), float(1.0), windward).mul(this.uStrength).mul(eventPower);
-    // Core rises up the wall as a column: little outward or lateral speed.
-    const vUp = mix(pick(6.0, 3.5, 2.5), pick(12.0, 9.0, 5.0), prm.z).mul(power);
-    const vOut = mix(float(0.3), pick(1.0, 2.6, 1.6), fract(seed.mul(7.13))).mul(power);
-    const vLat = prm.y.mul(pick(0.5, 1.4, 1.0));
-    const gravity = pick(5.5, 4.9, 0.8);
-    const windU = vec3(this.windDir.x, float(0.0), this.windDir.y);
-    const ageC = max(age, 0.0);
+    // Metres it goes up, and the speed that takes: a wave stopped short by a wall shoots up far faster than it came.
+    const height = min(pow(power, 1.6).mul(6.0).add(0.7), 32.0);
+    const speed = pow(height.mul(19.6), 0.5);
+    const flight = speed.div(4.9);
 
-    const start = origin.add(outward.mul(0.15)).add(lateralDir.mul(prm.y.mul(pick(1.0, 1.6, 1.8))));
-    const pos = start
-      .add(outward.mul(vOut.mul(ageC)))
-      .add(lateralDir.mul(vLat.mul(ageC)))
-      .add(windU.mul(uniforms.uWindSpeed.mul(pick(0.8, 1.0, 2.2)).mul(ageC).mul(ageC)))
-      .add(vec3(0.0, 1.0, 0.0).mul(vUp.mul(ageC).sub(ageC.mul(ageC).mul(gravity))));
+    // Each jet has its own place along the wall, lean and speed, new with every wave.
+    const jet = floor(prm.y.mul(9.0)).add(eventIdx.mul(9.0).mod(911.0)).add(timing.y.mod(97.0).mul(3.0));
+    const ahead = prm.z; // 0 at the tip of its jet, 1 at the tail
+    const slower = isFinger.mul(ahead.mul(-0.52)).add(isSheet.mul(ahead.mul(-0.5).sub(0.12))).add(isFall.mul(ahead.mul(-0.36))).add(isMist.mul(any(seed, 7.4).mul(-0.72).sub(0.2))).add(1.0);
+    const vUp = speed.mul(any(jet, 1.7).mul(0.42).add(0.58)).mul(slower);
+    const spread = power.mul(2.2).add(2.6);
+    const vAlong = any(jet, 4.3).sub(0.5).mul(speed).mul(0.42).add(prm.w.sub(0.5).mul(speed).mul(0.1));
+    const vOut = speed.mul(any(jet, 9.1).mul(0.16).add(0.05));
+    const t = max(age.sub(ahead.mul(pick(0.12, 0.2, 0.3, 0.5))), 0.0);
+    // Mist hangs: it stops short and drifts instead of falling.
+    const drag = exp(t.mul(-1.6)).oneMinus().div(1.6);
+    const reach = mix(t, drag, isMist);
+    const rise = vUp.mul(reach).sub(t.mul(t).mul(pick(4.9, 4.9, 4.9, 0.12)));
+    // Wind that runs into the wall turns up along it, and takes the spray over the edge.
+    const wind = vec3(this.windDir.x, float(0.0), this.windDir.y);
+    const into = max(dot(outward, wind).negate(), 0.0);
+    const windU = wind.add(outward.mul(into)).add(vec3(0.0, 1.0, 0.0).mul(into.mul(0.55)));
+    const blown = uniforms.uWindSpeed.mul(pick(0.35, 0.5, 1.0, 2.6)).mul(mix(t.mul(t).mul(0.8), t, isMist));
+    const pos = origin
+      .add(vec3(0.0, 1.0, 0.0).mul(rise.add(uniforms.uWindSpeed.mul(0.35))))
+      .add(outward.mul(vOut.mul(reach).add(0.15)))
+      .add(lateralDir.mul(any(jet, 7.7).sub(0.5).mul(spread).mul(1.7).add(vAlong.mul(reach)).add(prm.w.sub(0.5).mul(pick(1.5, 0.7, 2.6, 13.0)))))
+      .add(windU.mul(blown));
     material.positionNode = pos;
 
-    const grow = float(1.0).add(ageC.mul(pick(0.45, 0.2, 1.0)));
-    const baseSize = mix(pick(0.6, 0.1, 1.4), pick(1.25, 0.26, 2.4), prm.w);
-    // Never smaller than ~4 px: sub-pixel droplets shimmer as they move. Grow the quad instead and
-    // lower its opacity by the area ratio, so the energy on screen stays the same.
-    const rawSize = baseSize.mul(grow).mul(power.mul(0.4).add(0.7));
+    // It spreads as it flies. Never smaller than some 4 px: specks would shimmer; they grow and fade in proportion.
+    const bulk = pow(height, 0.5);
+    const rawSize = bulk.mul(mix(pick(0.62, 0.16, 0.42, 1.0), pick(1.15, 0.42, 0.8, 1.9), any(seed, 3.1))).mul(t.mul(pick(1.0, 0.85, 0.5, 0.45)).add(pick(0.55, 0.6, 0.9, 0.5)));
     const camDist = length(pos.sub(cameraPosition));
     const drawSize = max(rawSize, camDist.mul(0.0035));
-    const coverage = rawSize.div(drawSize).pow(2.0);
-    // Core jets and droplets are stretched along their (mostly vertical) motion: streaks, not cotton balls.
-    material.scaleNode = vec2(drawSize.mul(pick(0.75, 0.5, 1.0)), drawSize.mul(pick(1.5, 1.9, 1.0)));
-    const tilt = fract(seed.mul(3.7)).sub(0.5).mul(0.45);
-    material.rotationNode = mix(tilt, seed.mul(6.283), isMist);
+    const thinner = rawSize.div(drawSize).pow(2.0);
+    // Threads of water point where they fly.
+    const flying = outward.mul(vOut).add(lateralDir.mul(vAlong)).add(vec3(0.0, 1.0, 0.0).mul(vUp.sub(t.mul(9.8)))).add(windU.mul(uniforms.uWindSpeed));
+    const seen = cameraViewMatrix.mul(vec4(flying, 0.0)).xy;
+    const heading = atan(seen.x.negate(), abs(seen.y).add(0.5));
+    material.rotationNode = varying(heading.mul(isMist.oneMinus()).add(isMist.mul(any(seed, 5.3).mul(6.283))).add(any(seed, 8.8).sub(0.5).mul(isFinger).mul(0.9)));
 
-    // Soft broken puff: radial falloff × noise breakup (droplets grainier, mist smoother).
-    const d = length(uv().sub(0.5)).mul(2.0);
-    const breakup = valueNoise2D(uv().mul(pick(4.5, 9.0, 3.0)).add(vec2(seed.mul(37.0), seed.mul(11.0))));
-    const breakup2 = valueNoise2D(uv().mul(15.0).add(vec2(seed.mul(5.0), seed.mul(29.0))));
-    const falloff = exp(d.mul(d).mul(-3.0)).mul(smoothstep(1.0, 0.65, d));
-    const puff = falloff.mul(smoothstep(0.22, 0.75, breakup.mul(0.7).add(breakup2.mul(0.3))));
+    // --- picture: thin parts wear away first
+    const tile = floor(any(seed, 2.2).mul(3.999));
+    const column = mix(mix(tile, tile.mod(2.0), isFall), tile.mod(2.0).add(2.0), isMist);
+    const row = isSheet.add(isFinger).mul(0.5);
+    const at = varying(vec4(column, row, isMist, any(seed, 6.1)));
+    const flip = step(0.5, at.w);
+    const look = texture(this.pictures, vec2(mix(uv().x, uv().x.oneMinus(), flip).mul(0.98).add(0.01).add(at.x).div(4.0), uv().y.mul(0.49).add(0.005).add(at.y)));
+    const life = pick(0.62, 1.0, 1.08, 1.0).mul(mix(flight, float(3.2).add(flight.mul(0.45)), isMist));
+    const old = varying(clamp(t.div(max(life, 0.3)), 0.0, 1.0));
+    const worn = mix(float(-0.3), float(0.8), pow(old, 1.3));
+    const water = look.x.mul(smoothstep(worn, worn.add(0.42), look.y));
 
-    // Soft particles: fade where the quad meets rock or sand instead of a hard straight cut.
+    // Soft where it meets rock or sea instead of a hard straight cut.
     const sceneViewZ = perspectiveDepthToViewZ(viewportDepthTexture(), cameraNear, cameraFar);
-    const soft = clamp(positionView.z.sub(sceneViewZ).div(pick(0.8, 0.3, 1.6)), 0.0, 1.0);
+    const soft = clamp(positionView.z.sub(sceneViewZ).div(varying(pick(0.7, 0.35, 0.5, 2.4))), 0.0, 1.0);
 
-    const fadeIn = smoothstep(0.0, 0.06, age);
-    const fadeOut = smoothstep(life, life.mul(0.35), age);
-    const alive = age.greaterThan(0.0).and(age.lessThan(life)).select(float(1.0), float(0.0));
-    const alpha = puff
-      .mul(fadeIn)
-      .mul(fadeOut)
-      .mul(alive)
-      .mul(hit)
-      .mul(soft)
-      .mul(pick(0.42, 0.85, 0.07))
-      .mul(power.add(0.35))
-      .mul(coverage);
+    // Drops turn back at the top: until then there is nothing falling.
+    const begins = mix(smoothstep(0.0, 0.07, t), smoothstep(0.42, 0.62, t.div(flight)), isFall);
+    const alive = hit.mul(step(0.001, t)).mul(step(t, life)).mul(smoothstep(-1.2, 0.2, pos.y));
+    // A jet breaks into loose drops once it stops rising.
+    const whole = float(1.0).sub(isFinger.mul(smoothstep(0.1, 0.45, t.mul(9.8).sub(vUp).div(speed))));
+    const presence = varying(begins.mul(alive).mul(whole).mul(thinner).mul(pick(0.62, 0.5, 0.42, 0.2)).mul(mix(old.mul(-0.75).add(1.0), smoothstep(1.0, 0.35, old), isMist)));
+    // Those that are not in the air now shrink to nothing: they cost no pixels.
+    const shown = step(0.002, begins.mul(alive).mul(whole));
+    material.scaleNode = vec2(drawSize.mul(pick(1.05, 0.95, 0.75, 1.3)), drawSize.mul(pick(1.0, 1.15, 1.5, 1.0))).mul(shown);
+    const alpha = water.mul(presence).mul(soft);
 
     // Lit like foam (CPU-computed sun+sky irradiance) plus forward scattering when looking toward the sun.
     const viewDir = normalize(pos.sub(cameraPosition));
@@ -217,13 +244,10 @@ export class SeaSpray {
     // cliff's shade or inside a cave stays dim instead of glowing.
     const sunVis = seaSunVisibilityAt(pos);
     const skyVis = skyVisibilityAt(pos);
-    const lit = this.uSunLight.rgb
-      .mul(sunVis)
-      .mul(float(1.0).add(forward))
-      .add(this.uSkyLight.rgb.mul(skyVis))
-      .mul(pick(1.0, 1.0, 0.9))
-      .mul(vec3(1.04, 1.0, 0.95));
-    material.colorNode = lit;
+    const lit = varying(this.uSunLight.rgb.mul(sunVis).mul(float(1.0).add(forward)).add(this.uSkyLight.rgb.mul(skyVis)).mul(vec3(1.04, 1.0, 0.95)));
+    // White where light gets in from above, grey in the thick of it and at the foot.
+    const depth = varying(any(seed, 4.7).mul(0.34).add(0.5).add(smoothstep(0.0, height.mul(0.6), rise).mul(0.22)));
+    material.colorNode = lit.mul(mix(float(0.45), float(1.0), look.z)).mul(depth);
     material.opacityNode = clamp(alpha, 0.0, 1.0);
     material.fog = true;
 
@@ -253,7 +277,7 @@ export class SeaSpray {
     // Lighting: albedo ~0.85, sun term + sky term (same lights the foam sees).
     this.uSunLight.value.copy(sun.color).multiplyScalar(sun.intensity * 0.22);
     this.uSkyLight.value.copy(hemi.color).multiplyScalar(hemi.intensity * 2.2);
-    this.uStrength.value = Math.max(0.2, Math.min(1.6, waveHeight));
+    this.uStrength.value = Math.max(0.2, Math.min(2.4, waveHeight));
 
     // Rescan after terrain edits settle (1.2 s), a slice per frame.
     const rev = this.world.revision;
@@ -277,11 +301,12 @@ export class SeaSpray {
     const prm = this.paramAttr.array as Float32Array;
     const timing = this.timingAttr.array as Float32Array;
     const at = (v: number): number => Math.min(coast.n - 1, Math.max(0, Math.round((v - coast.start) / coast.cell)));
+    const each = perSite(this.sites.length);
     this.sites.forEach((s, i) => {
       const cell = at(s.z) * coast.n + at(s.x);
       s.arrival = coast.arrival[cell];
       s.windward = this.facing[i] * (0.25 + 0.75 * Math.sqrt(coast.energy[cell]));
-      for (let p = i * PARTICLES_PER_SITE; p < (i + 1) * PARTICLES_PER_SITE; p++) {
+      for (let p = i * each; p < (i + 1) * each; p++) {
         prm[p * 4] = s.windward;
         timing[p * 2] = s.arrival;
       }
@@ -385,6 +410,7 @@ export class SeaSpray {
     const notch = this.getNotchDepth();
     const sites: SpraySite[] = [];
     const facing: number[] = [];
+    const each = perSite(chosen.length);
     for (const s of chosen) {
       // The probe cell is inside the rock: walk out along the outward normal to the real wall face, so the
       // burst starts at the waterline in front of the rock instead of buried in it.
@@ -397,14 +423,14 @@ export class SeaSpray {
       const windward = Math.max(0, Math.min(1, s.score / 0.7 - 0.2));
       facing.push(windward);
       sites.push({ x: s.x, z: s.z, windward, chance: siteRand, arrival: 0 });
-      for (let k = 0; k < PARTICLES_PER_SITE; k++) {
+      for (let k = 0; k < each; k++) {
         const r = (seedA: number) => fract1(Math.sin((p + 1) * seedA + s.x * 0.37 + s.z * 0.73) * 43758.5453);
         site[p * 4] = s.x;
         site[p * 4 + 1] = s.z;
         site[p * 4 + 2] = angle;
-        site[p * 4 + 3] = k / PARTICLES_PER_SITE + r(3.1) * 0.05;
+        site[p * 4 + 3] = (k + 0.5) / each;
         prm[p * 4] = windward;
-        prm[p * 4 + 1] = r(7.7) * 2 - 1;
+        prm[p * 4 + 1] = r(7.7);
         prm[p * 4 + 2] = r(11.3);
         prm[p * 4 + 3] = r(17.9);
         timing[p * 2 + 1] = siteRand;

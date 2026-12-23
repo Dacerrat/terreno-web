@@ -3,24 +3,27 @@ import { DEFAULT_POSTFX, type PostFXSettings } from '../render/PostFX.js';
 import { DEFAULT_TIME_OF_DAY, NIGHT_FLOOR_DEG, solarAnglesForHour } from '../atmosphere/solarPosition.js';
 
 /** Kinds of weather. The hour goes apart: any of them can be had at any time of day. */
-export type WeatherName = 'clear' | 'fair' | 'overcast' | 'fog' | 'storm';
+export type WeatherName = 'clear' | 'fair' | 'overcast' | 'fog' | 'gale' | 'storm';
 
-/** What a kind of weather sets. Each value can still be changed on its own afterwards. */
-export interface WeatherValues {
+/** The sky of a kind of weather. Each value can still be changed on its own afterwards. */
+export interface SkyValues {
   haze: number;
   cloudCoverage: number;
   cloudWindSpeed: number;
   cirrusCoverage: number;
   cirrusDensity: number;
-  /** Wind near the ground: waves, plants and spray. */
-  windSpeed: number;
-  /** Times the height and the foam that the sea settings give the waves. */
-  swell: number;
-  whitecaps: number;
   /** Low sea fog density, 0-1 (thickest at sea level). */
   seaMist: number;
   /** Scale height of the sea fog, metres. */
   seaMistHeight: number;
+}
+
+/** What a kind of weather sets: its sky, and how far it takes the two sliders. */
+export interface WeatherValues extends SkyValues {
+  /** 0-1: from a light breeze to a violent gale, with the sea that goes with it. */
+  gale: number;
+  /** 0-1: no rain, showers, a downpour, and from two thirds on lightning. */
+  storm: number;
 }
 
 export type BrushTool =
@@ -142,6 +145,11 @@ export interface DayCycleState {
 export interface AtmosphereState extends WeatherValues {
   /** Last kind of weather picked. */
   weather: WeatherName;
+  /** Wind near the ground: waves, plants and spray. Follows from the gale, like the next two. */
+  windSpeed: number;
+  /** Times the height and the foam that the sea settings give the waves. */
+  swell: number;
+  whitecaps: number;
   sunElevation: number;
   sunAzimuth: number;
   ozone: number;
@@ -168,11 +176,10 @@ export const WEATHERS: Record<WeatherName, WeatherValues> = {
     cloudWindSpeed: 0.8,
     cirrusCoverage: 0.12,
     cirrusDensity: 0.3,
-    windSpeed: 0.6,
-    swell: 1.0,
-    whitecaps: 1.0,
     seaMist: 0.2,
     seaMistHeight: 18,
+    gale: 0.06,
+    storm: 0,
   },
   fair: {
     haze: 0.5,
@@ -180,11 +187,10 @@ export const WEATHERS: Record<WeatherName, WeatherValues> = {
     cloudWindSpeed: 1.0,
     cirrusCoverage: 0.3,
     cirrusDensity: 0.4,
-    windSpeed: 0.75,
-    swell: 1.0,
-    whitecaps: 1.0,
     seaMist: 0.35,
     seaMistHeight: 18,
+    gale: 0.15,
+    storm: 0,
   },
   overcast: {
     haze: 1.35,
@@ -192,11 +198,10 @@ export const WEATHERS: Record<WeatherName, WeatherValues> = {
     cloudWindSpeed: 1.4,
     cirrusCoverage: 0.65,
     cirrusDensity: 0.75,
-    windSpeed: 1.0,
-    swell: 1.0,
-    whitecaps: 1.0,
     seaMist: 0.45,
     seaMistHeight: 22,
+    gale: 0.3,
+    storm: 0,
   },
   fog: {
     haze: 2.0,
@@ -204,32 +209,45 @@ export const WEATHERS: Record<WeatherName, WeatherValues> = {
     cloudWindSpeed: 0.5,
     cirrusCoverage: 0.6,
     cirrusDensity: 0.7,
-    windSpeed: 0.55,
-    swell: 1.0,
-    whitecaps: 1.0,
     seaMist: 1.0,
     seaMistHeight: 110,
+    gale: 0.03,
+    storm: 0,
+  },
+  gale: {
+    haze: 1.6,
+    cloudCoverage: 0.93,
+    cloudWindSpeed: 2.4,
+    cirrusCoverage: 0.6,
+    cirrusDensity: 0.7,
+    seaMist: 0.55,
+    seaMistHeight: 30,
+    gale: 0.75,
+    storm: 0,
   },
   storm: {
     haze: 1.7,
-    cloudCoverage: 1.0,
-    cloudWindSpeed: 2.6,
+    cloudCoverage: 0.95,
+    cloudWindSpeed: 2.2,
     cirrusCoverage: 0.6,
     cirrusDensity: 0.7,
-    windSpeed: 1.65,
-    swell: 1.7,
-    whitecaps: 1.5,
-    seaMist: 0.6,
-    seaMistHeight: 34,
+    seaMist: 0.5,
+    seaMistHeight: 30,
+    gale: 0.45,
+    storm: 0.85,
   },
 };
 
-export const WEATHER_NAMES = Object.keys(WEATHERS) as WeatherName[];
+/** Those that can be picked. The thunderstorm joins them once it rains. */
+export const WEATHER_NAMES = (Object.keys(WEATHERS) as WeatherName[]).filter((name) => name !== 'storm');
 
 export function createInitialState(): AtmosphereState {
   return {
     weather: 'fair',
     ...WEATHERS.fair,
+    windSpeed: 0.75,
+    swell: 1.0,
+    whitecaps: 1.0,
     sunElevation: Math.round(AFTERNOON_SUN.elevation * 10) / 10,
     sunAzimuth: Math.round(AFTERNOON_SUN.azimuth),
     ozone: 1.4,
@@ -332,7 +350,38 @@ export function advanceDayCycle(state: AtmosphereState, dtSec: number): void {
 
 export function applyWeather(state: AtmosphereState, weather: WeatherName): void {
   state.weather = weather;
-  Object.assign(state, WEATHERS[weather]);
+  const { gale, storm, ...sky } = WEATHERS[weather];
+  Object.assign(state, sky);
+  applyGale(state, gale);
+  applyStorm(state, storm);
+}
+
+/** Wind and sea, from a breeze (0) to a violent gale (1). The sky stays as it is. */
+export function applyGale(state: AtmosphereState, gale: number): void {
+  state.gale = gale;
+  state.windSpeed = 0.5 + 1.667 * gale;
+  const rough = Math.max(0, (gale - 0.3) / 0.7);
+  state.swell = 1 + 1.3 * rough;
+  state.whitecaps = 1 + rough;
+}
+
+/** Rain and thunder (0-1), under clouds that close and darken with them. At 0 the sky of the weather is back. */
+export function applyStorm(state: AtmosphereState, storm: number): void {
+  const { gale: _wind, storm: _own, ...sky } = WEATHERS[state.weather];
+  Object.assign(state, sky);
+  state.storm = storm;
+  if (storm <= 0) return;
+  const near = Math.min(1, storm / 0.45);
+  const at = (own: number, there: number): number => Math.max(own, own + (there - own) * near);
+  state.cloudCoverage = Math.max(sky.cloudCoverage, 0.8 + 0.2 * Math.min(1, storm / 0.75));
+  state.cloudWindSpeed = at(sky.cloudWindSpeed, 1.2 + 1.6 * storm);
+  state.haze = at(sky.haze, 1.4 + 0.5 * storm);
+  state.seaMist = at(sky.seaMist, 0.5);
+}
+
+/** 0-1: from the first drops to a downpour. */
+export function rainFor(storm: number): number {
+  return Math.min(1, Math.max(0, (storm - 0.04) / 0.86));
 }
 
 /**

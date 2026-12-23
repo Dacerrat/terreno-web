@@ -36,6 +36,8 @@ type PersistedSettings = Pick<
   | 'windSpeed'
   | 'swell'
   | 'whitecaps'
+  | 'gale'
+  | 'storm'
   | 'fov'
   | 'exposure'
   | 'toneMapping'
@@ -87,6 +89,8 @@ export function pickSettings(state: AtmosphereState): PersistedSettings {
     windSpeed: state.windSpeed,
     swell: state.swell,
     whitecaps: state.whitecaps,
+    gale: state.gale,
+    storm: state.storm,
     fov: state.fov,
     exposure: state.exposure,
     toneMapping: state.toneMapping,
@@ -113,8 +117,9 @@ export function applySettings(state: AtmosphereState, s: PersistedSettings): voi
       }
     }
   }
-  // Whatever the file does not know about comes from its kind of weather.
-  applyWeather(state, weather ?? (preset === 'Nublado Costero' ? 'overcast' : 'fair'));
+  // Whatever the file does not know about comes from its kind of weather. What was called a storm had no rain yet.
+  const named = weather === 'storm' && top.storm === undefined ? 'gale' : weather;
+  applyWeather(state, named ?? (preset === 'Nublado Costero' ? 'overcast' : 'fair'));
   Object.assign(state, top);
   Object.assign(state.terrain, terrain, { terrainMode: 'sdf' });
   Object.assign(state.water, water);
