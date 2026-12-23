@@ -685,7 +685,7 @@ export class HorizonWater {
     const turbid = clamp(silt.mul(0.6).add(foam3.z.mul(0.75)), 0.0, 0.9);
     // Light spreads under the surface: water in a cliff's shade still receives some from the sunlit sea around it.
     // Raised crests are seen through less water and more bubbles, troughs look darker.
-    const spread = mix(float(1.0), mix(float(4.0), float(1.0), smoothstep(0.0, 0.7, seaSunVis)), insideDomainMask).mul(
+    const spread = mix(float(1.0), mix(float(3.4), float(1.0), smoothstep(0.0, 0.1, seaSunVis)), insideDomainMask).mul(
       clamp(float(1.0).sub(surfaceFold), -0.5, 0.8).mul(0.7).add(1.0),
     );
     const bodyAlbedo = mix(mix(clearBody, siltBody, silt), milkBody, foam3.z.mul(0.6)).mul(spread).mul(
