@@ -215,6 +215,7 @@ async function bootstrap(): Promise<void> {
     intertidalSkerries,
     proceduralGrass,
     sunLighting,
+    coastalWaves: horizonWater.coastalWaves,
   });
   setLoading(L('Meshing cliffs, rocks & grass…', 'Mallando acantilados, rocas y hierba…'), 0.82);
   await nextPaint();
@@ -528,7 +529,7 @@ async function bootstrap(): Promise<void> {
     interaction.updateCursor(dtSec);
     if (!isBenchmarkMode) advanceDayCycle(state, dtSec);
     syncAtmosphereUniforms(uniforms, state, elapsedSeconds);
-    horizonWater.update(renderer, elapsedSeconds, state.windSpeed, state.water);
+    horizonWater.update(renderer, elapsedSeconds, state.windSpeed, state.water, sunLighting.sunLight);
     if (sunLighting.update(state, scene)) {
       skyIBL.requestRebake(now, 180);
     }

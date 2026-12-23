@@ -10,6 +10,7 @@ import {
   TERRAIN_WORLD_SIZE,
   type TerrainGPU,
 } from '../terrain/TerrainGPU.js';
+import type { CoastalWaves } from '../scene/CoastalWaves.js';
 import type { TerrainMesh } from '../terrain/TerrainMesh.js';
 import type { ProceduralGrass } from '../vegetation/ProceduralGrass.js';
 import { BoundsXZ } from './BoundsXZ.js';
@@ -25,6 +26,7 @@ export interface TerrainSystems {
   intertidalSkerries: IntertidalSkerries;
   proceduralGrass: ProceduralGrass;
   sunLighting: SunLighting;
+  coastalWaves: CoastalWaves;
 }
 
 /**
@@ -116,6 +118,7 @@ export class TerrainSync {
     );
     this.lastGroundHeight = ground;
     this.sys.terrainGPU.uploadHeightmapData(waterline);
+    this.sys.coastalWaves.setHeights(waterline);
     this.sys.terrainGPU.uploadGroundHeightmapData(ground);
   }
 

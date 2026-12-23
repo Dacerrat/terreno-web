@@ -1,13 +1,12 @@
-import { BufferAttribute, BufferGeometry, type Camera, Mesh, Vector2 } from 'three';
+import { BufferAttribute, BufferGeometry, type Camera, Color, type DirectionalLight, Mesh, Vector2 } from 'three';
 import {
   abs,
   cameraFar,
   cameraNear,
   cameraPosition,
+  cameraViewMatrix,
   clamp,
   cos,
-  dFdx,
-  dFdy,
   dot,
   exp,
   float,
@@ -46,6 +45,7 @@ import type { AtmosphereUniforms } from '../atmosphere/atmosphereParams.js';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import type { WaterSettingsState } from '../core/state.js';
 import { TERRAIN_HALF_WORLD, TerrainGPU } from '../terrain/TerrainGPU.js';
+import { CoastalWaves, coastalClock, coastalWaveFoam, coastalWaveSurface, sampleCoastalField } from './CoastalWaves.js';
 import { createCellularFoamTexture } from './foamTexture.js';
 import { FFT_CASCADE_LENGTHS, SpectralOceanFFT } from './SpectralOceanFFT.js';
 
@@ -168,6 +168,9 @@ export class HorizonWater {
   public readonly uLangmuirEnabled = uniform(0.0);
   public readonly uWaveHeight = uniform(1.0);
   public readonly uFoamIntensity = uniform(1.0);
+  /** Sun colour x intensity at sea level (for light passing through crests). */
+  public readonly uSunIrradiance = uniform(new Color(1, 1, 1));
+  public readonly coastalWaves = new CoastalWaves();
   public readonly uWindDir = uniform(new Vector2(Math.cos((28 * Math.PI) / 180), Math.sin((28 * Math.PI) / 180)));
 
   public readonly foamTex;
@@ -209,9 +212,12 @@ export class HorizonWater {
         depthV.assign(mix(float(22.0), max(0.0, hV.negate()), insideDomain));
       });
 
+      const coast = sampleCoastalField(xz);
       const shallowDamp = smoothstep(0.18, 1.9, depthV);
       const horizonDamp = smoothstep(440.0, 250.0, edgeDist);
-      const ampScale = shallowDamp.mul(horizonDamp);
+      // Long waves don't reach the water behind a headland; short local chop mostly does.
+      const shelterV = mix(float(1.0), coast.y, insideDomain);
+      const ampScale = shallowDamp.mul(horizonDamp).mul(mix(float(0.22), float(1.0), shelterV));
 
       // (A) Paso 2: 128x128 3-Cascade GPU Spectral JONSWAP FFT trochoidal XYZ displacement
       const d0 = texture(this.spectralFFT.dispTextures[0], xz.mul(invL0)).level(float(0.0));
@@ -258,20 +264,16 @@ export class HorizonWater {
       const gerstnerDisp = vec3(gDispX, gDispY, gDispZ);
       const finalDisp = mix(gerstnerDisp, fftDisp, this.uUseFFT);
 
-      // Shoaling breakers: swell lines that steepen and grow as the seabed rises, then collapse into the
-      // swash. Phase matches the fragment's wavePhase1, so the foam lips ride exactly on these crests.
-      const shoreTimeV = uniforms.uTime.mul(float(0.52).add(uniforms.uWindSpeed.mul(0.42)));
-      const warpV = valueNoise2D(xz.mul(0.11).add(vec2(shoreTimeV.mul(0.07), shoreTimeV.mul(-0.05))))
-        .sub(0.5)
-        .mul(1.35);
-      const phaseV = depthV.mul(2.55).add(shoreTimeV.mul(1.85)).add(warpV.mul(1.4));
-      // max(): rounding can leave the base at -1e-8 when sin = -1, and pow(negative) is NaN (holes in the mesh).
-      const crestV = pow(max(sin(phaseV).mul(0.5).add(0.5), 0.0), 2.6);
-      const shoalV = smoothstep(9.0, 2.0, depthV).mul(smoothstep(0.22, 1.0, depthV)).mul(insideDomain);
-      const swellY = crestV
-        .mul(shoalV)
-        .mul(float(0.38).add(uniforms.uWindSpeed.mul(0.32)))
-        .mul(this.uWaveHeight);
+      // Swell arriving at this shore: bent, slowed and steepened by the seabed (see CoastalWaves).
+      const swell = coastalWaveSurface(
+        xz,
+        depthV,
+        coast,
+        coastalClock(xz, coast, uniforms.uTime),
+        uniforms.uWindSpeed,
+        this.uWaveHeight,
+      );
+      const swellY = swell.x.mul(insideDomain);
 
       const safeY = clamp(finalDisp.y, -0.8, 0.9).add(swellY);
       return vec4(basePos.x.add(finalDisp.x), basePos.y.add(safeY), basePos.z.add(finalDisp.z), safeY);
@@ -373,168 +375,72 @@ export class HorizonWater {
     const shoreOutDir = vShoreField.xy.div(max(length(vShoreField.xy), 1e-4));
     const steepShoreRock = clamp(vShoreField.z, 0.0, 1.0);
 
-    // Precompute marching beach wave-front phase & leading-lip slope so BOTH water normal (volume!)
-    // and breaking foam share the exact same advancing wave crests!
+    // The same swell the vertices ride, per pixel: slope for the normal, breaking for the foam.
     const shoreTime = uniforms.uTime.mul(float(0.52).add(uniforms.uWindSpeed.mul(0.42)));
-    const shoreWarpNoise = valueNoise2D(positionWorld.xz.mul(0.11).add(vec2(shoreTime.mul(0.07), shoreTime.mul(-0.05))))
-      .sub(0.5)
-      .mul(1.35);
-    const wavePhase1 = terrainDepthApprox.mul(2.55).add(shoreTime.mul(1.85)).add(shoreWarpNoise.mul(1.4));
-    const wavePhase2 = terrainDepthApprox.mul(1.62).add(shoreTime.mul(1.28)).add(shoreWarpNoise.mul(1.8)).add(2.35);
-    const waveSin1 = sin(wavePhase1);
-    const waveSin2 = sin(wavePhase2);
-    // Advancing lip slope (cos(phase) where wave is rising & pushing shoreward)
-    const breakerZoneMask = smoothstep(3.1, 0.2, terrainDepthApprox)
-      .mul(smoothstep(0.06, 0.35, terrainDepthApprox))
-      .mul(insideDomainMask);
-    const breakerLipTilt = cos(wavePhase1)
-      .mul(smoothstep(-0.2, 0.85, waveSin1))
-      .mul(0.26)
-      .add(cos(wavePhase2).mul(smoothstep(-0.1, 0.85, waveSin2)).mul(0.15))
-      .mul(breakerZoneMask);
-
-    // --- 3. NORMALS: 128x128 FFT (or Gerstner) + 2 Close-Up Capillary Layers (0.25-1.5 m) + Wave Lip Volume ---
-    const computeWaterNormalsAndFoam = Fn(
-      ([wPos, cPos, gNorm, lipTilt, sOut]: [
-        Node<'vec3'>,
-        Node<'vec3'>,
-        Node<'vec3'>,
-        Node<'float'>,
-        Node<'vec2'>,
-      ]) => {
-        const dist = length(wPos.sub(cPos));
-        const t = waveTime;
-
-        // Smooth distance attenuation per FFT cascade (zero aliasing in aerial views!)
-        const fadeC0 = smoothstep(2600.0, 140.0, dist);
-        const fadeC1 = smoothstep(900.0, 60.0, dist);
-        const fadeC2 = smoothstep(340.0, 22.0, dist);
-
-        const baseSlopeX = float(0.0).toVar();
-        const baseSlopeZ = float(0.0).toVar();
-        const fftCrestFold = float(0.0).toVar();
-
-        If(this.uUseFFT.greaterThan(0.5), () => {
-          // (A) Paso 2: Coupled 128x128 3-cascade JONSWAP FFT slopes (160 m / 37 m / 7.5 m) + strict Jacobian
-          const uv0 = wPos.xz.mul(invL0);
-          const uv1 = wPos.xz.mul(invL1);
-          const uv2 = wPos.xz.mul(invL2);
-          const g0 = texture(this.spectralFFT.gradTextures[0], uv0);
-          const g1 = texture(this.spectralFFT.gradTextures[1], uv1);
-          const g2 = texture(this.spectralFFT.gradTextures[2], uv2);
-          baseSlopeX.assign(
-            g0.x.mul(0.76).mul(fadeC0).add(g1.x.mul(0.68).mul(fadeC1)).add(g2.x.mul(0.62).mul(fadeC2)),
-          );
-          baseSlopeZ.assign(
-            g0.y.mul(0.76).mul(fadeC0).add(g1.y.mul(0.68).mul(fadeC1)).add(g2.y.mul(0.62).mul(fadeC2)),
-          );
-          const f1 = texture(this.spectralFFT.dispTextures[1], uv1).w;
-          const f2 = texture(this.spectralFFT.dispTextures[2], uv2).w;
-          // Require coherent crest steepness from both mid & short cascades -> ZERO periodic specks!
-          fftCrestFold.assign(clamp(f1.mul(0.75).add(f2.mul(0.55)), 0.0, 1.0));
-        }).Else(() => {
-          const uvA = vec2(wPos.x.mul(0.883).add(wPos.z.mul(0.469)), wPos.z.mul(0.883).sub(wPos.x.mul(0.469)));
-          const uvB = vec2(wPos.x.mul(-0.225).add(wPos.z.mul(0.974)), wPos.z.mul(-0.225).sub(wPos.x.mul(0.974)));
-
-          const pA = uvA.mul(vec2(0.17, 0.11)).add(vec2(t.mul(0.38), t.mul(-0.24)));
-          const nA0 = valueNoise2D(pA);
-          const gAx = valueNoise2D(pA.add(vec2(0.14, 0.0))).sub(nA0).mul(0.52).mul(fadeC1);
-          const gAz = valueNoise2D(pA.add(vec2(0.0, 0.14))).sub(nA0).mul(0.52).mul(fadeC1);
-
-          const pB = uvB.mul(vec2(0.52, 0.36)).add(vec2(t.mul(-0.62).add(nA0.mul(0.6)), t.mul(0.46)));
-          const nB0 = valueNoise2D(pB);
-          const gBx = valueNoise2D(pB.add(vec2(0.16, 0.0))).sub(nB0).mul(0.58).mul(fadeC2);
-          const gBz = valueNoise2D(pB.add(vec2(0.0, 0.16))).sub(nB0).mul(0.58).mul(fadeC2);
-
-          baseSlopeX.assign(
-            gNorm.x
-              .negate()
-              .add(gAx.mul(0.883).sub(gAz.mul(0.469)))
-              .add(gBx.mul(-0.225).sub(gBz.mul(0.974))),
-          );
-          baseSlopeZ.assign(
-            gNorm.z
-              .negate()
-              .add(gAx.mul(0.469).add(gAz.mul(0.883)))
-              .add(gBx.mul(0.974).add(gBz.mul(-0.225))),
-          );
-        });
-
-        // (C) TWO rotated high-frequency capillary ripple layers (0.25-1.5 m, crisp within < 85 m!)
-        // Breaks planar reflections into real sparkling water facets on close zoom (ZERO oil/wax surface!)
-        const wDir = normalize(this.uWindDir);
-        const wPerp = vec2(wDir.y.negate(), wDir.x);
-        const windU = dot(wPos.xz, wDir);
-        const windV = dot(wPos.xz, wPerp);
-
-        const capSlopeX = float(0.0).toVar();
-        const capSlopeZ = float(0.0).toVar();
-
-        // Layer 1 (~1.2 m cross-directional wind chop, active out to ~280 m -> breaks horizontal metallic stripes!)
-        const fadeCap1 = smoothstep(280.0, 14.0, dist);
-        If(fadeCap1.greaterThan(0.005), () => {
-          const p1 = vec2(windU.mul(1.35).sub(t.mul(1.65)), windV.mul(1.18).add(t.mul(0.62)));
-          const n10 = valueNoise2D(p1);
-          const n1u = valueNoise2D(p1.add(vec2(0.16, 0.0))).sub(n10).mul(0.82).mul(fadeCap1);
-          const n1v = valueNoise2D(p1.add(vec2(0.0, 0.16))).sub(n10).mul(0.76).mul(fadeCap1);
-          capSlopeX.addAssign(n1u.mul(wDir.x).add(n1v.mul(wPerp.x)));
-          capSlopeZ.addAssign(n1u.mul(wDir.y).add(n1v.mul(wPerp.y)));
-        });
-
-        // Layer 2 (~0.32 m ultra-fine capillary micro-facets rotated 58° off wind, strictly within < 85 m!)
-        const fadeCap2 = smoothstep(88.0, 5.0, dist);
-        If(fadeCap2.greaterThan(0.005), () => {
-          const uv2 = vec2(wPos.x.mul(0.53).add(wPos.z.mul(0.848)), wPos.z.mul(0.53).sub(wPos.x.mul(0.848)));
-          const p2 = uv2.mul(vec2(4.4, 3.1)).add(vec2(t.mul(-2.85), t.mul(2.15)));
-          const n20 = valueNoise2D(p2);
-          const n2x = valueNoise2D(p2.add(vec2(0.18, 0.0))).sub(n20).mul(0.45).mul(fadeCap2);
-          const n2z = valueNoise2D(p2.add(vec2(0.0, 0.18))).sub(n20).mul(0.45).mul(fadeCap2);
-          capSlopeX.addAssign(n2x.mul(0.53).sub(n2z.mul(0.848)));
-          capSlopeZ.addAssign(n2x.mul(0.848).add(n2z.mul(0.53)));
-        });
-
-        // Layer 3: near-camera detail from the real spectrum. The 7.5 m FFT tile repeats on an axis-aligned
-        // grid (reads as a symmetric pattern up close), so resample it rotated and shrunk twice: same
-        // natural wave shapes and speeds, no visible lattice, no blobby value-noise cells.
-        If(this.uUseFFT.greaterThan(0.5), () => {
-          const fadeD1 = smoothstep(45.0, 3.0, dist);
-          const fadeD2 = smoothstep(20.0, 1.5, dist);
-          const rotUV = (ang: number, scale: number) => {
-            const c = Math.cos(ang) * scale * invL2;
-            const sn = Math.sin(ang) * scale * invL2;
-            return vec2(wPos.x.mul(c).sub(wPos.z.mul(sn)), wPos.x.mul(sn).add(wPos.z.mul(c)));
-          };
-          const rotBack = (g: Node<'vec4'>, ang: number, w: Node<'float'>) => {
-            const c = Math.cos(ang);
-            const sn = Math.sin(ang);
-            // Gradient was taken in rotated space: rotate it back to world xz.
-            capSlopeX.addAssign(g.x.mul(c).add(g.y.mul(sn)).mul(w));
-            capSlopeZ.addAssign(g.y.mul(c).sub(g.x.mul(sn)).mul(w));
-          };
-          const A1 = 0.65;
-          const A2 = -1.12;
-          rotBack(texture(this.spectralFFT.gradTextures[2], rotUV(A1, 2.35)), A1, fadeD1.mul(0.34));
-          rotBack(texture(this.spectralFFT.gradTextures[2], rotUV(A2, 4.3)), A2, fadeD2.mul(0.22));
-        });
-
-        // Add subtle volumetric normal tilt on advancing shore breaker lips (catches sunlight & shades trough!)
-        const totalSlopeX = baseSlopeX.add(capSlopeX).add(sOut.x.mul(lipTilt));
-        const totalSlopeZ = baseSlopeZ.add(capSlopeZ).add(sOut.y.mul(lipTilt));
-        const finalN = normalize(vec3(totalSlopeX.negate(), float(1.0), totalSlopeZ.negate()));
-
-        return vec4(finalN.x, finalN.y, finalN.z, fftCrestFold);
-      },
+    const coastField = sampleCoastalField(positionWorld.xz);
+    const swellClock = coastalClock(positionWorld.xz, coastField, uniforms.uTime);
+    const swellSurface = coastalWaveSurface(
+      positionWorld.xz,
+      terrainDepthApprox,
+      coastField,
+      swellClock,
+      uniforms.uWindSpeed,
+      this.uWaveHeight,
     );
-
-    const waveResult = computeWaterNormalsAndFoam(
-      positionWorld,
-      cameraPosition,
-      vGerstnerNormal,
-      breakerLipTilt,
-      shoreOutDir,
+    const swellFoam = coastalWaveFoam(
+      positionWorld.xz,
+      terrainDepthApprox,
+      coastField,
+      swellClock,
+      uniforms.uWindSpeed,
+      this.uWaveHeight,
     );
-    const waterNormal = normalize(vec3(waveResult.x, waveResult.y, waveResult.z));
-    const fftCrestFold = waveResult.w;
+    const shelter = mix(float(1.0), coastField.y, insideDomainMask);
+
+    // --- 3. NORMALS: every scale comes from the FFT spectrum. Mipmaps drop the waves a pixel can't resolve and
+    // their slope variance comes back as roughness, so near water has crisp facets and far water has a broad,
+    // stable sun path. No hand-tuned distance fades, no noise ripples.
+    const slopeSample = Fn(([wPos, swellSlope, shelterF]: [Node<'vec3'>, Node<'vec2'>, Node<'float'>]) => {
+      const slope = vec2(0.0, 0.0).toVar();
+      const variance = float(0.0).toVar();
+      const fold = float(1.0).toVar();
+      // The two lattices of a tiled FFT line up with the axes: extra copies are rotated so nothing repeats.
+      const add = (cascade: 0 | 1 | 2, ang: number, scale: number, weight: Node<'float'>, folds: boolean) => {
+        const c = Math.cos(ang);
+        const sn = Math.sin(ang);
+        const k = scale / FFT_CASCADE_LENGTHS[cascade];
+        const uv = vec2(wPos.x.mul(c * k).sub(wPos.z.mul(sn * k)), wPos.x.mul(sn * k).add(wPos.z.mul(c * k)));
+        const g = texture(this.spectralFFT.gradTextures[cascade], uv) as unknown as Node<'vec4'>;
+        slope.addAssign(vec2(g.x.mul(c).add(g.y.mul(sn)), g.y.mul(c).sub(g.x.mul(sn))).mul(weight));
+        variance.addAssign(max(g.w.sub(g.x.mul(g.x)).sub(g.y.mul(g.y)), 0.0).mul(weight).mul(weight));
+        if (folds) fold.addAssign(g.z.sub(1.0).mul(weight));
+      };
+      const longW = mix(float(0.25), float(1.0), shelterF);
+      // Gusts: patches of wind-roughened water next to smoother slicks, tens to hundreds of metres wide.
+      const drift = vec2(uniforms.uTime.mul(-0.016), uniforms.uTime.mul(-0.009));
+      const gust = valueNoise2D(wPos.xz.mul(0.0085).add(drift))
+        .mul(0.65)
+        .add(valueNoise2D(vec2(wPos.x.add(wPos.z).mul(0.021), wPos.z.sub(wPos.x).mul(0.034)).add(drift)).mul(0.35));
+      const chopW = mix(float(0.55), float(1.0), shelterF).mul(mix(float(0.55), float(1.3), smoothstep(0.2, 0.8, gust)));
+      add(0, 0.0, 1.0, longW.mul(0.62), true);
+      add(0, 0.9, 0.61, longW.mul(0.5), false);
+      add(1, 0.0, 1.0, chopW.mul(0.8), true);
+      add(2, 0.0, 1.0, chopW.mul(0.75), true);
+      // Capillary ripples: the finest spectrum again, 2.7x and 6.1x smaller (down to ~1 cm).
+      add(2, 0.65, 2.7, chopW.mul(0.6), false);
+      add(2, -1.12, 6.1, chopW.mul(0.42), false);
+      return vec4(slope.add(swellSlope), variance, fold);
+    });
+    const slopes = slopeSample(positionWorld, swellSurface.yz.mul(insideDomainMask), shelter).toVar();
+    const slopeXZ = this.uUseFFT.greaterThan(0.5).select(
+      slopes.xy,
+      vGerstnerNormal.xz.negate().add(swellSurface.yz.mul(insideDomainMask)),
+    );
+    const slopeVariance = slopes.z;
+    const surfaceFold = slopes.w; // < 1 where crests pinch together, > 1 in stretched troughs
+    const waterNormal = normalize(vec3(slopeXZ.x.negate(), float(1.0), slopeXZ.y.negate()));
+    // Same normal seen from the camera: +x tilts right on screen, +z towards the viewer.
+    const tiltView = cameraViewMatrix.mul(vec4(waterNormal.x, 0.0, waterNormal.z, 0.0));
 
     // --- 4. REAL SCREEN-SPACE REFRACTION + EXACT OPTICAL DEPTH + SOFT SHORELINE FADE ---
     const camDistFrag = length(positionWorld.sub(cameraPosition));
@@ -542,10 +448,10 @@ export class HorizonWater {
     const depthScaleMeters = cameraFar.sub(cameraNear);
 
     // Fade refraction cleanly to 0 right at the soft shoreline edge (< 0.35 m) so wet sand blends seamlessly!
-    const refrStrength = mix(float(0.024), float(0.005), smoothstep(20.0, 220.0, camDistFrag))
+    const refrStrength = mix(float(0.09), float(0.008), smoothstep(4.0, 160.0, camDistFrag))
       .mul(smoothstep(0.08, 0.55, terrainDepthApprox));
     const rawRefrUV = clamp(
-      screenUV.add(vec2(waterNormal.x.mul(refrStrength), waterNormal.z.mul(refrStrength.mul(0.85)))),
+      screenUV.add(vec2(tiltView.x.negate().mul(refrStrength), tiltView.z.negate().mul(refrStrength.mul(0.85)))),
       vec2(0.002, 0.002),
       vec2(0.998, 0.998),
     );
@@ -567,136 +473,77 @@ export class HorizonWater {
       insideDomainMask,
     );
 
-    // --- 5. ORGANIC BROKEN FBM FOAM: Advancing Beach Lip, Windward/Leeward Cliff Surf, Strict Whitecaps ---
-    const computeOrganicFoam = Fn(
-      ([wPos, optDepth, crestFold, sOut]: [
+    // --- 5. FOAM: coverage says how much foam there is, the lace texture says where. Thin coverage only keeps
+    // the brightest strands of the lace, so fresh breakers are solid white and old foam opens into a net.
+    const computeFoam = Fn(
+      ([wPos, optDepth, fold, breaker, sOut]: [
         Node<'vec3'>,
         Node<'float'>,
         Node<'float'>,
         Node<'vec2'>,
+        Node<'vec2'>,
       ]) => {
         const t = shoreTime;
-
-        // Two rotated scrolling scales of our new 512x512 domain-warped FBM foam texture (ZERO Voronoi!)
-        const uvF1 = wPos.xz.mul(0.095).add(vec2(t.mul(0.05), t.mul(-0.036)));
-        const uvF2 = vec2(wPos.x.mul(0.19).sub(wPos.z.mul(0.14)), wPos.x.mul(0.14).add(wPos.z.mul(0.19))).add(
-          vec2(t.mul(-0.072), t.mul(0.054)),
+        // Two rotated scales drifting apart; the crest slope drags them a little so foam rides the waves.
+        const drag = slopeXZ.mul(0.35);
+        const uvF1 = wPos.xz.add(drag).mul(0.083).add(vec2(t.mul(0.016), t.mul(-0.012)));
+        const uvF2 = vec2(wPos.x.mul(0.21).sub(wPos.z.mul(0.15)), wPos.x.mul(0.15).add(wPos.z.mul(0.21))).add(
+          vec2(t.mul(-0.024), t.mul(0.018)),
         );
-        const f1 = texture(this.foamTex, uvF1); // R=shredded lace wisps, G=turbulent froth, B=micro-bubbles
+        const f1 = texture(this.foamTex, uvF1); // R = lace, G = froth, B = bubbles
         const f2 = texture(this.foamTex, uvF2);
-        const laceWisp = clamp(f1.x.mul(0.6).add(f2.x.mul(0.55)), 0.0, 1.0);
-        const frothTex = clamp(f1.y.mul(0.62).add(f2.y.mul(0.52)), 0.0, 1.0);
-        const bubbleTex = clamp(f1.z.mul(0.55).add(f2.z.mul(0.55)), 0.0, 1.0);
+        // Remapped to ranks (roughly even 0-1 distributions, measured on the texture): keeping the top 40% of a
+        // pattern then really covers 40% of the water.
+        const lace = pow(clamp(f1.x.mul(0.55).add(f2.x.mul(0.5)).div(0.42), 0.0, 1.0), 0.32);
+        const froth = smoothstep(0.05, 0.47, f1.y.mul(0.55).add(f2.y.mul(0.45)));
+        const bubbles = smoothstep(0.0, 0.5, f1.z.mul(0.5).add(f2.z.mul(0.5)));
 
-        // Windward vs. leeward modulation + macro coastal variability (breaks uniform rings around rocks!)
+        const patchy = valueNoise2D(wPos.xz.mul(0.055).add(vec2(t.mul(0.03), t.mul(-0.02))));
+
+        // (1) Breakers and the foam they leave behind.
+        // The last centimetres of water carry no solid foam.
+        const surf = breaker.x
+          .mul(mix(float(0.78), float(1.12), patchy))
+          .mul(smoothstep(0.02, 0.22, terrainDepthApprox))
+          .mul(insideDomainMask);
+
+        // (2) Surge against rock: each arriving wave whitens the wall, then drains. Exposed faces only.
         const wDir = normalize(this.uWindDir);
-        const windward = clamp(dot(sOut, wDir.negate()).mul(0.5).add(0.5), 0.0, 1.0);
-        const windwardBoost = mix(float(0.28), float(1.0), smoothstep(0.15, 0.85, windward));
-        const macroCoastPatch = smoothstep(
-          0.22,
-          0.82,
-          valueNoise2D(wPos.xz.mul(0.048).add(vec2(shoreWarpNoise.mul(0.5), t.mul(0.03)))),
-        );
-        const rockSurfMod = mix(float(0.32), float(1.0), windwardBoost.mul(0.65).add(macroCoastPatch.mul(0.35)));
+        const facing = clamp(dot(sOut, wDir.negate()).mul(0.5).add(0.5), 0.0, 1.0);
+        const exposure = shelter.mul(mix(float(0.35), float(1.0), facing));
+        const surge = exp(breaker.y.mul(-0.55));
+        const reach = mix(float(0.5), float(2.6), surge.mul(exposure)).mul(mix(float(0.6), float(1.25), patchy));
+        const wall = smoothstep(reach, reach.mul(0.15), optDepth)
+          .mul(steepShoreRock)
+          .mul(mix(float(0.2), float(0.95), surge))
+          .mul(mix(float(0.25), float(1.0), exposure))
+          .mul(insideDomainMask);
 
-        // (1) Windward pulsing impact foam against steep cliffs/skerries + soft irregular lap on beaches
-        // (NO hard white electrical-tape line along gentle beach sand; pulses strongly on windward rock walls!)
-        const shoreFadeOut = smoothstep(0.02, 0.22, optDepth);
-        const impactPulse = pow(sin(t.mul(1.45).add(shoreWarpNoise.mul(2.4))).mul(0.5).add(0.5), 2.0);
-        const cliffImpactRadius = mix(float(0.65), float(1.45), steepShoreRock.mul(windwardBoost).mul(0.55 + 0.45));
-        const shoreContactBand = smoothstep(
-          cliffImpactRadius,
-          0.12,
-          optDepth.add(shoreWarpNoise.mul(0.28)),
-        ).mul(shoreFadeOut);
-        const rockImpactStrength = mix(
-          float(0.65),
-          float(0.85).add(impactPulse.mul(0.65).mul(windwardBoost)),
-          steepShoreRock,
-        );
-        const cliffAndRockLap = shoreContactBand
-          .mul(rockSurfMod)
-          .mul(rockImpactStrength)
-          .mul(smoothstep(0.26, 0.76, frothTex.mul(0.68).add(bubbleTex.mul(0.32))));
+        // (3) Whitecaps where the spectrum itself folds over.
+        const caps = smoothstep(0.42, 0.05, fold).mul(smoothstep(4.0, 9.0, terrainDepthApprox)).mul(0.45);
 
-        // (2) Crisp, narrow photographic white surf breaking line along the beach (NO airbrushed blur!)
-        const leadLip1 = pow(smoothstep(0.58, 0.98, waveSin1), 2.2);
-        const leadLip2 = pow(smoothstep(0.64, 0.98, waveSin2), 2.4).mul(0.6);
-        // Tight shoreline swash lip right where water meets sand (0.04..0.62 m)
-        const shoreSwashLip = smoothstep(0.72, 0.14, terrainDepthApprox.add(shoreWarpNoise.mul(0.18)))
-          .mul(smoothstep(0.03, 0.16, terrainDepthApprox))
-          .mul(insideDomainMask)
-          .mul(smoothstep(0.28, 0.56, frothTex.mul(0.6).add(laceWisp.mul(0.4))));
-        const beachZone = smoothstep(2.2, 0.12, terrainDepthApprox)
-          .mul(insideDomainMask)
-          .mul(shoreFadeOut);
-        const shallowPeak = smoothstep(1.05, 0.08, terrainDepthApprox);
-        const crispFroth = smoothstep(0.32, 0.56, frothTex.mul(0.65).add(laceWisp.mul(0.35)));
-        const breakerFoam = max(
-          max(leadLip1, leadLip2)
-            .mul(beachZone)
-            .mul(mix(0.55, 1.0, shallowPeak))
-            .mul(mix(0.65, 1.0, macroCoastPatch))
-            .mul(crispFroth)
-            .mul(1.8),
-          shoreSwashLip.mul(1.25),
-        );
-
-        // (3) Crisp cellular lace/webbing drift ribbons & curved cove eddies (leaving 75% of bay water crystal-clear!)
-        const eddyPhase = terrainDepthApprox.mul(1.15).add(shoreWarpNoise.mul(3.2)).sub(t.mul(0.28));
-        const eddyRibbon = pow(smoothstep(0.68, 0.98, sin(eddyPhase).mul(0.5).add(0.5)), 2.8);
-        const crispLace = smoothstep(0.54, 0.72, laceWisp);
-        const recedeWisps = smoothstep(5.2, 0.25, terrainDepthApprox)
-          .mul(insideDomainMask)
-          .mul(shoreFadeOut)
-          .mul(eddyRibbon)
-          .mul(crispLace)
-          .mul(0.92);
-
-        // (4) Restrained open-sea whitecaps (only genuinely steep crests -> ZERO repetitive specks in open water!)
-        const whitecapPatch = smoothstep(
-          0.56,
-          0.88,
-          valueNoise2D(wPos.xz.mul(0.024).sub(vec2(t.mul(0.05), t.mul(-0.04)))),
-        );
-        // Keep open-sea whitecaps ultra-sparse so foreground sea stays clean without scattered procedural dots!
-        const whitecapMask = smoothstep(0.62, 0.92, crestFold)
-          .mul(whitecapPatch)
-          .mul(smoothstep(0.52, 0.78, frothTex.mul(0.65).add(bubbleTex.mul(0.35))))
-          .mul(smoothstep(2.5, 6.0, terrainDepthApprox))
-          .mul(smoothstep(380.0, 90.0, camDistFrag))
-          .mul(0.08);
-
-        // (5) Optional ultra-subtle Langmuir wind streaks (OFF by default! Heavily domain-warped, < 0.075 when ON)
+        // (4) Optional wind streaks (off by default).
         const langmuir = float(0.0).toVar();
         If(this.uLangmuirEnabled.greaterThan(0.5), () => {
-          const wPerp = vec2(wDir.y.negate(), wDir.x);
           const alongW = dot(wPos.xz, wDir);
-          const acrossW = dot(wPos.xz, wPerp);
-          const lWarp = valueNoise2D(vec2(alongW.mul(0.014), acrossW.mul(0.028)))
-            .sub(0.5)
-            .mul(18.0)
-            .add(valueNoise2D(wPos.xz.mul(0.042)).sub(0.5).mul(6.5));
-          const band = pow(smoothstep(0.68, 0.98, sin(acrossW.mul(0.11).add(lWarp)).mul(0.5).add(0.5)), 4.0);
-          const patch = smoothstep(0.45, 0.84, valueNoise2D(vec2(alongW.mul(0.009).sub(t.mul(0.04)), acrossW.mul(0.02))));
-          langmuir.assign(
-            band
-              .mul(patch)
-              .mul(smoothstep(0.48, 0.9, laceWisp))
-              .mul(smoothstep(5.0, 14.0, terrainDepthApprox))
-              .mul(smoothstep(900.0, 120.0, camDistFrag))
-              .mul(0.072),
-          );
+          const acrossW = dot(wPos.xz, vec2(wDir.y.negate(), wDir.x));
+          const warp = valueNoise2D(vec2(alongW.mul(0.014), acrossW.mul(0.028))).sub(0.5).mul(18.0);
+          const band = pow(smoothstep(0.68, 0.98, sin(acrossW.mul(0.11).add(warp)).mul(0.5).add(0.5)), 4.0);
+          langmuir.assign(band.mul(smoothstep(5.0, 14.0, terrainDepthApprox)).mul(0.3));
         });
 
-        const notDryLand = smoothstep(0.72, 0.14, terrainHApprox);
-        const coastalFoam = max(cliffAndRockLap, breakerFoam).add(recedeWisps).mul(notDryLand);
-        const totalFoam = coastalFoam.add(whitecapMask).add(langmuir).mul(this.uFoamIntensity);
-        return clamp(totalFoam, 0.0, 0.94);
+        const coverage = clamp(max(max(surf, wall), max(caps, langmuir)).mul(this.uFoamIntensity), 0.0, 0.93);
+        // Fresh foam is froth, old foam is lace.
+        const fresh = smoothstep(0.45, 0.9, coverage);
+        const pattern = mix(lace, froth.mul(0.65).add(bubbles.mul(0.35)), fresh);
+        const edge = float(1.0).sub(coverage);
+        const mask = smoothstep(edge, edge.add(0.22), pattern).mul(smoothstep(0.0, 0.08, coverage));
+        const dryCut = smoothstep(0.72, 0.14, terrainHApprox);
+        return clamp(mask.mul(mix(float(0.62), float(0.96), fresh)).mul(dryCut), 0.0, 0.96);
       },
     );
 
-    const foamMask = computeOrganicFoam(positionWorld, effectiveOpticalDepth, fftCrestFold, shoreOutDir);
+    const foamMask = computeFoam(positionWorld, effectiveOpticalDepth, surfaceFold, swellFoam, shoreOutDir).toVar();
 
     // Cloud Shadows gliding over the ocean (1 cheap 2D lookup shared with terrain!)
     const cloudShadowWater = skyShader.computeCloudShadow(positionWorld);
@@ -708,148 +555,106 @@ export class HorizonWater {
     const seaSunVis = varying(seaSunVisibilityAt(positionWorld));
     const seaSunLight = seaSunVis.mul(cloudShadowWater);
 
-    // Subtle animated sunlight caustics over sunlit submerged sand & rocks (opticalDepth in [0.08, 2.8 m])
-    const computeCaustics = Fn(([wPos, optDepth, foam]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
-      const caustics = float(0.0).toVar();
-      If(insideDomainMask.greaterThan(0.01).and(optDepth.lessThan(3.0)), () => {
-        const t = waveTime.mul(0.8);
-        const p1 = wPos.xz.mul(0.62).add(vec2(t.mul(0.42), t.mul(-0.3)));
-        const p2 = vec2(wPos.x.mul(0.5).sub(wPos.z.mul(0.42)), wPos.x.mul(0.42).add(wPos.z.mul(0.5))).add(
-          vec2(t.mul(-0.34), t.mul(0.4)),
-        );
-        const n1 = float(1.0).sub(abs(valueNoise2D(p1).mul(2.0).sub(1.0)));
-        const n2 = float(1.0).sub(abs(valueNoise2D(p2).mul(2.0).sub(1.0)));
-        const net = pow(clamp(n1.mul(n2), 0.0, 1.0), 3.6);
-
-        const depthMask = smoothstep(0.08, 0.36, optDepth).mul(smoothstep(2.9, 0.65, optDepth));
-        const sunUp = smoothstep(0.04, 0.36, uniforms.uSunDir.y);
-        caustics.assign(net.mul(depthMask).mul(sunUp).mul(float(1.0).sub(foam)).mul(0.36));
-      });
-      return caustics;
-    });
-    const causticsMask = computeCaustics(positionWorld, effectiveOpticalDepth, foamMask).mul(seaSunLight);
+    // Caustics: crests act as lenses. The FFT already knows where the surface converges (fold < 1), so the light
+    // web on the seabed moves with the waves above it. Mipmaps make it fade out with distance.
+    const focus = clamp(float(1.0).sub(surfaceFold), -0.6, 1.4);
+    const causticsMask = min(exp(focus.mul(5.0)), 5.0)
+      .sub(1.0)
+      .mul(smoothstep(0.05, 0.5, effectiveOpticalDepth))
+      .mul(smoothstep(6.0, 1.0, effectiveOpticalDepth))
+      .mul(smoothstep(0.04, 0.36, uniforms.uSunDir.y))
+      .mul(seaSunLight)
+      .mul(0.38);
 
     // --- 6. PLANAR REFLECTOR UV PERTURBATION ---
-    const reflDistort = mix(float(0.07), float(0.022), smoothstep(30.0, 380.0, camDistFrag)).mul(
-      float(0.6).add(this.uWaveHeight.mul(0.5)),
-    );
+    // A tilt of the surface turns the reflected ray by twice that angle. In the mirrored image that means up the
+    // picture when the wave leans to the viewer, sideways when it leans sideways. Vertical smear wins at low
+    // angles, which is what stretches reflections of cliffs into streaks.
+    const reflDistort = mix(float(0.34), float(0.2), smoothstep(10.0, 260.0, camDistFrag));
     const perturbedReflUV = clamp(
-      screenUV.flipX().add(vec2(waterNormal.x.mul(reflDistort), waterNormal.z.mul(reflDistort.mul(0.78)))),
+      screenUV.flipX().add(vec2(tiltView.x.negate().mul(reflDistort.mul(0.55)), tiltView.z.mul(reflDistort))),
       vec2(0.003, 0.003),
       vec2(0.997, 0.997),
     );
     planarReflection.uvNode = perturbedReflUV;
 
-    // --- 7. DEEP CANTABRIAN NAVY-PETROL OPEN SEA -> TRANSLUCENT OLIVE-EMERALD SHALLOW COVE (< 5.2 m) ---
-    const deepSlateBody = vec3(0.0045, 0.024, 0.044);
-    // Authentic Cantabrian shallow water shifts toward translucent olive-emerald over submerged rock/sand!
-    const shallowAtlanticSlate = vec3(0.022, 0.068, 0.052);
-    const realShallowOnly = smoothstep(5.2, 0.25, terrainDepthApprox).mul(insideDomainMask);
+    // --- 7. WATER BODY. What isn't reflected enters the water: some is absorbed (red first), some scattered back
+    // green-blue, and in the shallows some returns from the seabed.
+    const absorb = vec3(0.45, 0.14, 0.15); // 1/m, clear coastal Atlantic
+    // Light crosses the water twice: down from the sun, then along the view ray.
+    const pathM = effectiveOpticalDepth.add(min(terrainDepthApprox, 24.0).mul(0.75));
+    const beerTrans = exp(pathM.negate().mul(absorb));
+    const seabedVisible = smoothstep(6.5, 3.2, terrainDepthApprox).mul(insideDomainMask);
+    const refractedUnderWater = refractedSceneColor
+      .mul(float(1.0).add(causticsMask))
+      .mul(beerTrans)
+      .mul(seabedVisible);
 
-    // Beer-Lambert exponential absorption over the REAL refracted seabed (strong red absorption -> olive-emerald!)
-    const beerTrans = exp(effectiveOpticalDepth.negate().mul(vec3(0.48, 0.16, 0.15)));
-    const seabedVisible = smoothstep(4.8, 1.2, terrainDepthApprox)
-      .mul(smoothstep(5.2, 1.8, rayThicknessM))
-      .mul(insideDomainMask);
-    const refractedWithCaustics = refractedSceneColor.add(vec3(0.14, 0.21, 0.17).mul(causticsMask));
-    const refractedUnderWater = refractedWithCaustics.mul(beerTrans).mul(seabedVisible);
+    // Reflectance of the water body itself: petrol blue offshore, greener over shallow sand.
+    const deepBody = vec3(0.0035, 0.02, 0.031);
+    const coastBody = vec3(0.009, 0.044, 0.041);
+    const bodyAlbedo = mix(deepBody, coastBody, smoothstep(8.0, 0.6, terrainDepthApprox).mul(insideDomainMask)).mul(
+      vec3(1.0, 1.0, 1.0).sub(beerTrans.mul(seabedVisible)),
+    );
 
-    // Subtle shadow shading right in front of an advancing wave lip
-    const waveLipShade = float(1.0).sub(clamp(breakerLipTilt.negate(), 0.0, 0.25).mul(0.75));
-    const scatterWeight = clamp(float(1.0).sub(beerTrans.y.mul(seabedVisible)), 0.0, 1.0);
-    const inScatterBody = mix(
-      deepSlateBody,
-      shallowAtlanticSlate,
-      realShallowOnly.mul(exp(effectiveOpticalDepth.negate().mul(0.35))),
-    )
-      .mul(waveLipShade)
-      .mul(mix(float(0.62), float(1.0), cloudShadowWater))
-      // In-scatter is mostly sunlight entering the water, the rest is skylight.
-      .mul(mix(float(0.28), float(1.0), seaSunVis).mul(mix(float(0.3), float(1.0), seaSkyVis)));
-
-    const waterAlbedoFn = Fn(([foam]: [Node<'float'>]) => {
-      const foamAlbedo = vec3(0.94, 0.96, 0.98);
-      return mix(inScatterBody.mul(1.3), foamAlbedo, foam);
-    });
+    // Mean Fresnel of a rough sea (Bruneton 2010): facets facing the viewer lower it near the horizon. This is
+    // what a hand-made cap was imitating, but it depends on the actual waves.
+    const viewDirW = normalize(positionWorld.sub(cameraPosition));
+    const nDotV = clamp(dot(waterNormal, viewDirW.negate()), 0.0, 1.0);
+    const sigma = sqrt(slopeVariance.add(0.002));
+    const fresnel = float(0.02).add(
+      float(0.98)
+        .mul(pow(float(1.0).sub(nDotV), exp(sigma.mul(-2.69)).mul(5.0)))
+        .div(float(1.0).add(pow(sigma, 1.5).mul(22.7))),
+    );
 
     const waterEmissiveFn = Fn(
-      ([wPos, cPos, nWorld, crestH, foam]: [
+      ([wPos, vDir, nWorld, crestH, foam]: [
         Node<'vec3'>,
         Node<'vec3'>,
         Node<'vec3'>,
         Node<'float'>,
         Node<'float'>,
       ]) => {
-        const toFrag = wPos.sub(cPos);
-        const dist = length(toFrag);
-        const viewDir = toFrag.div(max(dist, 0.0001));
-
-        const nDotV = clamp(dot(nWorld, viewDir.negate()), 0.0, 1.0);
-        const fresnel = float(0.02).add(float(0.98).mul(pow(float(1.0).sub(nDotV), 5.0)));
-
-        const reflDir = reflect(viewDir, nWorld);
-        const safeReflDir = normalize(vec3(reflDir.x, max(reflDir.y, 0.015), reflDir.z));
-        // Direct linear HDR sky + analytic cloud reflection matching planarReflection seamlessly under AgX!
-        // Fallback sky reflection (outside the planar view): a cave roof hides most of that sky.
-        const skyRefl = skyShader.computeSkyRadiance(safeReflDir, false, false).mul(0.88).mul(mix(float(0.12), float(1.0), seaSkyVis));
+        const reflDir = reflect(vDir, nWorld);
+        // Rough water mirrors higher sky on average than a flat mirror would.
+        const safeReflDir = normalize(vec3(reflDir.x, max(reflDir.y, 0.015).add(sigma.mul(0.5)), reflDir.z));
+        // Sky fallback where the planar view has nothing: a cave roof hides most of that sky.
+        const skyRefl = skyShader
+          .computeSkyRadiance(safeReflDir, false, false)
+          .mul(mix(float(0.12), float(1.0), seaSkyVis));
 
         const uvEdgeDist = min(
           min(perturbedReflUV.x, float(1.0).sub(perturbedReflUV.x)),
           min(perturbedReflUV.y, float(1.0).sub(perturbedReflUV.y)),
         );
-        const planarValid = smoothstep(0.005, 0.055, uvEdgeDist)
-          .mul(smoothstep(1800.0, 380.0, dist))
+        const planarValid = smoothstep(0.004, 0.05, uvEdgeDist)
+          .mul(smoothstep(2600.0, 700.0, camDistFrag))
           .mul(this.uPlanarReflEnabled);
-        // Cap the reflected sun disc: wave-distorted lookups would otherwise fetch it from beyond a rock's
-        // silhouette and paint round sun blobs on water the rock is shading. Sun glints come from the
-        // lit specular, which the shadow map does occlude.
+        // Cap the reflected sun disc: the lit specular already draws the glitter, and it knows about shadows.
         const planarCapped = min(planarReflection.xyz, vec3(3.5));
-        const combinedRefl = mix(skyRefl, planarCapped.mul(0.92), planarValid);
+        const mirrored = mix(skyRefl, planarCapped, planarValid);
 
-        const notFoam = float(1.0).sub(foam.mul(0.94));
-        const transColor = refractedUnderWater.add(inScatterBody.mul(scatterWeight).mul(0.68));
+        // Backlit crests glow green: sunlight entering the back of a thin wave and leaving towards the viewer.
+        const sunFlat = normalize(vec3(uniforms.uSunDir.x, 0.12, uniforms.uSunDir.z));
+        const against = pow(clamp(dot(vDir, sunFlat), 0.0, 1.0), 3.0);
+        const thin = smoothstep(0.4, 1.3, crestH);
+        const facingUs = clamp(float(0.35).sub(dot(nWorld.xz, vDir.xz)), 0.0, 1.0);
+        const sss = vec3(0.01, 0.062, 0.045)
+          .mul(this.uSunIrradiance)
+          .mul(thin)
+          .mul(facingUs)
+          .mul(against.mul(0.9).add(0.1))
+          .mul(seaSunLight);
 
-        // Strict grazing + backlit Subsurface Scattering ONLY (attenuates cleanly to exact 0.0 in aerial views!)
-        // Eliminates ALL turquoise crest blotches in deep ocean from overhead cameras!
-        const sunUp = smoothstep(-0.05, 0.35, uniforms.uSunDir.y);
-        const grazingOnly = smoothstep(0.42, 0.08, abs(viewDir.y));
-        const crestFactor = smoothstep(0.14, 0.5, crestH);
-        const backLight = pow(clamp(dot(viewDir, uniforms.uSunDir), 0.0, 1.0), 3.8);
-        const sssGlow = vec3(0.012, 0.125, 0.11)
-          .mul(crestFactor)
-          .mul(backLight)
-          .mul(grazingOnly)
-          .mul(sunUp)
-          .mul(seaSunLight)
-          .mul(smoothstep(0.5, 2.4, terrainDepthApprox))
-          .mul(0.85);
-
-        // Crisp cliff reflections & natural Fresnel horizon sheen (envMapIntensity = 0 prevents double whiteout)
-        const horizonFresnelCap = mix(float(0.72), float(0.44), smoothstep(140.0, 1400.0, dist));
-        const waterSurface = mix(
-          transColor.add(sssGlow),
-          combinedRefl.mul(0.95),
-          clamp(fresnel.mul(0.88), 0.025, horizonFresnelCap),
-        );
-        return waterSurface.mul(notFoam);
+        const under = refractedUnderWater.add(sss);
+        return mix(under, mirrored, fresnel).mul(float(1.0).sub(foam));
       },
     );
 
-    // --- 8. REAL SCREEN-SPACE TOKSVIG SPECULAR AA (dFdx/dFdy normal variance -> ZERO white confetti fireflies!) ---
-    const dWNdx = dFdx(waterNormal);
-    const dWNdy = dFdy(waterNormal);
-    const normalVarWater = clamp(dot(dWNdx, dWNdx).add(dot(dWNdy, dWNdy)), 0.0, 1.0);
-    const slopeEnergy = abs(waterNormal.x).add(abs(waterNormal.z));
-    const subpixelVariance = smoothstep(18.0, 320.0, camDistFrag)
-      .mul(0.045)
-      .add(smoothstep(320.0, 2000.0, camDistFrag).mul(0.065));
-    const baseRough = mix(float(0.075), float(0.12), clamp(slopeEnergy.mul(1.1), 0.0, 1.0));
-    const toksvigRough = clamp(
-      sqrt(baseRough.mul(baseRough).add(normalVarWater.mul(0.28)).add(subpixelVariance)),
-      0.075,
-      0.28,
-    );
-    const waterRoughness = mix(toksvigRough, float(0.86), foamMask);
+    // --- 8. ROUGHNESS from the unresolved slopes: GGX alpha² = total slope variance (alpha = roughness²).
+    const alpha2 = slopeVariance.add(0.0012);
+    const waterRoughness = mix(clamp(sqrt(sqrt(alpha2)), 0.09, 0.6), float(0.85), foamMask);
 
     // Soft shoreline fade (opticalDepth < 0.25 m) merges cleanly into terrain swash run-up (ZERO clipping!)
     const waterOpacityFn = Fn(([optDepth, foam]: [Node<'float'>, Node<'float'>]) => {
@@ -861,11 +666,12 @@ export class HorizonWater {
     // CRITICAL: Disable built-in PBR envMap IBL on water so it NEVER double-reflects the bright sky
     // on top of waterEmissiveFn's planar+sky reflection (eliminates washed-out white/silver horizon!)
     material.envMapIntensity = 0.0;
-    material.colorNode = waterAlbedoFn(foamMask);
+    // Lit by the scene lights like any surface, so the water body follows sun, clouds, shadows and night.
+    material.colorNode = mix(bodyAlbedo.mul(float(1.0).sub(fresnel)), vec3(0.86, 0.89, 0.9), foamMask);
     material.roughnessNode = waterRoughness;
     material.normalNode = transformNormalToView(waterNormal);
     material.aoNode = seaSkyVis;
-    material.emissiveNode = waterEmissiveFn(positionWorld, cameraPosition, waterNormal, vWaveCrest, foamMask);
+    material.emissiveNode = waterEmissiveFn(positionWorld, viewDirW, waterNormal, vWaveCrest, foamMask);
     material.opacityNode = waterOpacityFn(effectiveOpticalDepth, foamMask);
     const waterCloudShadowFn = Fn(([shadow]: [Node<'vec3'>]) => shadow.mul(cloudShadowWater));
     material.receivedShadowNode = waterCloudShadowFn as unknown as typeof material.receivedShadowNode;
@@ -890,7 +696,10 @@ export class HorizonWater {
     timeSec: number,
     windSpeedNorm: number,
     waterSettings: WaterSettingsState,
+    sun: DirectionalLight,
   ): void {
+    this.uSunIrradiance.value.copy(sun.color).multiplyScalar(sun.intensity);
+    this.coastalWaves.update(waterSettings.windAngleDeg, performance.now());
     this.uUseFFT.value = waterSettings.fftEnabled ? 1.0 : 0.0;
     this.uPlanarReflEnabled.value = waterSettings.planarReflections ? 1.0 : 0.0;
     this.uLangmuirEnabled.value = waterSettings.langmuirStreaks ? 1.0 : 0.0;

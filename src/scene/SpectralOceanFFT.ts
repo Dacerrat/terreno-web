@@ -1,4 +1,4 @@
-import { HalfFloatType, LinearFilter, RepeatWrapping } from 'three';
+import { HalfFloatType, LinearFilter, LinearMipmapLinearFilter, RepeatWrapping } from 'three';
 import {
   cos,
   float,
@@ -104,7 +104,8 @@ function evalJonswapSpectrum(
  * - Standard DFT frequency indexing -> zero bit-reversal & zero checkerboard sign-flip needed!
  * - Outputs per cascade in hardware-filterable RepeatWrapping RGBA16F StorageTextures:
  *   1) dispTextures[c]: (dispX, dispY, dispZ, foldingFoam)
- *   2) gradTextures[c]: (slopeX, slopeZ, jacobian, 0)
+ *   2) gradTextures[c]: (slopeX, slopeZ, jacobian, slope²), mipmapped: slope² minus the squared mean slope
+ *      is the variance of the waves too small for the pixel (LEADR mapping)
  */
 export class SpectralOceanFFT {
   public readonly dispTextures: [StorageTexture, StorageTexture, StorageTexture];
@@ -136,19 +137,22 @@ export class SpectralOceanFFT {
   private nextCascade = 0;
 
   constructor() {
-    const makeTex = (): StorageTexture => {
+    const makeTex = (mips: boolean): StorageTexture => {
       const t = new StorageTexture(FFT_N, FFT_N);
       t.type = HalfFloatType;
       t.wrapS = RepeatWrapping;
       t.wrapT = RepeatWrapping;
-      t.minFilter = LinearFilter;
+      t.minFilter = mips ? LinearMipmapLinearFilter : LinearFilter;
       t.magFilter = LinearFilter;
-      t.generateMipmaps = false;
+      // Slopes are mipmapped after every update: far away they average out instead of aliasing, and the
+      // squared slope in w tells how much roughness that average hides.
+      t.generateMipmaps = mips;
+      if (mips) t.anisotropy = 4;
       return t;
     };
 
-    this.dispTextures = [makeTex(), makeTex(), makeTex()];
-    this.gradTextures = [makeTex(), makeTex(), makeTex()];
+    this.dispTextures = [makeTex(false), makeTex(false), makeTex(false)];
+    this.gradTextures = [makeTex(true), makeTex(true), makeTex(true)];
 
     this.h0Attr = new StorageBufferAttribute(TOTAL_CELLS, 4);
     this.kAttr = new StorageBufferAttribute(TOTAL_CELLS, 4);
@@ -336,7 +340,7 @@ export class SpectralOceanFFT {
 
         const coord = ivec2(int(ix), int(iz));
         textureStore(this.dispTextures[cascadeIndex], coord, vec4(dispX, dispY, dispZ, foldFoam));
-        textureStore(this.gradTextures[cascadeIndex], coord, vec4(slopeX, slopeZ, jacobian, float(0.0)));
+        textureStore(this.gradTextures[cascadeIndex], coord, vec4(slopeX, slopeZ, jacobian, slopeX.mul(slopeX).add(slopeZ.mul(slopeZ))));
       })().compute(FFT_CELLS);
 
     this.packCascades = [makePackPass(0), makePackPass(1), makePackPass(2)];

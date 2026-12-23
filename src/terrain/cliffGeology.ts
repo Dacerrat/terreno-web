@@ -10,6 +10,8 @@ import {
   Fn,
   fract,
   If,
+  int,
+  ivec2,
   length,
   max,
   mix,
@@ -19,10 +21,13 @@ import {
   step,
   smoothstep,
   texture,
+  textureLoad,
   vec2,
   vec3,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
+import { NOISE_LATTICE_SIZE, noiseLatticeTexture } from './noiseLattice.js';
+import { waveSize } from '../scene/CoastalWaves.js';
 
 export const hash21 = Fn(([p]: [Node<'vec2'>]) => {
   const p3 = fract(vec3(p.x, p.y, p.x).mul(0.1031)).toVar();
@@ -30,15 +35,14 @@ export const hash21 = Fn(([p]: [Node<'vec2'>]) => {
   return fract(p3.x.add(p3.y).mul(p3.z));
 });
 
+/** Value noise on the precomputed lattice: identical to hashing the corners, one fetch instead. */
 export const valueNoise2D = Fn(([p]: [Node<'vec2'>]) => {
   const i = floor(p);
-  const f = fract(p);
+  const f = p.sub(i);
   const u = f.mul(f).mul(float(3.0).sub(f.mul(2.0)));
-  return mix(
-    mix(hash21(i), hash21(i.add(vec2(1.0, 0.0))), u.x),
-    mix(hash21(i.add(vec2(0.0, 1.0))), hash21(i.add(vec2(1.0, 1.0))), u.x),
-    u.y,
-  );
+  const cell = ivec2(int(i.x).bitAnd(NOISE_LATTICE_SIZE - 1), int(i.y).bitAnd(NOISE_LATTICE_SIZE - 1));
+  const h = textureLoad(noiseLatticeTexture, cell) as unknown as Node<'vec4'>;
+  return mix(mix(h.x, h.y, u.x), mix(h.z, h.w, u.x), u.y);
 });
 
 // Fast 3D world-space value noise via smoothly blended Y slices (used for mid-frequency strata domain warping!)
@@ -740,6 +744,8 @@ export function applyIntertidalZone(
   surfaceNormalXZ?: Node<'vec2'>,
   uWindDir?: Node<'vec2'>,
   foamTex?: Texture,
+  /** Arrival of real waves at this beach (see CoastalWaves): vec2(phase in waves, energy). */
+  swashClock?: Node<'vec2'>,
 ): IntertidalResult {
   const nY = surfaceNormalY ?? float(1.0);
   const tNow = uTime ?? float(0.0);
@@ -771,10 +777,16 @@ export function applyIntertidalZone(
   // Smooth low-frequency noise shapes broad organic swash tongues along the beach
   const tongueNoiseA = valueNoise2D(wPos.xz.mul(0.055).add(vec2(2.4, 8.9)));
   const tongueNoiseB = valueNoise2D(wPos.xz.mul(0.16).add(vec2(14.1, 3.7)));
-  const maxTongueY = mix(float(0.88), float(1.58), tongueNoiseA.mul(0.7).add(tongueNoiseB.mul(0.3)));
+  const tongueReach = mix(float(0.88), float(1.58), tongueNoiseA.mul(0.7).add(tongueNoiseB.mul(0.3)));
+  // Bigger waves run further up; sheltered coves only lap.
+  const maxTongueY = swashClock
+    ? tongueReach.mul(waveSize(wPos.xz, floor(swashClock.x)).mul(0.5).add(0.5)).mul(mix(float(0.55), float(1.15), swashClock.y))
+    : tongueReach;
 
   // Smooth asymmetric swash cycle (~5.2 s): energetic surge up (0 -> 0.38), graceful glossy sheet retreat (0.38 -> 1.0)
-  const cyclePhase = fract(shoreTime.mul(0.19).add(tongueNoiseA.mul(0.24)).add(tongueNoiseB.mul(0.08)));
+  const cyclePhase = swashClock
+    ? fract(swashClock.x)
+    : fract(shoreTime.mul(0.19).add(tongueNoiseA.mul(0.24)).add(tongueNoiseB.mul(0.08)));
   const surgeUp = smoothstep(0.0, 0.38, cyclePhase);
   const slowRetreat = float(1.0).sub(smoothstep(0.38, 1.0, cyclePhase));
   // Minimum 0.22 base reach ensures swash stays continuously welded to y = 0 waterline!

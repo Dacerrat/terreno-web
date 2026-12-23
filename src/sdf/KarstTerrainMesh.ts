@@ -35,6 +35,7 @@ import {
   MeshStandardNodeMaterial,
 } from 'three/webgpu';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
+import { landInReflectionVertex, swashClockVertex } from '../scene/CoastalWaves.js';
 import {
   applyIntertidalZone,
   valueNoise2D,
@@ -209,9 +210,9 @@ export class KarstTerrainMesh {
     const uvY = rotateUV2D(wPos.xz.mul(paleScale), cRot, sRot).add(vec2(flatWarpX, flatWarpZ));
     const uvZBase = rotateUV2D(wPos.xy.mul(paleScale), cRot, sRot);
 
-    const hX = texture(textures.cliffPale.disp, uvXBase).x;
-    const hY = texture(textures.cliffPale.disp, uvY).x;
-    const hZ = texture(textures.cliffPale.disp, uvZBase).x;
+    const hX = texture(textures.cliffPale.diffHeight, uvXBase).w;
+    const hY = texture(textures.cliffPale.diffHeight, uvY).w;
+    const hZ = texture(textures.cliffPale.diffHeight, uvZBase).w;
     const rockHeight = hX.mul(triWeights.x).add(hY.mul(triWeights.y)).add(hZ.mul(triWeights.z));
 
     // Zero-extra-texture-fetch Parallax Offset Mapping for near rock walls (< 45 m):
@@ -240,8 +241,8 @@ export class KarstTerrainMesh {
       const sunOffX = rotateUV2D(vec2(uSunDir.z, uSunDir.y), cRot, sRot).mul(sunOffsetScale);
       const sunOffZ = rotateUV2D(vec2(uSunDir.x, uSunDir.y), cRot, sRot).mul(sunOffsetScale);
 
-      const hSunX = texture(textures.cliffPale.disp, uvX.add(sunOffX)).x;
-      const hSunZ = texture(textures.cliffPale.disp, uvZ.add(sunOffZ)).x;
+      const hSunX = texture(textures.cliffPale.diffHeight, uvX.add(sunOffX)).w;
+      const hSunZ = texture(textures.cliffPale.diffHeight, uvZ.add(sunOffZ)).w;
       const rockHeightSun = hSunX
         .mul(triWeights.x)
         .add(hY.mul(triWeights.y))
@@ -265,13 +266,13 @@ export class KarstTerrainMesh {
       1.0,
     );
 
-    // Keep total Fragment sampled textures strictly <= 13 (universal WebGPU limit is 16!):
-    // cliffPale (diff, nor, disp), cliffSlate (diff, nor), sand (diff, nor), grass (diff, nor),
-    // weather2D (cloud shadow), foamTex (beach swash), shadowMap, PMREM envMap = 13 total!
-    const cliffPaleRaw = texture(textures.cliffPale.diff, uvX)
+    // Fragment textures must stay <= 16, the limit every WebGPU device guarantees:
+    // cliffPale (diff+height, nor), noise lattice, cliffSlate (diff, nor), sand (diff, nor), grass (diff, nor),
+    // weather2D (cloud shadow), foamTex (beach swash), 3 shadow cascades, PMREM envMap, BRDF table.
+    const cliffPaleRaw = texture(textures.cliffPale.diffHeight, uvX)
       .xyz.mul(triWeights.x)
-      .add(texture(textures.cliffPale.diff, uvY).xyz.mul(triWeights.y))
-      .add(texture(textures.cliffPale.diff, uvZ).xyz.mul(triWeights.z));
+      .add(texture(textures.cliffPale.diffHeight, uvY).xyz.mul(triWeights.y))
+      .add(texture(textures.cliffPale.diffHeight, uvZ).xyz.mul(triWeights.z));
 
     const cliffRoughTex = clamp(float(0.92).sub(rockHeight.mul(0.28)), 0.58, 0.94);
 
@@ -466,6 +467,7 @@ export class KarstTerrainMesh {
       vec2(baseNormal.x, baseNormal.z),
       uWindDir,
       foamTex,
+      swashClockVertex(positionWorld, uTime),
     );
 
     // Physical beach normal zoning:
@@ -505,6 +507,8 @@ export class KarstTerrainMesh {
     // Physical Lagarde Specular Occlusion + clearcoat water film on nearMaterial:
     // - Attenuates IBL/Fresnel sky glare inside crevices, overhangs & shadowed cliff faces (eliminates milky wash!)
     // - Preserves mirror-wet beach sand & soaked intertidal rock reflections cleanly (0 cost on farMaterial!)
+    const landReflection = highDetail ? landInReflectionVertex(positionWorld) : float(0.0);
+    const wetSandSky = float(1.0).sub(landReflection.mul(tidal.wetMirrorMask).mul(0.9));
     if (highDetail && material instanceof MeshPhysicalNodeMaterial) {
       const toCamNorm = normalize(cameraPosition.sub(wPos));
       const nDotV = clamp(dot(worldNormal, toCamNorm), 0.0, 1.0);
@@ -519,9 +523,9 @@ export class KarstTerrainMesh {
         lagardeSpecOcc,
         float(1.0),
         tidal.wetMirrorMask.mul(0.92),
-      );
+      ).mul(wetSandSky);
       material.clearcoatNode = clamp(
-        tidal.wetMirrorMask.mul(1.0).add(tidal.tidalWetRock.mul(0.55).mul(lagardeSpecOcc)),
+        tidal.wetMirrorMask.mul(wetSandSky).add(tidal.tidalWetRock.mul(0.55).mul(lagardeSpecOcc)),
         0.0,
         1.0,
       );
@@ -557,7 +561,11 @@ export class KarstTerrainMesh {
           const reflDir = reflect(viewDir, nWorld);
           const safeRefl = normalize(vec3(reflDir.x, max(reflDir.y, 0.02), reflDir.z));
           const skyMirror = skyShader.computeSkyRadiance(safeRefl, false, false);
-          outCol.addAssign(skyMirror.mul(fresnel).mul(wetMask).mul(0.22));
+          // Where a cliff stands behind the beach the film shows its sunlit rock, not the sky.
+          const rockMirror = uBounceLight.mul(1.3);
+          outCol.addAssign(
+            mix(skyMirror.mul(0.22), rockMirror, landReflection).mul(fresnel).mul(wetMask),
+          );
         });
       }
 
