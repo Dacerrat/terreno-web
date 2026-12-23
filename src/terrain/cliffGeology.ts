@@ -777,7 +777,7 @@ export function applyIntertidalZone(
   // Smooth low-frequency noise shapes broad organic swash tongues along the beach
   const tongueNoiseA = valueNoise2D(wPos.xz.mul(0.055).add(vec2(2.4, 8.9)));
   const tongueNoiseB = valueNoise2D(wPos.xz.mul(0.16).add(vec2(14.1, 3.7)));
-  const tongueReach = mix(float(0.88), float(1.58), tongueNoiseA.mul(0.7).add(tongueNoiseB.mul(0.3)));
+  const tongueReach = mix(float(0.7), float(1.65), tongueNoiseA.mul(0.6).add(tongueNoiseB.mul(0.4)));
   // Bigger waves run further up; sheltered coves only lap.
   const maxTongueY = swashClock
     ? tongueReach
@@ -822,7 +822,8 @@ export function applyIntertidalZone(
     const fUV2 = wPos.xz.mul(0.24).add(vec2(shoreTime.mul(-0.065), shoreTime.mul(0.048)));
     const f1 = texture(foamTex, fUV1);
     const f2 = texture(foamTex, fUV2);
-    laceTex = clamp(f1.x.mul(0.6).add(f2.x.mul(0.55)), 0.0, 1.0);
+    // Same net of old foam as the water, only its strongest strands.
+    laceTex = smoothstep(0.45, 0.95, f1.w.mul(0.6).add(f2.w.mul(0.4)));
     frothTex = clamp(f1.y.mul(0.65).add(f2.y.mul(0.5)), 0.0, 1.0);
   } else {
     laceTex = valueNoise2D(wPos.xz.mul(1.25).add(vec2(shoreTime.mul(0.2), shoreTime.mul(-0.14))));
@@ -840,7 +841,7 @@ export function applyIntertidalZone(
   // (b) Crisp advancing white foam lip right at the leading edge of the continuous sheet (never detached!)
   const leadingLipZone = smoothstep(0.66, 0.96, sheetPos01).mul(inSwashSheet);
   const advancingLipFoam = leadingLipZone
-    .mul(mix(float(0.5), float(1.0), advancingMask))
+    .mul(mix(float(0.75), float(1.0), advancingMask))
     .mul(smoothstep(0.22, 0.72, frothTex.mul(0.7).add(laceTex.mul(0.3))))
     .mul(0.84);
 
@@ -973,7 +974,7 @@ export function applyIntertidalZone(
 
   // Sand darkening by moisture zone: -52% soaked mirror-wet swash, -28% intermediate damp, 0% upper dry
   const sandMoistureDarken = float(1.0)
-    .sub(freshWetStrength.mul(0.52))
+    .sub(freshWetStrength.mul(0.6))
     .sub(dampZoneMask.mul(0.28));
   // Subtle Atlantic shallow-water tint across the continuous thin swash water sheet
   const swashWaterTint = mix(vec3(1.0, 1.0, 1.0), vec3(0.94, 0.95, 0.9), inSwashSheet);

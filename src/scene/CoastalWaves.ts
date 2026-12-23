@@ -124,9 +124,17 @@ function waveShape(xz: Node<'vec2'>, depth: Node<'float'>, f: Node<'vec4'>, wind
   // Relative height decides everything: past ~0.6 of the depth the wave can't hold itself up and breaks.
   const rel = raw.div(max(depth, 0.12));
   const steep = smoothstep(0.1, 0.62, rel);
-  const crestAt = mix(float(0.5), float(0.17), steep);
+  // Not shorter than ~2 water-mesh triangles, or the front turns into a sawtooth.
+  const crestAt = mix(float(0.5), float(0.29), steep);
   return { raw, rel, steep, crestAt, xz };
 }
+
+/** Along-crest noise for `coastalWaveFoam`: x = thickness of the roller, y = raggedness of its front. */
+export const breakerNoise = (xz: Node<'vec2'>, clock: Node<'float'>, noise: (p: Node<'vec2'>) => Node<'float'>): Node<'vec2'> =>
+  vec2(
+    noise(xz.mul(0.075).add(floor(clock).mul(3.7))),
+    noise(xz.mul(0.31)).mul(0.55).add(noise(xz.mul(1.1)).mul(0.45)),
+  );
 
 /** vec4(height, slope along x, slope along z, crest 0-1). */
 export const coastalWaveSurface = Fn(
@@ -170,16 +178,16 @@ export const coastalWaveFoam = Fn(
     Node<'vec2'>,
   ]) => {
     const s = waveShape(xz, depth, f, wind, waveHeight);
-    const clock = clock0.add(ragged.y.sub(0.5).mul(0.06));
+    const clock = clock0.add(ragged.y.sub(0.5).mul(0.1));
     const u = fract(clock);
     // The roller spills down the upper front face; everything behind it is foam ageing since it passed.
-    const front = s.crestAt.mul(0.52);
+    const front = s.crestAt.mul(0.6);
     const passed = u.greaterThan(front);
     const age = passed.select(u.sub(front), u.add(1.0).sub(front)).mul(SWELL_PERIOD);
     const idx = passed.select(floor(clock), floor(clock).sub(1.0));
     const breaking = smoothstep(0.26, 0.56, s.rel.mul(waveSize(xz, idx)));
     const life = mix(float(0.55), float(2.4), smoothstep(0.25, 0.75, ragged.x));
-    const roller = smoothstep(life, life.mul(0.3), age).mul(smoothstep(0.0, 0.12, age));
+    const roller = smoothstep(life, life.mul(0.3), age).mul(smoothstep(0.0, 0.32, age));
     const trail = exp(age.mul(-0.27)).mul(mix(float(0.5), float(0.85), ragged.x)).mul(smoothstep(0.1, 0.6, age));
     return vec2(breaking.mul(max(roller, trail)), age);
   },

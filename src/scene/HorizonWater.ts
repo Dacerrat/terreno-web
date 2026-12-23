@@ -46,7 +46,7 @@ import type { AtmosphereUniforms } from '../atmosphere/atmosphereParams.js';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import type { WaterSettingsState } from '../core/state.js';
 import { TERRAIN_HALF_WORLD, TerrainGPU } from '../terrain/TerrainGPU.js';
-import { CoastalWaves, coastalClock, coastalWaveFoam, coastalWaveSurface, sampleCoastalField } from './CoastalWaves.js';
+import { breakerNoise, CoastalWaves, coastalClock, coastalWaveFoam, coastalWaveSurface, sampleCoastalField } from './CoastalWaves.js';
 import { createCellularFoamTexture } from './foamTexture.js';
 import { FFT_CASCADE_LENGTHS, SpectralOceanFFT } from './SpectralOceanFFT.js';
 
@@ -218,7 +218,7 @@ export class HorizonWater {
       const horizonDamp = smoothstep(440.0, 250.0, edgeDist);
       // Long waves don't reach the water behind a headland; short local chop mostly does.
       const shelterV = mix(float(1.0), coast.y, insideDomain);
-      const ampScale = shallowDamp.mul(horizonDamp).mul(mix(float(0.22), float(1.0), shelterV));
+      const ampScale = shallowDamp.mul(horizonDamp).mul(mix(float(0.42), float(1.0), shelterV));
 
       // (A) Paso 2: 128x128 3-Cascade GPU Spectral JONSWAP FFT trochoidal XYZ displacement
       const d0 = texture(this.spectralFFT.dispTextures[0], xz.mul(invL0)).level(float(0.0));
@@ -266,15 +266,13 @@ export class HorizonWater {
       const finalDisp = mix(gerstnerDisp, fftDisp, this.uUseFFT);
 
       // Swell arriving at this shore: bent, slowed and steepened by the seabed (see CoastalWaves).
-      const swell = coastalWaveSurface(
-        xz,
-        depthV,
-        coast,
-        coastalClock(xz, coast, uniforms.uTime),
-        uniforms.uWindSpeed,
-        this.uWaveHeight,
-      );
-      const swellY = swell.x.mul(insideDomain);
+      const clockV = coastalClock(xz, coast, uniforms.uTime);
+      const swell = coastalWaveSurface(xz, depthV, coast, clockV, uniforms.uWindSpeed, this.uWaveHeight);
+      // The roller is a heap of foam riding on the front of the wave: lumpy, thicker in some stretches.
+      // Follows the smooth crest, not the foam's edge: that edge is narrower than a triangle and would spike.
+      const lumps = valueNoise2D(xz.mul(0.16).add(floor(clockV).mul(3.7)));
+      const heap = swell.w.mul(lumps).mul(0.55).mul(smoothstep(0.3, 1.2, depthV));
+      const swellY = swell.x.add(heap).mul(insideDomain);
 
       const safeY = clamp(finalDisp.y, -0.8, 0.9).add(swellY);
       return vec4(basePos.x.add(finalDisp.x), basePos.y.add(safeY), basePos.z.add(finalDisp.z), safeY);
@@ -397,10 +395,7 @@ export class HorizonWater {
       uniforms.uWindSpeed,
       this.uWaveHeight,
     );
-    const ragged = vec2(
-      valueNoise2D(positionWorld.xz.mul(0.075).add(floor(swellClock).mul(3.7))),
-      valueNoise2D(positionWorld.xz.mul(0.31)).mul(0.6).add(valueNoise2D(positionWorld.xz.mul(1.1)).mul(0.4)),
-    );
+    const ragged = breakerNoise(positionWorld.xz, swellClock, valueNoise2D);
     const swellFoam = coastalWaveFoam(
       positionWorld.xz,
       terrainDepthApprox,
@@ -430,13 +425,13 @@ export class HorizonWater {
         variance.addAssign(max(g.w.sub(g.x.mul(g.x)).sub(g.y.mul(g.y)), 0.0).mul(weight).mul(weight));
         if (folds) fold.addAssign(g.z.sub(1.0).mul(weight));
       };
-      const longW = mix(float(0.25), float(1.0), shelterF);
+      const longW = mix(float(0.45), float(1.0), shelterF);
       // Gusts: patches of wind-roughened water next to smoother slicks, tens to hundreds of metres wide.
       const drift = vec2(uniforms.uTime.mul(-0.016), uniforms.uTime.mul(-0.009));
       const gust = valueNoise2D(wPos.xz.mul(0.0085).add(drift))
         .mul(0.65)
         .add(valueNoise2D(vec2(wPos.x.add(wPos.z).mul(0.021), wPos.z.sub(wPos.x).mul(0.034)).add(drift)).mul(0.35));
-      const chopW = mix(float(0.55), float(1.0), shelterF).mul(mix(float(0.55), float(1.3), smoothstep(0.2, 0.8, gust)));
+      const chopW = mix(float(0.78), float(1.0), shelterF).mul(mix(float(0.55), float(1.3), smoothstep(0.2, 0.8, gust)));
       add(0, 0.0, 1.0, longW.mul(0.78), true);
       add(0, 0.9, 0.61, longW.mul(0.5), false);
       add(1, 0.0, 1.0, chopW.mul(0.8), true);
@@ -444,6 +439,10 @@ export class HorizonWater {
       // Capillary ripples: the finest spectrum again, 2.7x and 6.1x smaller (down to ~1 cm).
       add(2, 0.65, 2.7, chopW.mul(0.6), false);
       add(2, -1.12, 6.1, chopW.mul(0.42), false);
+      // From high up only the broad sheen survives: hand part of the remaining slope over to roughness.
+      const far = smoothstep(250.0, 1100.0, length(wPos.sub(cameraPosition))).mul(0.7);
+      variance.addAssign(dot(slope, slope).mul(far));
+      slope.mulAssign(float(1.0).sub(far));
       return vec4(slope.add(swellSlope), variance, fold);
     });
     const slopes = slopeSample(positionWorld, swellSurface.yz.mul(insideDomainMask), shelter).toVar();
@@ -453,7 +452,12 @@ export class HorizonWater {
     );
     const slopeVariance = slopes.z;
     const surfaceFold = slopes.w; // < 1 where crests pinch together, > 1 in stretched troughs
-    const waterNormal = normalize(vec3(slopeXZ.x.negate(), float(1.0), slopeXZ.y.negate()));
+    // A facet turned away from the camera can't be what we see: bend it back to grazing (no black specks on crests).
+    const viewDirW = normalize(positionWorld.sub(cameraPosition));
+    const rawNormal = normalize(vec3(slopeXZ.x.negate(), float(1.0), slopeXZ.y.negate()));
+    const waterNormal = normalize(
+      rawNormal.add(viewDirW.negate().mul(max(float(0.06).add(dot(rawNormal, viewDirW)), 0.0))),
+    );
     // Reflections bend with the longer waves only; the ripples below a pixel or two blur the image instead.
     const longSlope = texture(this.spectralFFT.gradTextures[0], positionWorld.xz.mul(invL0))
       .xy.mul(0.78)
@@ -552,7 +556,7 @@ export class HorizonWater {
           .mul(insideDomainMask);
 
         // (3) Whitecaps where the spectrum itself folds over.
-        const caps = smoothstep(0.24, -0.12, fold).mul(smoothstep(4.0, 9.0, terrainDepthApprox)).mul(0.6);
+        const caps = smoothstep(0.32, -0.06, fold).mul(smoothstep(4.0, 9.0, terrainDepthApprox)).mul(0.6);
 
         // (4) Optional wind streaks (off by default).
         const langmuir = float(0.0).toVar();
@@ -574,7 +578,9 @@ export class HorizonWater {
           smoothstep(0.0, 0.1, coverage),
         );
         const dryCut = smoothstep(0.72, 0.14, terrainHApprox);
-        const opacity = mix(float(0.5), float(0.97), fresh);
+        // Single bubbles, a few cm wide, only resolved close up (mipmaps average them out farther away).
+        const fizz = texture(this.foamTex, uvF2.mul(4.3)).w;
+        const opacity = mix(float(0.5), float(0.97), fresh).mul(mix(float(0.62), float(1.18), fizz));
         // Foam is a heap of bubbles, not paint: lit on the side facing the sun, darker behind, and the foot of the
         // roller sits in its own shadow.
         const toSun = uniforms.uSunDir.xz.mul(0.28);
@@ -621,11 +627,14 @@ export class HorizonWater {
     // picture when the wave leans to the viewer, sideways when it leans sideways. Vertical smear wins at low
     // angles, which is what stretches reflections of cliffs into streaks.
     const reflDistort = mix(float(0.34), float(0.2), smoothstep(10.0, 260.0, camDistFrag));
-    const perturbedReflUV = clamp(
+    const tiltedReflUV = clamp(
       screenUV.flipX().add(vec2(reflTilt.x.negate().mul(reflDistort.mul(0.55)), reflTilt.z.mul(reflDistort))),
-      vec2(0.003, 0.003),
-      vec2(0.997, 0.997),
+      vec2(-0.9, -0.9),
+      vec2(1.9, 1.9),
     );
+    // Rays leaving the mirrored picture fold back into it: more of the same cliff, not a patch of open sky.
+    const foldUV = (uv: Node<'vec2'>): Node<'vec2'> => vec2(1.0, 1.0).sub(vec2(1.0, 1.0).sub(uv.abs()).abs());
+    const perturbedReflUV = foldUV(tiltedReflUV);
     planarReflection.uvNode = perturbedReflUV;
     planarReflection.levelNode = clamp(sqrt(slopeVariance.add(0.002)).mul(9.0), 0.5, 2.2);
 
@@ -663,13 +672,17 @@ export class HorizonWater {
       smoothstep(10.0, 0.8, terrainDepthApprox.add(banks.mul(4.0))).mul(insideDomainMask),
     );
     const turbid = clamp(silt.mul(0.6).add(foam3.z.mul(0.75)), 0.0, 0.9);
-    const bodyAlbedo = mix(mix(clearBody, siltBody, silt), milkBody, foam3.z.mul(0.6)).mul(
+    // Light spreads under the surface: water in a cliff's shade still receives some from the sunlit sea around it.
+    // Raised crests are seen through less water and more bubbles, troughs look darker.
+    const spread = mix(float(2.6), float(1.0), smoothstep(0.0, 0.7, seaSunVis)).mul(
+      clamp(float(1.0).sub(surfaceFold), -0.5, 0.8).mul(0.7).add(1.0),
+    );
+    const bodyAlbedo = mix(mix(clearBody, siltBody, silt), milkBody, foam3.z.mul(0.6)).mul(spread).mul(
       vec3(1.0, 1.0, 1.0).sub(beerTrans.mul(seabedVisible).mul(float(1.0).sub(turbid))),
     );
 
     // Mean Fresnel of a rough sea (Bruneton 2010): facets facing the viewer lower it near the horizon. This is
     // what a hand-made cap was imitating, but it depends on the actual waves.
-    const viewDirW = normalize(positionWorld.sub(cameraPosition));
     const nDotV = clamp(dot(waterNormal, viewDirW.negate()), 0.0, 1.0);
     const sigma = sqrt(slopeVariance.add(0.002));
     const fresnel = float(0.02).add(
@@ -694,15 +707,16 @@ export class HorizonWater {
           .computeSkyRadiance(safeReflDir, false, false)
           .mul(mix(float(0.12), float(1.0), seaSkyVis));
 
-        const uvEdgeDist = min(
-          min(perturbedReflUV.x, float(1.0).sub(perturbedReflUV.x)),
-          min(perturbedReflUV.y, float(1.0).sub(perturbedReflUV.y)),
-        );
-        const planarValid = smoothstep(0.004, 0.05, uvEdgeDist)
-          .mul(smoothstep(2600.0, 700.0, camDistFrag))
-          .mul(this.uPlanarReflEnabled);
+        const planarValid = smoothstep(2600.0, 700.0, camDistFrag).mul(this.uPlanarReflEnabled);
         // Cap the reflected sun disc: the lit specular already draws the glitter, and it knows about shadows.
-        const planarCapped = min(planarReflection.xyz, vec3(3.5));
+        // Waves too small to see smear the image, mostly up and down: three taps along that smear.
+        const smear = vec2(0.0, clamp(sigma.mul(0.42), 0.015, 0.11));
+        const tap = (uv: Node<'vec2'>) =>
+          min((planarReflection.sample(foldUV(uv)) as unknown as Node<'vec4'>).xyz, vec3(3.5));
+        const planarCapped = min(planarReflection.xyz, vec3(3.5))
+          .mul(0.42)
+          .add(tap(tiltedReflUV.add(smear)).mul(0.29))
+          .add(tap(tiltedReflUV.sub(smear)).mul(0.29));
         const mirrored = mix(skyRefl, planarCapped, planarValid);
 
         // Backlit crests glow green: sunlight entering the back of a thin wave and leaving towards the viewer.
@@ -737,10 +751,11 @@ export class HorizonWater {
     // material would add scene.environment on top and mirror the sky twice (envMapIntensity doesn't affect it).
     material.envNode = vec3(0.0);
     // Lit by the scene lights like any surface, so the water body follows sun, clouds, shadows and night.
-    material.colorNode = mix(bodyAlbedo.mul(float(1.0).sub(fresnel)), vec3(0.86, 0.885, 0.885).mul(foam3.y), foamMask);
+    material.colorNode = mix(bodyAlbedo.mul(float(1.0).sub(fresnel)), vec3(0.9, 0.88, 0.84).mul(foam3.y), foamMask);
     material.roughnessNode = waterRoughness;
     material.normalNode = transformNormalToView(waterNormal);
-    material.aoNode = seaSkyVis;
+    // Water in shade still glows a little: light enters farther out and scatters sideways below the surface.
+    material.aoNode = mix(float(0.4), float(1.0), sqrt(clamp(seaSkyVis, 0.0, 1.0)));
     material.emissiveNode = waterEmissiveFn(positionWorld, viewDirW, waterNormal, vWaveCrest, foamMask);
     material.opacityNode = waterOpacityFn(effectiveOpticalDepth, foamMask);
     const waterCloudShadowFn = Fn(([shadow]: [Node<'vec3'>]) => shadow.mul(cloudShadowWater));
