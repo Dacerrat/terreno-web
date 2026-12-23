@@ -56,6 +56,7 @@ Scripts de apoyo (Windows, usan Microsoft Edge en modo headless con WebGPU):
 
 - `node scripts/capture-benchmark.mjs <nombre> [puerto] [vista]`: captura un render fijo en `renders/` y mide los FPS. Con la variable `BENCH_QUERY` se añaden parámetros, por ejemplo `BENCH_QUERY="t=2.4&hora=19"` (`t` congela el tiempo de la animación en ese segundo; por defecto 4.2).
 - Perfilado: con `BENCH_QUERY="profile=1"` la captura mide además el coste real de un fotograma (renderizando seguidos, sin el límite de la pantalla). `PROFILE_FILE=scripts/profile-parts.js` apaga cada parte de la escena por turnos (agua, terreno, rocas, sombras, postproceso…) y dice cuántos ms cuesta cada una, y `PROFILE_CPU=1` lista las funciones que más tiempo de CPU gastan por fotograma.
+- `node scripts/gpu-bench.mjs [puerto] [vistas] [resolución]`: benchmark de GPU, por ejemplo `node scripts/gpu-bench.mjs 5173 diablo,beach 2560x1440`. Mide los ms reales de cada pasada (timestamps de WebGPU), los triángulos por material y los FPS sin límite de pantalla. `BENCH_FILE=scripts/gpu-bench-parts.js` mide cuánto cuesta cada sistema, y `BENCH_ONLY="S:terreno,agua"` elige cuáles.
 - `node scripts/record-demo.mjs [puerto] [carpeta]`: graba la demo animada (necesita `ffmpeg`).
 
 ### Estructura
