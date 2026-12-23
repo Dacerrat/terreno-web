@@ -1,4 +1,4 @@
-import { BufferAttribute, BufferGeometry, type Camera, Color, type DirectionalLight, Mesh, Vector2 } from 'three';
+import { BufferAttribute, BufferGeometry, type Camera, Color, type DirectionalLight, type Light, Mesh, Vector2 } from 'three';
 import {
   abs,
   cameraFar,
@@ -15,6 +15,7 @@ import {
   fract,
   If,
   length,
+  lights,
   linearDepth,
   max,
   min,
@@ -177,14 +178,14 @@ export class HorizonWater {
   private readonly planarReflection: ReturnType<typeof reflector>;
 
   constructor(skyShader: SkyShaderNodes, uniforms: AtmosphereUniforms, terrainGPU: TerrainGPU) {
-    const geometry = createNestedOceanGeometry(320);
+    const geometry = createNestedOceanGeometry(400);
     this.spectralFFT = new SpectralOceanFFT();
     this.foamTex = createCellularFoamTexture(512);
 
     const planarReflection = reflector({
       resolutionScale: 0.35,
       bounces: false,
-      generateMipmaps: false,
+      generateMipmaps: true,
     });
     planarReflection.target.rotateX(-Math.PI / 2);
     this.planarReflection = planarReflection;
@@ -223,7 +224,7 @@ export class HorizonWater {
       const d0 = texture(this.spectralFFT.dispTextures[0], xz.mul(invL0)).level(float(0.0));
       const d1 = texture(this.spectralFFT.dispTextures[1], xz.mul(invL1)).level(float(0.0));
       const d2 = texture(this.spectralFFT.dispTextures[2], xz.mul(invL2)).level(float(0.0));
-      const fftDisp = d0.xyz.mul(0.56).add(d1.xyz.mul(0.32)).add(d2.xyz.mul(0.14)).mul(ampScale);
+      const fftDisp = d0.xyz.mul(0.7).add(d1.xyz.mul(0.32)).add(d2.xyz.mul(0.14)).mul(ampScale);
 
       // (B) Paso 1 fallback: 4 crossed directional Gerstner swells
       const gDispX = float(0.0).toVar();
@@ -323,22 +324,31 @@ export class HorizonWater {
     });
 
     // Compute outward shore normal + shoreline steepness ONCE in vertex shader (~32k verts -> 60x faster!)
-    // Returns vec3(shoreOutX, shoreOutZ, steepRockShore01)
+    // Returns vec4(shoreOutX, shoreOutZ, steepRockShore01, how close rock above water is 0-1)
     const evaluateVertexShoreField = Fn(([basePos]: [Node<'vec3'>]) => {
       const xz = basePos.xz;
       const edgeDist = max(abs(xz.x), abs(xz.y));
       const insideDomain = smoothstep(TERRAIN_HALF_WORLD - 4.0, TERRAIN_HALF_WORLD - 42.0, edgeDist);
-      const outVal = vec3(0.0, 1.0, 0.0).toVar();
+      const outVal = vec4(0.0, 1.0, 0.0, 0.0).toVar();
       If(insideDomain.greaterThan(0.001), () => {
         const hC = terrainGPU.sampleHeightAtWorldXZ(xz);
-        If(hC.greaterThan(-6.0), () => {
-          const hX = terrainGPU.sampleHeightAtWorldXZ(xz.add(vec2(2.6, 0.0))).sub(hC);
-          const hZ = terrainGPU.sampleHeightAtWorldXZ(xz.add(vec2(0.0, 2.6))).sub(hC);
-          const gLen = sqrt(hX.mul(hX).add(hZ.mul(hZ)));
+        If(hC.greaterThan(-11.0), () => {
+          const hX = terrainGPU.sampleHeightAtWorldXZ(xz.add(vec2(2.6, 0.0)));
+          const hZ = terrainGPU.sampleHeightAtWorldXZ(xz.add(vec2(0.0, 2.6)));
+          const hX2 = terrainGPU.sampleHeightAtWorldXZ(xz.add(vec2(-2.6, 0.0)));
+          const hZ2 = terrainGPU.sampleHeightAtWorldXZ(xz.add(vec2(0.0, -2.6)));
+          const gX = hX.sub(hX2).mul(0.5);
+          const gZ = hZ.sub(hZ2).mul(0.5);
+          const gLen = sqrt(gX.mul(gX).add(gZ.mul(gZ)));
           const safeLen = max(gLen, 0.001);
           // Slope across 2.6 m: gentle sandy beach < 0.45; steep rocky cliff/skerry > 0.75
           const steepRock = smoothstep(0.42, 0.95, gLen.div(2.6));
-          outVal.assign(vec3(hX.negate().div(safeLen), hZ.negate().div(safeLen), steepRock));
+          // Steepest neighbour counts too: next to a sheer wall the seabed itself can be flat.
+          const top = max(max(hX, hX2), max(hZ, hZ2));
+          const wall = smoothstep(0.42, 0.95, top.sub(hC).div(2.6));
+          outVal.assign(
+            vec4(gX.negate().div(safeLen), gZ.negate().div(safeLen), max(steepRock, wall), wall.mul(smoothstep(-0.8, 0.8, top))),
+          );
         });
       });
       return outVal;
@@ -387,6 +397,10 @@ export class HorizonWater {
       uniforms.uWindSpeed,
       this.uWaveHeight,
     );
+    const ragged = vec2(
+      valueNoise2D(positionWorld.xz.mul(0.075).add(floor(swellClock).mul(3.7))),
+      valueNoise2D(positionWorld.xz.mul(0.31)).mul(0.6).add(valueNoise2D(positionWorld.xz.mul(1.1)).mul(0.4)),
+    );
     const swellFoam = coastalWaveFoam(
       positionWorld.xz,
       terrainDepthApprox,
@@ -394,6 +408,7 @@ export class HorizonWater {
       swellClock,
       uniforms.uWindSpeed,
       this.uWaveHeight,
+      ragged,
     );
     const shelter = mix(float(1.0), coastField.y, insideDomainMask);
 
@@ -422,7 +437,7 @@ export class HorizonWater {
         .mul(0.65)
         .add(valueNoise2D(vec2(wPos.x.add(wPos.z).mul(0.021), wPos.z.sub(wPos.x).mul(0.034)).add(drift)).mul(0.35));
       const chopW = mix(float(0.55), float(1.0), shelterF).mul(mix(float(0.55), float(1.3), smoothstep(0.2, 0.8, gust)));
-      add(0, 0.0, 1.0, longW.mul(0.62), true);
+      add(0, 0.0, 1.0, longW.mul(0.78), true);
       add(0, 0.9, 0.61, longW.mul(0.5), false);
       add(1, 0.0, 1.0, chopW.mul(0.8), true);
       add(2, 0.0, 1.0, chopW.mul(0.75), true);
@@ -439,6 +454,18 @@ export class HorizonWater {
     const slopeVariance = slopes.z;
     const surfaceFold = slopes.w; // < 1 where crests pinch together, > 1 in stretched troughs
     const waterNormal = normalize(vec3(slopeXZ.x.negate(), float(1.0), slopeXZ.y.negate()));
+    // Reflections bend with the longer waves only; the ripples below a pixel or two blur the image instead.
+    const longSlope = texture(this.spectralFFT.gradTextures[0], positionWorld.xz.mul(invL0))
+      .xy.mul(0.78)
+      .add(texture(this.spectralFFT.gradTextures[1], positionWorld.xz.mul(invL1)).xy.mul(0.7))
+      .add(texture(this.spectralFFT.gradTextures[2], positionWorld.xz.mul(invL2)).bias(float(1.0)).xy.mul(0.4));
+    const reflSlope = this.uUseFFT
+      .greaterThan(0.5)
+      .select(
+        mix(longSlope.mul(mix(float(0.4), float(1.0), shelter)).add(swellSurface.yz.mul(insideDomainMask)), slopeXZ, 0.5),
+        slopeXZ,
+      );
+    const reflTilt = cameraViewMatrix.mul(vec4(reflSlope.x.negate(), 0.0, reflSlope.y.negate(), 0.0));
     // Same normal seen from the camera: +x tilts right on screen, +z towards the viewer.
     const tiltView = cameraViewMatrix.mul(vec4(waterNormal.x, 0.0, waterNormal.z, 0.0));
 
@@ -466,10 +493,11 @@ export class HorizonWater {
     const rayThicknessM = hitAboveWater.select(terrainDepthApprox, rawThicknessM);
     const refractedSceneColor = viewportSharedTexture(safeRefrUV).xyz;
 
-    // Clamp effective optical depth strictly inside domain
+    // Clamp effective optical depth strictly inside domain. A raised crest is that much more water to look through.
+    const localDepth = terrainDepthApprox.add(clamp(vWaveCrest, 0.0, 2.5).mul(smoothstep(0.1, 0.8, terrainDepthApprox)));
     const effectiveOpticalDepth = mix(
       float(24.0),
-      min(rayThicknessM, terrainDepthApprox.mul(1.75).add(0.12)),
+      min(rayThicknessM, localDepth.mul(1.75).add(0.12)),
       insideDomainMask,
     );
 
@@ -498,6 +526,8 @@ export class HorizonWater {
         const froth = smoothstep(0.05, 0.47, f1.y.mul(0.55).add(f2.y.mul(0.45)));
         const bubbles = smoothstep(0.0, 0.5, f1.z.mul(0.5).add(f2.z.mul(0.5)));
 
+        const web = smoothstep(0.12, 0.88, f1.w.mul(0.62).add(f2.w.mul(0.38)));
+
         const patchy = valueNoise2D(wPos.xz.mul(0.055).add(vec2(t.mul(0.03), t.mul(-0.02))));
 
         // (1) Breakers and the foam they leave behind.
@@ -513,14 +543,16 @@ export class HorizonWater {
         const exposure = shelter.mul(mix(float(0.35), float(1.0), facing));
         const surge = exp(breaker.y.mul(-0.55));
         const reach = mix(float(0.5), float(2.6), surge.mul(exposure)).mul(mix(float(0.6), float(1.25), patchy));
-        const wall = smoothstep(reach, reach.mul(0.15), optDepth)
-          .mul(steepShoreRock)
+        const wall = max(
+          smoothstep(reach, reach.mul(0.15), optDepth).mul(steepShoreRock),
+          smoothstep(mix(float(0.95), float(0.25), surge.mul(exposure).mul(patchy.add(0.4))), 1.0, vShoreField.w).mul(0.85),
+        )
           .mul(mix(float(0.2), float(0.95), surge))
           .mul(mix(float(0.25), float(1.0), exposure))
           .mul(insideDomainMask);
 
         // (3) Whitecaps where the spectrum itself folds over.
-        const caps = smoothstep(0.42, 0.05, fold).mul(smoothstep(4.0, 9.0, terrainDepthApprox)).mul(0.45);
+        const caps = smoothstep(0.24, -0.12, fold).mul(smoothstep(4.0, 9.0, terrainDepthApprox)).mul(0.6);
 
         // (4) Optional wind streaks (off by default).
         const langmuir = float(0.0).toVar();
@@ -535,15 +567,33 @@ export class HorizonWater {
         const coverage = clamp(max(max(surf, wall), max(caps, langmuir)).mul(this.uFoamIntensity), 0.0, 0.93);
         // Fresh foam is froth, old foam is lace.
         const fresh = smoothstep(0.45, 0.9, coverage);
-        const pattern = mix(lace, froth.mul(0.65).add(bubbles.mul(0.35)), fresh);
+        const pattern = mix(web.mul(0.8).add(lace.mul(0.2)), froth.mul(0.5).add(bubbles.mul(0.3)).add(web.mul(0.2)), fresh);
         const edge = float(1.0).sub(coverage);
-        const mask = smoothstep(edge, edge.add(0.22), pattern).mul(smoothstep(0.0, 0.08, coverage));
+        // Old foam thins out: softer edges, more water showing through, not white confetti.
+        const mask = smoothstep(edge.sub(0.06), edge.add(mix(float(0.42), float(0.24), fresh)), pattern).mul(
+          smoothstep(0.0, 0.1, coverage),
+        );
         const dryCut = smoothstep(0.72, 0.14, terrainHApprox);
-        return clamp(mask.mul(mix(float(0.62), float(0.96), fresh)).mul(dryCut), 0.0, 0.96);
+        const opacity = mix(float(0.5), float(0.97), fresh);
+        // Foam is a heap of bubbles, not paint: lit on the side facing the sun, darker behind, and the foot of the
+        // roller sits in its own shadow.
+        const toSun = uniforms.uSunDir.xz.mul(0.28);
+        const uvS = uvF2.add(vec2(toSun.x.mul(0.21).sub(toSun.y.mul(0.15)), toSun.x.mul(0.15).add(toSun.y.mul(0.21))));
+        const relief = clamp(f2.y.sub(texture(this.foamTex, uvS).y).mul(1.3).add(1.0), 0.6, 1.25);
+        const foot = mix(float(1.0), smoothstep(-0.15, 0.55, breaker.y).mul(0.45).add(0.55), smoothstep(0.1, 0.4, surf));
+        const shade = clamp(
+          mix(float(0.66), float(1.0), froth.mul(0.55).add(bubbles.mul(0.45))).mul(relief).mul(foot),
+          0.3,
+          1.08,
+        );
+        // Air stirred into the water under and around the foam: a pale, milky glow.
+        const aerated = smoothstep(0.02, 0.75, max(surf, wall)).mul(0.8);
+        return vec3(clamp(mask.mul(opacity).mul(dryCut), 0.0, 0.97), shade, aerated.mul(dryCut));
       },
     );
 
-    const foamMask = computeFoam(positionWorld, effectiveOpticalDepth, surfaceFold, swellFoam, shoreOutDir).toVar();
+    const foam3 = computeFoam(positionWorld, effectiveOpticalDepth, surfaceFold, swellFoam, shoreOutDir).toVar();
+    const foamMask = foam3.x;
 
     // Cloud Shadows gliding over the ocean (1 cheap 2D lookup shared with terrain!)
     const cloudShadowWater = skyShader.computeCloudShadow(positionWorld);
@@ -559,12 +609,12 @@ export class HorizonWater {
     // web on the seabed moves with the waves above it. Mipmaps make it fade out with distance.
     const focus = clamp(float(1.0).sub(surfaceFold), -0.6, 1.4);
     const causticsMask = min(exp(focus.mul(5.0)), 5.0)
-      .sub(1.0)
+      .sub(1.35) // about its mean: lenses move light around, they don't add any
       .mul(smoothstep(0.05, 0.5, effectiveOpticalDepth))
       .mul(smoothstep(6.0, 1.0, effectiveOpticalDepth))
       .mul(smoothstep(0.04, 0.36, uniforms.uSunDir.y))
       .mul(seaSunLight)
-      .mul(0.38);
+      .mul(0.3);
 
     // --- 6. PLANAR REFLECTOR UV PERTURBATION ---
     // A tilt of the surface turns the reflected ray by twice that angle. In the mirrored image that means up the
@@ -572,29 +622,49 @@ export class HorizonWater {
     // angles, which is what stretches reflections of cliffs into streaks.
     const reflDistort = mix(float(0.34), float(0.2), smoothstep(10.0, 260.0, camDistFrag));
     const perturbedReflUV = clamp(
-      screenUV.flipX().add(vec2(tiltView.x.negate().mul(reflDistort.mul(0.55)), tiltView.z.mul(reflDistort))),
+      screenUV.flipX().add(vec2(reflTilt.x.negate().mul(reflDistort.mul(0.55)), reflTilt.z.mul(reflDistort))),
       vec2(0.003, 0.003),
       vec2(0.997, 0.997),
     );
     planarReflection.uvNode = perturbedReflUV;
+    planarReflection.levelNode = clamp(sqrt(slopeVariance.add(0.002)).mul(9.0), 0.5, 2.2);
 
     // --- 7. WATER BODY. What isn't reflected enters the water: some is absorbed (red first), some scattered back
     // green-blue, and in the shallows some returns from the seabed.
-    const absorb = vec3(0.45, 0.14, 0.15); // 1/m, clear coastal Atlantic
+    const absorb = vec3(0.5, 0.2, 0.25); // 1/m, coastal Atlantic: plankton takes some blue
     // Light crosses the water twice: down from the sun, then along the view ray.
     const pathM = effectiveOpticalDepth.add(min(terrainDepthApprox, 24.0).mul(0.75));
     const beerTrans = exp(pathM.negate().mul(absorb));
-    const seabedVisible = smoothstep(6.5, 3.2, terrainDepthApprox).mul(insideDomainMask);
+    // Banks and channels: the edge between shallow and deep water is patchy, never a clean contour.
+    const banks = valueNoise2D(positionWorld.xz.mul(0.021).add(7.3))
+      .mul(0.65)
+      .add(valueNoise2D(positionWorld.xz.mul(0.064)).mul(0.35))
+      .sub(0.5);
+    const seabedVisible = smoothstep(9.0, 2.4, terrainDepthApprox.add(banks.mul(5.0))).mul(insideDomainMask);
     const refractedUnderWater = refractedSceneColor
       .mul(float(1.0).add(causticsMask))
       .mul(beerTrans)
       .mul(seabedVisible);
 
     // Reflectance of the water body itself: petrol blue offshore, greener over shallow sand.
-    const deepBody = vec3(0.0035, 0.02, 0.031);
-    const coastBody = vec3(0.009, 0.044, 0.041);
-    const bodyAlbedo = mix(deepBody, coastBody, smoothstep(8.0, 0.6, terrainDepthApprox).mul(insideDomainMask)).mul(
-      vec3(1.0, 1.0, 1.0).sub(beerTrans.mul(seabedVisible)),
+    const deepBody = vec3(0.007, 0.03, 0.04);
+    const coastBody = vec3(0.018, 0.043, 0.04);
+    // Surf keeps sand in suspension: beige-green water where waves break.
+    const siltBody = vec3(0.07, 0.078, 0.056);
+    const milkBody = vec3(0.17, 0.23, 0.22);
+    const silt = smoothstep(2.6, 0.5, terrainDepthApprox.add(banks.mul(1.6)))
+      .mul(float(1.0).sub(steepShoreRock))
+      .mul(coastField.y)
+      .mul(insideDomainMask)
+      .mul(0.7);
+    const clearBody = mix(
+      deepBody,
+      coastBody,
+      smoothstep(10.0, 0.8, terrainDepthApprox.add(banks.mul(4.0))).mul(insideDomainMask),
+    );
+    const turbid = clamp(silt.mul(0.6).add(foam3.z.mul(0.75)), 0.0, 0.9);
+    const bodyAlbedo = mix(mix(clearBody, siltBody, silt), milkBody, foam3.z.mul(0.6)).mul(
+      vec3(1.0, 1.0, 1.0).sub(beerTrans.mul(seabedVisible).mul(float(1.0).sub(turbid))),
     );
 
     // Mean Fresnel of a rough sea (Bruneton 2010): facets facing the viewer lower it near the horizon. This is
@@ -647,7 +717,7 @@ export class HorizonWater {
           .mul(against.mul(0.9).add(0.1))
           .mul(seaSunLight);
 
-        const under = refractedUnderWater.add(sss);
+        const under = refractedUnderWater.mul(float(1.0).sub(turbid)).add(sss);
         return mix(under, mirrored, fresnel).mul(float(1.0).sub(foam));
       },
     );
@@ -663,11 +733,11 @@ export class HorizonWater {
       return clamp(max(softShoreFade, foam.mul(0.95)).mul(maskedPuddleCut), 0.0, 1.0);
     });
 
-    // CRITICAL: Disable built-in PBR envMap IBL on water so it NEVER double-reflects the bright sky
-    // on top of waterEmissiveFn's planar+sky reflection (eliminates washed-out white/silver horizon!)
-    material.envMapIntensity = 0.0;
+    // The emissive term already holds the planar + sky reflection. Without an explicit empty environment the
+    // material would add scene.environment on top and mirror the sky twice (envMapIntensity doesn't affect it).
+    material.envNode = vec3(0.0);
     // Lit by the scene lights like any surface, so the water body follows sun, clouds, shadows and night.
-    material.colorNode = mix(bodyAlbedo.mul(float(1.0).sub(fresnel)), vec3(0.86, 0.89, 0.9), foamMask);
+    material.colorNode = mix(bodyAlbedo.mul(float(1.0).sub(fresnel)), vec3(0.86, 0.885, 0.885).mul(foam3.y), foamMask);
     material.roughnessNode = waterRoughness;
     material.normalNode = transformNormalToView(waterNormal);
     material.aoNode = seaSkyVis;
@@ -689,6 +759,14 @@ export class HorizonWater {
   /** Objects on this camera layer are left out of the water's planar reflection (small rocks, etc.). */
   public excludeLayerFromReflection(camera: Camera, layer: number): void {
     this.planarReflection.reflector.getVirtualCamera(camera).layers.disable(layer);
+  }
+
+  /**
+   * Lights the water with these lights only. The shadowless fill light that opens up cliff shadows must stay out:
+   * on a glossy surface it glints like a second, blue sun.
+   */
+  public setLights(sceneLights: Light[]): void {
+    (this.mesh.material as MeshStandardNodeMaterial).lightsNode = lights(sceneLights);
   }
 
   public update(

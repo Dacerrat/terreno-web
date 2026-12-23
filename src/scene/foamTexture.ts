@@ -63,6 +63,44 @@ function smoothstep(e0: number, e1: number, x: number): number {
   return t * t * (3.0 - 2.0 * t);
 }
 
+/** Tileable web of bubble-cell walls: distance to the border between the two closest cell centres. */
+function cellWalls(u: number, v: number, period: number, seed: number): number {
+  const gx = u * period;
+  const gy = v * period;
+  const ix = Math.floor(gx);
+  const iy = Math.floor(gy);
+  let d1 = 9;
+  let d2 = 9;
+  for (let j = iy - 1; j <= iy + 1; j++) {
+    for (let i = ix - 1; i <= ix + 1; i++) {
+      const dx = i + hashPeriodic(i, j, period, seed) - gx;
+      const dy = j + hashPeriodic(i, j, period, seed + 7) - gy;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d < d1) {
+        d2 = d1;
+        d1 = d;
+      } else if (d < d2) d2 = d;
+    }
+  }
+  return d2 - d1;
+}
+
+/** Replaces each value by its rank (0-1), so the top X% of the pattern covers exactly X% of the surface. */
+function toRanks(values: Float32Array): Float32Array {
+  // Bucket ranks are plenty for 8 bits and far faster than sorting.
+  const bins = new Uint32Array(4097);
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const v of values) {
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  const bin = (v: number) => Math.min(4095, Math.floor(((v - lo) / (hi - lo)) * 4096));
+  for (const v of values) bins[bin(v) + 1]++;
+  for (let i = 1; i < bins.length; i++) bins[i] += bins[i - 1];
+  return values.map((v) => bins[bin(v)] / values.length);
+}
+
 /**
  * Generates a tileable 512x512 organic broken sea-foam texture once on startup (~25 ms):
  * - ZERO geometric Voronoi polygons or artificial spiral swirls!
@@ -71,10 +109,12 @@ function smoothstep(e0: number, e1: number, x: number): number {
  *   - R: shredded irregular lacy foam wisps (receding swash & surf edges)
  *   - G: turbulent dense broken seafoam patches (breaking wave lips & windward surf)
  *   - B: fine granular micro-bubble spray
+ *   - A: net of old foam (warped bubble-cell walls at two scales), stored as ranks
  */
 export function createCellularFoamTexture(size = 512): DataTexture {
   const data = new Uint8Array(size * size * 4);
   const inv = 1.0 / size;
+  const web = new Float32Array(size * size);
 
   for (let y = 0; y < size; y++) {
     const v = y * inv;
@@ -126,9 +166,15 @@ export function createCellularFoamTexture(size = 512): DataTexture {
       data[idx] = Math.round(lace * 255);
       data[idx + 1] = Math.round(froth * 255);
       data[idx + 2] = Math.round(bubbles * 255);
-      data[idx + 3] = 255;
+      const holes = periodicFbm(wu + 0.63, wv + 0.29, 6, 3, 1201);
+      const big = Math.min(1, cellWalls(u + w1x * 0.55, v + w1y * 0.55, 11, 1301) * 1.5);
+      const small = Math.min(1, cellWalls(u1 + w2x * 0.6, v1 + w2y * 0.6, 29, 1409) * 1.7);
+      web[y * size + x] = (1 - big) * 0.55 + (1 - small) * 0.3 + holes * 0.75 + bubbles * 0.12;
     }
   }
+
+  const ranks = toRanks(web);
+  for (let i = 0; i < ranks.length; i++) data[i * 4 + 3] = Math.round(ranks[i] * 255);
 
   const tex = new DataTexture(data, size, size, RGBAFormat, UnsignedByteType);
   tex.wrapS = RepeatWrapping;

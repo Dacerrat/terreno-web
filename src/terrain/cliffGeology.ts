@@ -780,7 +780,18 @@ export function applyIntertidalZone(
   const tongueReach = mix(float(0.88), float(1.58), tongueNoiseA.mul(0.7).add(tongueNoiseB.mul(0.3)));
   // Bigger waves run further up; sheltered coves only lap.
   const maxTongueY = swashClock
-    ? tongueReach.mul(waveSize(wPos.xz, floor(swashClock.x)).mul(0.5).add(0.5)).mul(mix(float(0.55), float(1.15), swashClock.y))
+    ? tongueReach
+        .mul(
+          // The previous wave's wet mark hands over to the new one while that one runs up, never in one frame.
+          mix(
+            waveSize(wPos.xz, floor(swashClock.x).sub(1.0)),
+            waveSize(wPos.xz, floor(swashClock.x)),
+            smoothstep(0.0, 0.3, fract(swashClock.x)),
+          )
+            .mul(0.5)
+            .add(0.5),
+        )
+        .mul(mix(float(0.55), float(1.15), swashClock.y))
     : tongueReach;
 
   // Smooth asymmetric swash cycle (~5.2 s): energetic surge up (0 -> 0.38), graceful glossy sheet retreat (0.38 -> 1.0)
@@ -821,7 +832,7 @@ export function applyIntertidalZone(
   // (a) Continuous frothy lacy veil spanning the ENTIRE water sheet from y = 0 up to swashReachY
   //     (stronger near the sea & while advancing; thins softly to delicate disappearing lace during retreat!)
   const seaEdgeWash = smoothstep(0.55, 0.0, sheetPos01).mul(0.62);
-  const sheetFrothBase = mix(float(0.14), float(0.46), advancingMask).add(seaEdgeWash.mul(mix(float(0.45), float(1.0), advancingMask)));
+  const sheetFrothBase = mix(float(0.24), float(0.55), advancingMask).add(seaEdgeWash.mul(mix(float(0.45), float(1.0), advancingMask)));
   const continuousSheetFoam = inSwashSheet
     .mul(sheetFrothBase)
     .mul(smoothstep(0.18, 0.78, laceTex.mul(0.65).add(frothTex.mul(0.35))));
@@ -829,11 +840,18 @@ export function applyIntertidalZone(
   // (b) Crisp advancing white foam lip right at the leading edge of the continuous sheet (never detached!)
   const leadingLipZone = smoothstep(0.66, 0.96, sheetPos01).mul(inSwashSheet);
   const advancingLipFoam = leadingLipZone
-    .mul(advancingMask)
+    .mul(mix(float(0.5), float(1.0), advancingMask))
     .mul(smoothstep(0.22, 0.72, frothTex.mul(0.7).add(laceTex.mul(0.3))))
     .mul(0.84);
 
-  const totalSwashFoam = clamp(max(continuousSheetFoam, advancingLipFoam), 0.0, 0.88);
+  // (c) The line of bubbles each wave leaves at its highest point.
+  const strandLine = smoothstep(0.1, 0.0, wPos.y.sub(maxTongueY.sub(0.05)).abs())
+    .mul(gentleBeachMask)
+    .mul(smoothstep(0.3, 0.42, cyclePhase))
+    .mul(smoothstep(1.0, 0.45, cyclePhase))
+    .mul(smoothstep(0.3, 0.7, frothTex.mul(0.6).add(laceTex.mul(0.4))))
+    .mul(0.6);
+  const totalSwashFoam = clamp(max(max(continuousSheetFoam, advancingLipFoam), strandLine), 0.0, 0.88);
 
   // Asymmetric mirror-wet drying memory:
   // - Inside active swash sheet: 100% glossy water film (roughness 0.055, clearcoat 1.0)
@@ -842,7 +860,10 @@ export function applyIntertidalZone(
   const inFreshWetZone = smoothstep(maxTongueY.add(0.16), maxTongueY.sub(0.06), wPos.y)
     .mul(seaConnected)
     .mul(gentleBeachMask);
-  const dryingProgress = smoothstep(0.36, 0.98, cyclePhase).mul(float(1.0).sub(inSwashSheet));
+  // Dries after the run-up and stays dry until the next one gets there (no jump when the phase wraps).
+  const dryingProgress = max(smoothstep(0.42, 0.98, cyclePhase), smoothstep(0.42, 0.3, cyclePhase)).mul(
+    float(1.0).sub(inSwashSheet),
+  );
   const freshWetStrength = max(inSwashSheet, inFreshWetZone.mul(mix(float(1.0), float(0.76), dryingProgress)));
 
   // Zone 2: Intermediate damp sand (maxTongueY .. ~1.75 m) with soft organic noise border (ZERO hard cutoff!)
@@ -955,7 +976,7 @@ export function applyIntertidalZone(
     .sub(freshWetStrength.mul(0.52))
     .sub(dampZoneMask.mul(0.28));
   // Subtle Atlantic shallow-water tint across the continuous thin swash water sheet
-  const swashWaterTint = mix(vec3(1.0, 1.0, 1.0), vec3(0.76, 0.89, 0.94), inSwashSheet.mul(0.36));
+  const swashWaterTint = mix(vec3(1.0, 1.0, 1.0), vec3(0.94, 0.95, 0.9), inSwashSheet);
 
   const lichenRock = mix(
     mix(baseAlbedo, baseAlbedo.mul(vec3(1.25, 1.24, 1.18)).add(0.035), greyLichen),

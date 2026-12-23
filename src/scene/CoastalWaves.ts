@@ -119,7 +119,7 @@ function waveShape(xz: Node<'vec2'>, depth: Node<'float'>, f: Node<'vec4'>, wind
   const shelter = f.y;
   // Green's law: energy flux is conserved, so height grows as the depth shrinks.
   const green = clamp(pow(float(9.0).div(max(depth, 0.3)), float(0.25)), 1.0, 1.7);
-  const offshore = float(0.4).add(wind.mul(0.85)).mul(waveHeight).mul(mix(float(0.05), float(1.0), pow(shelter, 0.5)));
+  const offshore = float(0.55).add(wind.mul(1.0)).mul(waveHeight).mul(mix(float(0.05), float(1.0), pow(shelter, 0.5)));
   const raw = offshore.mul(green).mul(smoothstep(15.0, 5.5, depth));
   // Relative height decides everything: past ~0.6 of the depth the wave can't hold itself up and breaks.
   const rel = raw.div(max(depth, 0.12));
@@ -149,23 +149,28 @@ export const coastalWaveSurface = Fn(
     const p = pow(base, e);
     const dpdx = e.mul(pow(base, e.sub(1.0))).mul(x.mul(Math.PI).sin()).mul(Math.PI * 0.5);
     const size = waveSize(xz, floor(clock));
-    const h = min(s.raw.mul(size), depth.mul(0.62));
+    const h = min(s.raw.mul(size), depth.mul(0.72));
     const dhdt = h.mul(dpdx).mul(dxdu).div(SWELL_PERIOD);
     return vec4(h.mul(p), dhdt.negate().mul(f.z), dhdt.negate().mul(f.w), p.mul(s.steep));
   },
 );
 
-/** vec2(foam coverage left by the breakers 0-1, age of that foam in seconds). */
+/**
+ * vec2(foam coverage left by the breakers 0-1, age of that foam in seconds).
+ * `ragged` (0-1 noise) makes the front advance in tongues and the roller thick here, thin or missing there.
+ */
 export const coastalWaveFoam = Fn(
-  ([xz, depth, f, clock, wind, waveHeight]: [
+  ([xz, depth, f, clock0, wind, waveHeight, ragged]: [
     Node<'vec2'>,
     Node<'float'>,
     Node<'vec4'>,
     Node<'float'>,
     Node<'float'>,
     Node<'float'>,
+    Node<'vec2'>,
   ]) => {
     const s = waveShape(xz, depth, f, wind, waveHeight);
+    const clock = clock0.add(ragged.y.sub(0.5).mul(0.06));
     const u = fract(clock);
     // The roller spills down the upper front face; everything behind it is foam ageing since it passed.
     const front = s.crestAt.mul(0.52);
@@ -173,8 +178,9 @@ export const coastalWaveFoam = Fn(
     const age = passed.select(u.sub(front), u.add(1.0).sub(front)).mul(SWELL_PERIOD);
     const idx = passed.select(floor(clock), floor(clock).sub(1.0));
     const breaking = smoothstep(0.26, 0.56, s.rel.mul(waveSize(xz, idx)));
-    const roller = smoothstep(1.7, 0.5, age).mul(smoothstep(0.0, 0.35, age));
-    const trail = exp(age.mul(-0.27)).mul(0.72).mul(smoothstep(0.1, 0.6, age));
+    const life = mix(float(0.55), float(2.4), smoothstep(0.25, 0.75, ragged.x));
+    const roller = smoothstep(life, life.mul(0.3), age).mul(smoothstep(0.0, 0.12, age));
+    const trail = exp(age.mul(-0.27)).mul(mix(float(0.5), float(0.85), ragged.x)).mul(smoothstep(0.1, 0.6, age));
     return vec2(breaking.mul(max(roller, trail)), age);
   },
 );

@@ -182,7 +182,7 @@ export class SeaSpray {
       .mul(alive)
       .mul(hit)
       .mul(soft)
-      .mul(pick(0.42, 0.85, 0.12))
+      .mul(pick(0.42, 0.85, 0.07))
       .mul(power.add(0.35))
       .mul(coverage);
 
@@ -197,7 +197,8 @@ export class SeaSpray {
       .mul(sunVis)
       .mul(float(1.0).add(forward))
       .add(this.uSkyLight.rgb.mul(skyVis))
-      .mul(pick(1.0, 1.0, 0.9));
+      .mul(pick(1.0, 1.0, 0.9))
+      .mul(vec3(1.04, 1.0, 0.95));
     material.colorNode = lit;
     material.opacityNode = clamp(alpha, 0.0, 1.0);
     material.fog = true;

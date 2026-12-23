@@ -199,6 +199,7 @@ async function bootstrap(): Promise<void> {
     skyShader,
   );
   const sunLighting = new SunLighting(scene);
+  horizonWater.setLights([sunLighting.sunLight, sunLighting.hemiLight]);
 
   // Initial sync + bake real PMREM IBL from physical sky + 3D volumetric clouds ONCE at startup!
   syncAtmosphereUniforms(uniforms, state, isBenchmarkMode ? 4.2 : 0.0);
