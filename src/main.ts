@@ -707,6 +707,7 @@ async function bootstrap(): Promise<void> {
       skerries: intertidalSkerries.group,
       arches: stoneArches.group,
       grass: proceduralGrass.group,
+      plants: proceduralGrass,
       spray: seaSpray.sprite,
       oldTerrain: terrainMesh.mesh,
       sound,
@@ -718,6 +719,7 @@ async function bootstrap(): Promise<void> {
   let lastFrameTime = startTime;
   let smoothedMs = 16.6;
   let renderedFrames = 0;
+  let sculptedAt = -Infinity;
 
   renderer.setAnimationLoop((now: number) => {
     if (openingMap) return;
@@ -757,11 +759,17 @@ async function bootstrap(): Promise<void> {
     if (camera.position.y < 2.5) {
       camera.position.y = 2.5;
     }
+    if (interaction.isSculpting) sculptedAt = now;
+    if (isSDF() && now - sculptedAt < 1200) {
+      // Ground raised over the camera carries it along instead of swallowing it.
+      const p = camera.position;
+      for (let k = 0; k < 8 && karstWorld.evalMacroSDF(p.x, p.y - 1.2, p.z, 0) < 0; k++) p.y += 0.5;
+    }
     if (isSDF()) {
       karstTerrain.updateChunkMaterialLOD(camera.position);
       surroundings.update(camera.position);
       beachStones.update(camera.position, state.terrain.rocksEnabled && state.terrain.showTerrain);
-      proceduralGrass.updateCameraAndSettings(camera.position, state.vegetation);
+      proceduralGrass.updateCameraAndSettings(camera, state.vegetation, renderer, sunLighting.sunLight, dtSec);
     }
 
     interaction.update(dtSec);

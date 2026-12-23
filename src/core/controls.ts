@@ -1084,7 +1084,7 @@ export function createSceneControls(
 
       case 'sound': {
         const { sound } = terrainActions;
-        const part = (label: string, key: 'volume' | 'sea' | 'wind' | 'animals'): MenuItem => ({
+        const part = (label: string, key: 'volume' | 'sea' | 'wind' | 'animals' | 'storm'): MenuItem => ({
           kind: 'range',
           label,
           min: 0,
@@ -1109,6 +1109,7 @@ export function createSceneControls(
           part(L('Sea', 'Mar'), 'sea'),
           part(L('Wind & plants', 'Viento y plantas'), 'wind'),
           part(L('Animals', 'Animales'), 'animals'),
+          part(L('Rain and thunder', 'Lluvia y truenos'), 'storm'),
         ];
       }
 

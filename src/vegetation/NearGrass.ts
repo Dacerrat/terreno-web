@@ -1,137 +1,168 @@
-import {
-  BufferAttribute,
-  BufferGeometry,
-  DoubleSide,
-  Group,
-  InstancedBufferAttribute,
-  InstancedBufferGeometry,
-  Mesh,
-  Vector3,
-} from 'three';
-import {
-  attribute,
-  cameraPosition,
-  clamp,
-  cos,
-  cross,
-  dot,
-  float,
-  Fn,
-  fract,
-  length,
-  max,
-  mix,
-  normalize,
-  positionGeometry,
-  positionWorld,
-  pow,
-  sin,
-  smoothstep,
-  step,
-  transformNormalToView,
-  uv,
-  varying,
-  vec2,
-  vec3,
-  vec4,
-} from 'three/tsl';
+import { Box3, type BufferGeometry, Color, type DirectionalLight, Frustum, Group, Matrix4, Mesh, type PerspectiveCamera, Vector3 } from 'three';
+import { atomicAdd, atomicStore, bool, float, Fn, If, instanceIndex, length, storage, uint, uniform, vec4 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
-import type { MeshStandardNodeMaterial } from 'three/webgpu';
-import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
+import { type ComputeNode, IndirectStorageBufferAttribute, StorageBufferAttribute, type WebGPURenderer } from 'three/webgpu';
 import { ROCK_DETAIL_LAYER } from '../rocks/CliffRocksGPU.js';
-import { random } from '../rocks/stoneMaterial.js';
 import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
 import type { RealLand } from '../sdf/realMap.js';
-import { valueNoise2D } from '../terrain/cliffGeology.js';
-import { PlantedMaterial } from '../terrain/PlantedMaterial.js';
-import { fieldAt, fieldColour, grassHeight, grassPatches, HAY, HEDGE, meadowColour, valueNoiseAt, wildCover } from '../terrain/landCover.js';
+import { uBladeReach } from '../terrain/landCover.js';
+import {
+  bladeMaterial,
+  CLOSE,
+  clumpShape,
+  type GrassBuffers,
+  type GrassLook,
+  gustNode,
+  KEPT,
+  MIDDLE,
+  packClump,
+  shareAt,
+  shareNode,
+  STALKS,
+  stalkShape,
+} from './grassBlades.js';
+import { CELL, type Ground, growPage, PAGE, PAGES, readSoil, type Soil, sortTriangles, type Suitability } from './grassCells.js';
 
-const PATCH = 4; // metres
 const CHUNK = 48;
-const SIDE = CHUNK / PATCH;
-/** Metres from the camera to the last blade, and to where blades have all their bends. */
-const REACH = 24;
-const CLOSE = 6;
-const PATCHES_PER_FRAME = 7;
-const MAX_CLOSE = 7000;
-const MAX_FAR = 20000;
-/** Tone of a wild meadow, which has none: those of fields go from 0 to 1. */
-const WILD = -1;
+const SIDE = CHUNK / CELL;
+/** Cells along one side of the editable square. */
+const ACROSS = Math.round((SDF_HALF_XZ * 2) / CELL);
+/** Metres to the last blade; the painted tufts of ProceduralGrass start before it and go on from there. */
+const REACH = 92;
+/** Pages the GPU has room for, 8 KB each. Clump numbers have to fit in CLUMP_BITS. */
+const POOL = 2900;
+/** Milliseconds a frame may spend on new grass, and while there is none around the camera. */
+const BUDGET = 2.2;
+const BUDGET_EMPTY = 7;
+/** Seconds it takes to grow back where the ground was sculpted. */
+const REGROW = 0.9;
 
-/** Share of the clumps still standing at a distance. Twin of `shareNode`. */
-const shareAt = (d: number): number => 1 - 0.75 * Math.min(1, Math.max(0, (d - CLOSE) / (REACH - CLOSE)));
-const shareNode = (d: Node<'float'>): Node<'float'> => float(1.0).sub(clamp(d.sub(CLOSE).div(REACH - CLOSE), 0.0, 1.0).mul(0.75));
-
-export interface GrassLook {
-  uSunDir: Node<'vec3'>;
-  uTime: Node<'float'>;
-  uWindSpeed: Node<'float'>;
-  uWindDir: Node<'vec2'>;
-  uWindStrength: Node<'float'>;
-  uHeightScale: Node<'float'>;
-  skyShader: SkyShaderNodes;
-}
-
-/** 0-1: how well plants grow at a point of the ground, by its slope, height, shade and shape. */
-export type Suitability = (x: number, y: number, z: number, ny: number, ao: number, curvature: number) => number;
-
-/** Ground of one chunk with its triangles sorted into patches. */
-interface Ground {
-  geometry: BufferGeometry;
-  /** Triangles in order of patch, and where those of each patch start. */
-  order: Uint32Array;
-  start: Uint32Array;
-}
-
-/** Clumps in order of rank, so that a share of them is simply the first so many. */
-interface Patch {
-  count: number;
-  y: number;
-  /** Where each stands and how it is turned. */
-  spot: Float32Array;
-  /** Which way is up, and its rank. */
-  lie: Float32Array;
-  /** Height, spread, tone of its field and light its place gets. */
-  grow: Float32Array;
+interface Cell {
+  x: number;
+  z: number;
+  soil: Soil | null;
+  /** Pages of the pool it uses, the first ones of its clumps first, and how many of them are up to date. */
+  pages: number[];
+  ready: number;
   stale: boolean;
+  /** Being sculpted: nothing to see until it is planted again. */
+  hidden: boolean;
+  /** 0-1, how far it has grown back. */
+  grown: number;
+  d: number;
+  need: number;
 }
 
 /**
- * Real blades of grass around one's feet, on the meadows and fields of real maps. Further away the painted tufts of
- * ProceduralGrass are enough; from up close they are flat pictures, and one sees it.
+ * Blades of grass, one by one, for some sixty metres around the camera on the meadows and fields of real maps.
+ *
+ * The CPU only decides where each clump stands, by cells of 6 m, when the camera gets near them. Every frame the GPU goes
+ * through the clumps, keeps those in view, fewer and wider with distance, and draws them with one of three shapes.
  */
 export class NearGrass {
   public readonly group = new Group();
+  /** Metres to where the blades end now: less than REACH while cells are still being planted. */
+  public readonly uReach = uBladeReach;
+  private readonly uDensity = uniform(1);
+  private readonly uWider = uniform(0.001);
+  private readonly uSunLight = uniform(new Color(0, 0, 0));
+  private readonly uView = uniform(new Matrix4());
+  private readonly uEye = uniform(new Vector3());
+
   private land: RealLand | null = null;
   private readonly ground = new Map<string, Ground>();
-  private readonly patches = new Map<string, Patch>();
-  private readonly close: Mesh;
-  private readonly far: Mesh;
-  private readonly lastPos = new Vector3(Infinity, 0, 0);
-  private changed = true;
+  private readonly cells = new Map<number, Cell>();
+  private readonly free: number[] = [];
+
+  private readonly place = new StorageBufferAttribute(new Float32Array(POOL * PAGE * 4), 4);
+  private readonly look = new StorageBufferAttribute(new Uint32Array(POOL * PAGE * 4), 4);
+  /** For every page in view: its number, and how many clumps it has with how far they have grown back. */
+  private readonly inView = new StorageBufferAttribute(new Uint32Array(POOL * 2), 2);
+  private readonly draws: IndirectStorageBufferAttribute;
+  private readonly reset: ComputeNode;
+  private readonly cull: ComputeNode;
+  private readonly frustum = new Frustum();
+  private readonly box = new Box3();
+  private readonly lastEye = new Vector3(Infinity, 0, 0);
+  private wanted: Cell[] = [];
+  /** Metres it may reach, for comparing it with what lies beyond. */
+  public limit = REACH;
 
   constructor(
-    look: GrassLook,
+    base: Omit<GrassLook, 'uReach' | 'uDensity' | 'uWider' | 'uSunLight'>,
     private readonly suitability: Suitability,
   ) {
     this.group.name = 'NearGrass';
-    const material = bladeMaterial(look);
-    this.close = this.addMesh(clumpGeometry(9, [0, 0.32, 0.68]), material, MAX_CLOSE);
-    this.far = this.addMesh(clumpGeometry(KEPT, [0, 0.55]), material, MAX_FAR);
-  }
+    for (let p = POOL - 1; p >= 0; p--) this.free.push(p);
+    const grassLook = {
+      ...base,
+      uReach: this.uReach as unknown as Node<'float'>,
+      uDensity: this.uDensity as unknown as Node<'float'>,
+      uWider: this.uWider as unknown as Node<'float'>,
+      uSunLight: this.uSunLight as unknown as Node<'vec3'>,
+    };
 
-  private addMesh(clump: BufferGeometry, material: MeshStandardNodeMaterial, max: number): Mesh {
-    const geometry = new InstancedBufferGeometry().copy(clump as InstancedBufferGeometry);
-    for (const name of ['aSpot', 'aLie', 'aGrow']) geometry.setAttribute(name, new InstancedBufferAttribute(new Float32Array(max * 4), 4));
-    geometry.instanceCount = 0;
-    const mesh = new Mesh(geometry, material);
-    mesh.visible = false;
-    mesh.frustumCulled = false;
-    mesh.receiveShadow = true;
-    mesh.renderOrder = -1;
-    mesh.layers.set(ROCK_DETAIL_LAYER);
-    this.group.add(mesh);
-    return mesh;
+    const shapes: [BufferGeometry, 'blades' | 'single' | 'stalks'][] = [
+      [clumpShape(KEPT * 2, [0, 0.3, 0.58, 0.82]), 'blades'],
+      [clumpShape(KEPT, [0, 0.52]), 'blades'],
+      [clumpShape(KEPT - 1, [0]), 'single'],
+      [stalkShape(), 'stalks'],
+    ];
+    const args = new Uint32Array(shapes.length * 5);
+    shapes.forEach(([g], k) => (args[k * 5] = g.index!.count));
+    this.draws = new IndirectStorageBufferAttribute(args, 1);
+    const lists = shapes.map(() => new StorageBufferAttribute(new Uint32Array(POOL * PAGE), 1));
+
+    const place = storage(this.place, 'vec4', POOL * PAGE);
+    const look = storage(this.look, 'uvec4', POOL * PAGE);
+    shapes.forEach(([shape, kind], k) => {
+      const buffers = {
+        place: place.toReadOnly(),
+        look: look.toReadOnly(),
+        drawn: storage(lists[k], 'uint', POOL * PAGE).toReadOnly(),
+      } as unknown as GrassBuffers;
+      shape.setIndirect(this.draws, k * 20);
+      const mesh = new Mesh(shape, bladeMaterial(grassLook, buffers, kind));
+      mesh.frustumCulled = false;
+      mesh.receiveShadow = true;
+      mesh.renderOrder = -1;
+      mesh.layers.set(ROCK_DETAIL_LAYER);
+      this.group.add(mesh);
+    });
+    this.group.visible = false;
+
+    const counts = storage(this.draws, 'uint', args.length).toAtomic();
+    this.reset = Fn(() => {
+      shapes.forEach((_, k) => atomicStore(counts.element(uint(k * 5 + 1)), uint(0)));
+    })().compute(1);
+
+    const inView = storage(this.inView, 'uvec2', POOL).toReadOnly();
+    const drawn = lists.map((l) => storage(l, 'uint', POOL * PAGE));
+    this.cull = Fn(() => {
+      const me = instanceIndex as unknown as Node<'uint'>;
+      const page = inView.element(me.div(uint(PAGE))).toVar() as unknown as Node<'uvec2'>;
+      const i = me.mod(uint(PAGE));
+      If(i.lessThan(page.y.bitAnd(uint(0xffff))), () => {
+        const id = page.x.mul(uint(PAGE)).add(i).toVar();
+        const at = place.toReadOnly().element(id).toVar() as unknown as Node<'vec4'>;
+        const d = length(at.xyz.sub(this.uEye as unknown as Node<'vec3'>)).toVar();
+        const clip = (this.uView as unknown as Node<'mat4'>).mul(vec4(at.x, at.y.add(0.2), at.z, 1.0)).toVar() as unknown as Node<'vec4'>;
+        const edge = clip.w.add(1.4);
+        const seen = clip.w.greaterThan(-0.6).and(clip.x.abs().lessThan(edge)).and(clip.y.abs().lessThan(edge));
+        If(at.w.lessThan(shareNode(d, grassLook)).and(seen), () => {
+          const packed = packClump(id, gustNode(at.xz, grassLook), float(page.y.shiftRight(uint(16))).div(255.0)).toVar() as Node<'uint'>;
+          const list = (k: number): void => {
+            const n = atomicAdd(counts.element(uint(k * 5 + 1)), uint(1)) as unknown as Node<'uint'>;
+            drawn[k].element(n).assign(packed);
+          };
+          If(d.lessThan(CLOSE), () => list(0))
+            .ElseIf(d.lessThan(MIDDLE), () => list(1))
+            .Else(() => list(2));
+          const seeds = look.toReadOnly().element(id).w.shiftRight(uint(16)).bitAnd(uint(255));
+          If(bool(d.lessThan(STALKS)).and(seeds.greaterThan(uint(0))), () => list(3));
+        });
+      });
+    })().computeKernel([64]);
   }
 
   public setLand(land: RealLand | null): void {
@@ -139,324 +170,196 @@ export class NearGrass {
     this.clear();
   }
 
-  public clear(): void {
-    this.ground.clear();
-    this.patches.clear();
-    this.changed = true;
+  public setDensity(density: number): void {
+    this.uDensity.value = density;
   }
 
-  /** A chunk of the editable square was meshed: its grass grows again there, a few patches per frame. */
+  public clear(): void {
+    this.ground.clear();
+    for (const cell of this.cells.values()) this.release(cell);
+    this.cells.clear();
+    this.wanted = [];
+    this.lastEye.x = Infinity;
+    this.uReach.value = 0;
+  }
+
+  /** A chunk of the editable square was meshed: its grass is planted again there, a little per frame. */
   public setGround(mesh: Mesh): void {
     if (!this.land) return;
     const [, cx, cz] = mesh.name.split('_').map(Number);
     this.ground.set(`${cx},${cz}`, sortTriangles(mesh.geometry, -SDF_HALF_XZ + cx * CHUNK, -SDF_HALF_XZ + cz * CHUNK));
-    for (const [key, patch] of this.patches) {
-      const [ix, iz] = key.split(',').map(Number);
-      if (Math.floor(ix / SIDE) === cx && Math.floor(iz / SIDE) === cz) patch.stale = true;
+    for (const cell of this.cells.values()) {
+      if (Math.floor(cell.x / SIDE) === cx && Math.floor(cell.z / SIDE) === cz) cell.stale = true;
     }
   }
 
   /** The ground is moving there: no grass until it settles. */
   public disturb(bounds: { minX: number; maxX: number; minZ: number; maxZ: number }): void {
-    for (const p of this.patches.values()) {
-      for (let i = 0; i < p.count; i++) {
-        const x = p.spot[i * 4];
-        const z = p.spot[i * 4 + 2];
-        if (x < bounds.minX || x > bounds.maxX || z < bounds.minZ || z > bounds.maxZ || p.grow[i * 4] === 0) continue;
-        p.grow[i * 4] = 0;
-        this.changed = true;
-      }
+    for (const cell of this.cells.values()) {
+      const x = cell.x * CELL - SDF_HALF_XZ;
+      const z = cell.z * CELL - SDF_HALF_XZ;
+      if (x + CELL < bounds.minX || x > bounds.maxX || z + CELL < bounds.minZ || z > bounds.maxZ) continue;
+      cell.hidden = true;
+      cell.grown = 0;
     }
   }
 
-  /** Once per frame. Triangles drawn. */
-  public update(camPos: Vector3): number {
-    const land = this.land;
-    const over = land ? camPos.y - land.height(camPos.x, camPos.z) : Infinity;
-    if (!land || over > REACH + 12) {
-      this.close.visible = this.far.visible = false;
-      return 0;
+  /** Once per frame, after the camera has moved and before the scene is drawn. */
+  public update(camera: PerspectiveCamera, renderer: WebGPURenderer, sun: DirectionalLight, dt: number): void {
+    const eye = camera.position;
+    const over = this.land ? eye.y - this.land.height(eye.x, eye.z) : Infinity;
+    this.group.visible = over < REACH + 25;
+    if (!this.group.visible) {
+      this.uReach.value = REACH;
+      return;
     }
-    const span = Math.ceil(REACH / PATCH);
-    const cx = Math.floor((camPos.x + SDF_HALF_XZ) / PATCH);
-    const cz = Math.floor((camPos.z + SDF_HALF_XZ) / PATCH);
-    const wanted: { key: string; ix: number; iz: number; d: number }[] = [];
-    for (let iz = cz - span; iz <= cz + span; iz++) {
-      for (let ix = cx - span; ix <= cx + span; ix++) {
-        const d = Math.hypot((ix + 0.5) * PATCH - SDF_HALF_XZ - camPos.x, (iz + 0.5) * PATCH - SDF_HALF_XZ - camPos.z) - PATCH * 0.71;
-        if (d < REACH) wanted.push({ key: `${ix},${iz}`, ix, iz, d });
-      }
-    }
-    wanted.sort((a, b) => a.d - b.d);
-    let missing = 0;
-    for (const w of wanted) if (this.patches.get(w.key)?.stale !== false) missing++;
-    let budget = missing > 60 ? PATCHES_PER_FRAME * 3 : PATCHES_PER_FRAME; // just arrived
-    for (const { key, ix, iz } of wanted) {
-      if (budget === 0) break;
-      if (this.patches.get(key)?.stale === false) continue;
-      const ground = this.ground.get(`${Math.floor(ix / SIDE)},${Math.floor(iz / SIDE)}`);
-      if (!ground) continue;
-      this.patches.set(key, this.grow(ground, ix, iz));
-      this.changed = true;
-      budget--;
-    }
-    if (this.changed || camPos.distanceToSquared(this.lastPos) > 0.7) {
-      this.changed = false;
-      this.lastPos.copy(camPos);
-      this.gather(wanted.map((w) => ({ d: w.d, patch: this.patches.get(w.key) })), camPos);
-      if (this.patches.size > 700) {
-        const keep = new Set(wanted.map((w) => w.key));
-        for (const key of this.patches.keys()) if (!keep.has(key)) this.patches.delete(key);
+    camera.updateMatrixWorld();
+    (this.uView.value as Matrix4).multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.uView.value as Matrix4, camera.coordinateSystem, camera.reversedDepth);
+    (this.uEye.value as Vector3).copy(eye);
+    (this.uSunLight.value as Color).copy(sun.color).multiplyScalar(sun.intensity);
+
+    // A little over a pixel, whatever the window and the lens.
+    const pixel = (2 * Math.tan((camera.fov * Math.PI) / 360)) / (renderer.domElement.height || 1080);
+    this.uWider.value = Math.min(0.0017, Math.max(0.0009, pixel * 1.35));
+
+    if (eye.distanceToSquared(this.lastEye) > 1) this.lookAround(eye);
+    this.plant(eye, dt);
+
+    const list = this.inView.array as Uint32Array;
+    let pages = 0;
+    for (const cell of this.wanted) {
+      if (cell.hidden || cell.ready === 0 || !cell.soil || !this.inFrustum(cell)) continue;
+      const use = Math.min(cell.ready, cell.need);
+      const grown = Math.round(cell.grown * 255);
+      for (let p = 0; p < use; p++) {
+        list[pages * 2] = cell.pages[p];
+        list[pages * 2 + 1] = Math.min(PAGE, cell.soil.count - p * PAGE) | (grown << 16);
+        pages++;
       }
     }
-    return [this.close, this.far].reduce((sum, m) => {
-      const g = m.geometry as InstancedBufferGeometry;
-      return sum + (m.visible ? (g.instanceCount * g.index!.count) / 3 : 0);
-    }, 0);
+    renderer.compute(this.reset);
+    if (pages === 0) return;
+    this.inView.clearUpdateRanges();
+    this.inView.addUpdateRange(0, pages * 2);
+    this.inView.needsUpdate = true;
+    renderer.compute(this.cull, [(pages * PAGE) / 64, 1, 1]);
   }
 
-  private gather(around: { d: number; patch: Patch | undefined }[], camPos: Vector3): void {
-    const filled = [0, 0];
-    [this.close, this.far].forEach((mesh, far) => {
-      const [spot, lie, grow] = ['aSpot', 'aLie', 'aGrow'].map((n) => mesh.geometry.getAttribute(n) as InstancedBufferAttribute);
-      let n = 0;
-      for (const { d, patch } of around) {
-        if (!patch || patch.count === 0) continue;
-        const reach = Math.hypot(Math.max(d, 0), Math.max(0, Math.abs(camPos.y - patch.y) - PATCH * 0.7));
-        if (reach > REACH || (reach > CLOSE - 1 ? 1 : 0) !== far) continue;
-        const take = Math.min(Math.ceil(patch.count * Math.min(1, shareAt(reach) * 1.12)), spot.count - n);
-        if (take <= 0) continue;
-        (spot.array as Float32Array).set(patch.spot.subarray(0, take * 4), n * 4);
-        (lie.array as Float32Array).set(patch.lie.subarray(0, take * 4), n * 4);
-        (grow.array as Float32Array).set(patch.grow.subarray(0, take * 4), n * 4);
-        n += take;
-      }
-      filled[far] = n;
-      for (const a of [spot, lie, grow]) {
-        a.clearUpdateRanges();
-        a.addUpdateRange(0, n * 4);
-        a.needsUpdate = n > 0;
-      }
-      (mesh.geometry as InstancedBufferGeometry).instanceCount = n;
-      mesh.visible = n > 0;
-    });
+  private inFrustum(cell: Cell): boolean {
+    const x = cell.x * CELL - SDF_HALF_XZ;
+    const z = cell.z * CELL - SDF_HALF_XZ;
+    this.box.min.set(x - 1, cell.soil!.minY - 0.3, z - 1);
+    this.box.max.set(x + CELL + 1, cell.soil!.maxY + 1.4, z + CELL + 1);
+    return this.frustum.intersectsBox(this.box);
   }
 
-  private grow(ground: Ground, ix: number, iz: number): Patch {
-    const land = this.land!;
-    const g = ground.geometry;
-    const [pos, nor, ao, curv] = ['position', 'normal', 'aCavityAO', 'aCurvature'].map((n) => g.getAttribute(n).array as Float32Array);
-    const idx = g.index!.array;
-    const rand = random(ix * 83492791 + iz * 19349669 + 5);
-    const bin = (iz % SIDE) * SIDE + (ix % SIDE);
-    const found: number[] = [];
-    let level = 0;
-    for (let t = ground.start[bin]; t < ground.start[bin + 1]; t++) {
-      const [a, b, c] = [idx[ground.order[t] * 3], idx[ground.order[t] * 3 + 1], idx[ground.order[t] * 3 + 2]];
-      const at = (v: Float32Array, k: number, u: number, w: number): number => v[a * 3 + k] * (1 - u - w) + v[b * 3 + k] * u + v[c * 3 + k] * w;
-      const mean = (v: Float32Array): number => (v[a] + v[b] + v[c]) / 3;
-      const x = at(pos, 0, 1 / 3, 1 / 3);
-      const y = at(pos, 1, 1 / 3, 1 / 3);
-      const z = at(pos, 2, 1 / 3, 1 / 3);
-      level = y;
-      const ny = at(nor, 1, 1 / 3, 1 / 3);
-      if (ny < 0.5) continue;
-      const suit = this.suitability(x, y, z, ny, mean(ao), mean(curv));
-      if (suit < 0.12) continue;
-      const e1 = [0, 1, 2].map((k) => pos[b * 3 + k] - pos[a * 3 + k]);
-      const e2 = [0, 1, 2].map((k) => pos[c * 3 + k] - pos[a * 3 + k]);
-      const area = 0.5 * Math.hypot(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]);
-      const field = land.pasture(x, z) > 0.5 ? { ...fieldAt(x, z) } : null;
-      const wild = field ? null : wildCover(x, z);
-      // Under closed scrub there is only litter; in its openings and along hedges the grass is tall.
-      const perM2 = field ? (field.toHedge < HEDGE ? 5 : field.tone > HAY ? 16 : 38) : 3 + 13 * Math.min(1, wild!.glade * 1.5) * (1 - 0.6 * wild!.thick);
-      const count = Math.floor(area * perM2 * Math.sqrt(suit) + rand());
-      for (let k = 0; k < count; k++) {
-        let u = rand();
-        let w = rand();
-        if (u + w > 1) [u, w] = [1 - u, 1 - w];
-        const px = at(pos, 0, u, w);
-        const pz = at(pos, 2, u, w);
-        const tuft = valueNoiseAt(px * 0.9 + 7.7, pz * 0.9 + 2.9);
-        const tall = field ? grassHeight(field, px, pz) : 0.62 + 0.95 * valueNoiseAt(px * 0.29 + 9.4, pz * 0.29 + 2.6);
-        const height = (tall < 0.62 ? 0.26 * tall : 0.3 * tall) * (0.62 + 0.5 * tuft + 0.5 * rand()) * (0.45 + 0.55 * Math.min(1, suit * 1.6));
-        found.push(px, at(pos, 1, u, w) - 0.012, pz, rand() * Math.PI * 2);
-        found.push(at(nor, 0, u, w), at(nor, 1, u, w), at(nor, 2, u, w), rand());
-        found.push(height, tall < 0.62 ? 0.11 + 0.07 * rand() : 0.07 + 0.11 * rand(), field ? field.tone : WILD, Math.min(1, mean(ao) * 1.1));
+  /** Which cells are within reach, nearest first. Those left behind give their pages back. */
+  private lookAround(eye: Vector3): void {
+    this.lastEye.copy(eye);
+    const span = Math.ceil(REACH / CELL);
+    const cx = Math.floor((eye.x + SDF_HALF_XZ) / CELL);
+    const cz = Math.floor((eye.z + SDF_HALF_XZ) / CELL);
+    this.wanted = [];
+    for (const cell of this.cells.values()) cell.d = Infinity;
+    for (let z = Math.max(0, cz - span); z <= Math.min(ACROSS - 1, cz + span); z++) {
+      for (let x = Math.max(0, cx - span); x <= Math.min(ACROSS - 1, cx + span); x++) {
+        const key = z * ACROSS + x;
+        const known = this.cells.get(key);
+        const x0 = x * CELL - SDF_HALF_XZ;
+        const z0 = z * CELL - SDF_HALF_XZ;
+        const dx = Math.max(x0 - eye.x, 0, eye.x - x0 - CELL);
+        const dz = Math.max(z0 - eye.z, 0, eye.z - z0 - CELL);
+        const level = known?.soil ? Math.max(known.soil.minY - eye.y, 0, eye.y - known.soil.maxY) : Math.max(0, Math.abs(eye.y - this.land!.height(x0 + CELL / 2, z0 + CELL / 2)) - 3);
+        const d = Math.hypot(dx, dz, Number.isFinite(level) ? level : 0);
+        if (d > REACH) continue;
+        const cell = known ?? { x, z, soil: null, pages: [], ready: 0, stale: true, hidden: false, grown: 1, d, need: 1 };
+        if (!known) this.cells.set(key, cell);
+        cell.d = d;
+        this.wanted.push(cell);
       }
     }
-    const count = found.length / 12;
-    const patch: Patch = {
-      count,
-      y: level,
-      spot: new Float32Array(count * 4),
-      lie: new Float32Array(count * 4),
-      grow: new Float32Array(count * 4),
-      stale: false,
-    };
-    const byRank = Array.from({ length: count }, (_, i) => i).sort((a, b) => found[a * 12 + 7] - found[b * 12 + 7]);
-    byRank.forEach((from, i) => {
-      for (let k = 0; k < 4; k++) {
-        patch.spot[i * 4 + k] = found[from * 12 + k];
-        patch.lie[i * 4 + k] = found[from * 12 + 4 + k];
-        patch.grow[i * 4 + k] = found[from * 12 + 8 + k];
+    this.wanted.sort((a, b) => a.d - b.d);
+    for (const [key, cell] of this.cells) {
+      if (cell.d < Infinity) continue;
+      const far = Math.hypot((cell.x + 0.5) * CELL - SDF_HALF_XZ - eye.x, (cell.z + 0.5) * CELL - SDF_HALF_XZ - eye.z);
+      if (far < REACH + 14 && this.free.length > PAGES * 8) continue;
+      this.release(cell);
+      this.cells.delete(key);
+    }
+  }
+
+  private plant(eye: Vector3, dt: number): void {
+    const until = performance.now() + (this.uReach.value < REACH * 0.5 ? BUDGET_EMPTY : BUDGET);
+    let bare = REACH;
+    let waiting = false;
+    for (const round of [0, 1]) {
+      for (const cell of this.wanted) {
+        if (round === 0) {
+          if (cell.stale && !waiting) waiting = !this.read(cell);
+          if (!cell.stale && cell.hidden && cell.ready > 0) cell.hidden = false;
+          if (!cell.hidden && cell.grown < 1) cell.grown = Math.min(1, cell.grown + dt / REGROW);
+        }
+        const count = cell.soil?.count ?? 0;
+        cell.need = Math.max(1, Math.ceil((Math.min(1, shareAt(cell.d, this.uWider.value as number, this.uDensity.value as number) * 1.06) * count) / PAGE));
+        // First everything gets its first page, then the near ones the rest.
+        const goal = round === 0 ? 1 : cell.need;
+        while (!waiting && !cell.stale && count > 0 && cell.ready < goal) {
+          if (!this.addPage(cell)) break;
+          waiting = performance.now() > until;
+        }
+        if (round === 0 && !cell.hidden && (cell.stale ? cell.ready === 0 : count > 0 && cell.ready === 0)) bare = Math.min(bare, cell.d);
+        if (performance.now() > until) waiting = true;
       }
-      patch.lie[i * 4 + 3] = (i + 0.5) / count;
-    });
-    return patch;
+    }
+    // Where blades are still missing, the painted tufts stand in for them.
+    const target = Math.min(bare, this.limit);
+    const now = this.uReach.value as number;
+    this.uReach.value = target < now ? Math.max(target, now - 220 * dt) : Math.min(target, now + 70 * dt);
   }
-}
 
-function sortTriangles(geometry: BufferGeometry, x0: number, z0: number): Ground {
-  const pos = geometry.getAttribute('position').array;
-  const idx = geometry.index!.array;
-  const triangles = Math.floor(Math.min(idx.length, geometry.drawRange.count) / 3);
-  const start = new Uint32Array(SIDE * SIDE + 1);
-  const bins = new Uint16Array(triangles);
-  const bin = (v: number): number => Math.min(SIDE - 1, Math.max(0, Math.floor(v / PATCH)));
-  for (let t = 0; t < triangles; t++) {
-    const [a, b, c] = [idx[t * 3] * 3, idx[t * 3 + 1] * 3, idx[t * 3 + 2] * 3];
-    bins[t] = bin((pos[a + 2] + pos[b + 2] + pos[c + 2]) / 3 - z0) * SIDE + bin((pos[a] + pos[b] + pos[c]) / 3 - x0);
-    start[bins[t] + 1]++;
+  /** Looks at the ground of a cell. False if there is none yet. */
+  private read(cell: Cell): boolean {
+    const ground = this.ground.get(`${Math.floor(cell.x / SIDE)},${Math.floor(cell.z / SIDE)}`);
+    cell.stale = false;
+    if (!ground) {
+      this.release(cell);
+      cell.soil = null;
+      return true;
+    }
+    cell.soil = readSoil(ground, this.land!, this.suitability, cell.x, cell.z);
+    cell.ready = 0;
+    if (cell.soil.count === 0) this.release(cell);
+    return true;
   }
-  for (let k = 0; k < SIDE * SIDE; k++) start[k + 1] += start[k];
-  const next = start.slice();
-  const order = new Uint32Array(triangles);
-  for (let t = 0; t < triangles; t++) order[next[bins[t]]++] = t;
-  return { geometry, order, start };
-}
 
-/** Blades of a clump that also stand further away; the others only show up close. */
-const KEPT = 6;
-
-/**
- * A few blades that lean out and bend over, one metre tall: the shader gives each clump its height and spread, and each
- * blade its width. `at`: heights of the bends along a blade; it ends in a point. The first blades are always the same.
- */
-function clumpGeometry(blades: number, at: number[]): BufferGeometry {
-  const rand = random(977);
-  const pos: number[] = [];
-  const tex: number[] = [];
-  const own: number[] = [];
-  const idx: number[] = [];
-  for (let b = 0; b < blades; b++) {
-    const a = b * 2.4 + rand() * 0.9;
-    const r = Math.sqrt(rand());
-    const out = a + (rand() - 0.5) * 2.2;
-    const lean = 0.08 + 0.34 * rand();
-    const curl = 0.12 + 0.62 * rand() * rand();
-    const long = 0.55 + 0.55 * rand();
-    const chance = rand() * 0.999 + (b < KEPT ? 0 : 1);
-    const twist = (rand() - 0.5) * 0.7;
-    const first = pos.length / 3;
-    const point = (t: number, side: number): void => {
-      const reach = (lean * t + curl * t * t) * long;
-      pos.push(Math.cos(out) * reach, t * (1 - 0.34 * curl * t) * long, Math.sin(out) * reach);
-      tex.push(side, t);
-      own.push(Math.cos(a) * r, Math.sin(a) * r, chance, out + Math.PI / 2 + twist * t);
-    };
-    at.forEach((t, i) => {
-      point(t, -1);
-      point(t, 1);
-      if (i > 0) idx.push(first + i * 2 - 2, first + i * 2 - 1, first + i * 2, first + i * 2 - 1, first + i * 2 + 1, first + i * 2);
-    });
-    point(1, 0);
-    const n = at.length * 2;
-    idx.push(first + n - 2, first + n - 1, first + n);
+  private addPage(cell: Cell): boolean {
+    let page = cell.pages[cell.ready];
+    if (page === undefined) {
+      const next = this.free.pop();
+      if (next === undefined) return false;
+      page = next;
+      cell.pages.push(page);
+    }
+    const n = growPage(cell.soil!, cell.ready, this.suitability, this.place.array as Float32Array, this.look.array as Uint32Array, page * PAGE);
+    for (const buffer of [this.place, this.look]) {
+      buffer.addUpdateRange(page * PAGE * 4, n * 4);
+      buffer.needsUpdate = true;
+    }
+    cell.ready++;
+    return true;
   }
-  const g = new BufferGeometry();
-  g.setAttribute('position', new BufferAttribute(new Float32Array(pos), 3));
-  g.setAttribute('uv', new BufferAttribute(new Float32Array(tex), 2));
-  g.setAttribute('aBlade', new BufferAttribute(new Float32Array(own), 4));
-  g.setIndex(idx);
-  return g;
-}
 
-function bladeMaterial(look: GrassLook): MeshStandardNodeMaterial {
-  const { uSunDir, uTime, uWindSpeed, uWindDir, uWindStrength, uHeightScale, skyShader } = look;
-  const m = new PlantedMaterial({ side: DoubleSide, fog: true });
-  m.shineNode = float(0.22);
-  const spot = attribute('aSpot', 'vec4') as unknown as Node<'vec4'>;
-  const lie = attribute('aLie', 'vec4') as unknown as Node<'vec4'>;
-  const grow = attribute('aGrow', 'vec4') as unknown as Node<'vec4'>;
-  const blade = attribute('aBlade', 'vec4') as unknown as Node<'vec4'>;
-  const across = uv().x;
-  const along = uv().y;
-  const xz = spot.xz;
-  const camDist = length(spot.xyz.sub(cameraPosition));
+  private release(cell: Cell): void {
+    this.free.push(...cell.pages);
+    cell.pages = [];
+    cell.ready = 0;
+  }
 
-  const up = normalize(mix(vec3(0.0, 1.0, 0.0), lie.xyz, 0.55));
-  const right = normalize(cross(up, vec3(cos(spot.w), 0.0, sin(spot.w))));
-  const forward = cross(right, up);
-  const world = (x: Node<'float'>, z: Node<'float'>): Node<'vec3'> => right.mul(x).add(forward.mul(z));
-
-  const share = shareNode(camDist);
-  const standing = smoothstep(share.mul(1.12), share, lie.w).mul(smoothstep(REACH, REACH * 0.82, camDist));
-  const extra = step(1.0, blade.z);
-  const height = grow.x.mul(standing).mul(uHeightScale).mul(mix(float(1.0), smoothstep(CLOSE - 1, CLOSE - 3, camDist), extra));
-  const toCam = normalize(cameraPosition.sub(spot.xyz));
-  const edge = world(cos(blade.w), sin(blade.w));
-  const facing = normalize(cross(up, toCam));
-  // Seen edge-on a blade would vanish: it turns a little towards the eye.
-  const side = normalize(edge.add(facing.mul(step(0.0, dot(edge, facing)).mul(2.0).sub(1.0)).mul(0.8)));
-  const half = fract(blade.z)
-    .mul(0.0014)
-    .add(0.0014)
-    .mul(clamp(grow.x.mul(3.4).add(0.45), 0.65, 1.5))
-    .mul(float(1.0).sub(along.mul(along).mul(0.72)))
-    .add(camDist.mul(0.0004).mul(along.mul(-0.6).add(1.0)));
-
-  // The same rolling gusts that bend the tufts (`evalWindWave` in ProceduralGrass.ts).
-  const wave = Fn(() => {
-    const dir = normalize(uWindDir);
-    const speed = uWindSpeed.mul(1.85).add(2.2);
-    const a = dot(xz, dir);
-    const warp = valueNoise2D(xz.mul(0.018).sub(dir.mul(uTime.mul(0.08)))).mul(4.2);
-    const swell = sin(a.mul(0.22).sub(uTime.mul(speed)).add(warp)).mul(0.5).add(0.5);
-    return pow(clamp(swell, 0.0, 1.0), 2.15);
-  })();
-  const flutter = sin(uTime.mul(5.1).add(blade.z.mul(17.0)).add(dot(xz, vec2(3.1, 4.7)))).mul(0.07);
-  const push = wave.mul(0.92).add(0.04).add(flutter).mul(uWindStrength).mul(uWindSpeed.mul(0.55).add(0.5)).mul(height).mul(along.mul(along)).mul(0.5);
-
-  const root = world(blade.x, blade.y).mul(grow.y);
-  const bent = world(positionGeometry.x, positionGeometry.z).add(up.mul(positionGeometry.y)).mul(height);
-  const blow = vec3(uWindDir.x, 0.0, uWindDir.y).normalize().mul(push);
-  m.positionNode = spot.xyz.add(root).add(bent).add(blow).add(side.mul(across).mul(half).mul(step(0.004, height)));
-
-  // --- colour: that of the meadow or field it grows in, dark at the foot, each blade its own green, some dry
-  const { vary, wide } = grassPatches(xz);
-  const inField = step(0.0, grow.z);
-  const chance = fract(blade.z.mul(7.31).add(lie.w.mul(13.7)));
-  const own = fract(chance.mul(5.17).add(blade.x.mul(3.3)));
-  const around = mix(meadowColour(vary, wide), fieldColour(max(grow.z, 0.0), vary), inField);
-  const green = around.mul(mix(vec3(0.78, 0.95, 0.72), vec3(1.22, 1.12, 0.95), own));
-  const straw = vec3(0.3, 0.24, 0.115).mul(own.mul(0.5).add(0.7));
-  const colour = varying(mix(green, straw, step(chance, mix(float(0.13), float(0.07), inField))), 'vBladeColour');
-  // Short turf hides its feet: only its light tips show.
-  const short = smoothstep(0.16, 0.07, grow.x);
-  const v = varying(vec4(along, across, grow.w, short), 'vBlade');
-  const normal = varying(normalize(up.mul(0.8).add(world(cos(blade.w.sub(1.57)), sin(blade.w.sub(1.57))).mul(0.42)).add(side.mul(across).mul(0.4))), 'vBladeNormal');
-  const sun = normalize(uSunDir).mul(smoothstep(0.0, 0.2, uSunDir.y));
-  const n = normalize(normal.add(sun.mul(0.5)));
-
-  const rib = v.y.abs().oneMinus().mul(0.16);
-  m.colorNode = colour.mul(mix(mix(float(0.42), float(0.66), v.w), mix(float(1.42), float(1.12), v.w), pow(v.x, 0.75))).mul(rib.oneMinus());
-  m.roughnessNode = float(0.7);
-  m.metalnessNode = float(0.0);
-  m.aoNode = mix(float(0.45), float(1.0), v.x).mul(v.z);
-  m.normalNode = transformNormalToView(n);
-
-  // Blades between the eye and the sun light up, unless something shades them.
-  const lit = float(1.0).toVar();
-  m.receivedShadowNode = Fn(([shadow]: [Node<'vec3'>]) => {
-    const all = shadow.mul(skyShader.computeCloudShadow(positionWorld));
-    lit.assign(clamp(all.x, 0.0, 1.0));
-    return all;
-  }) as unknown as typeof m.receivedShadowNode;
-  m.emissiveNode = Fn(() => {
-    const view = normalize(cameraPosition.sub(positionWorld));
-    const through = pow(clamp(dot(view, normalize(uSunDir.negate().add(n.mul(0.35)))), 0.0, 1.0), 2.4);
-    return colour.mul(vec3(1.1, 1.35, 0.45)).mul(through).mul(v.x).mul(lit).mul(smoothstep(0.04, 0.34, uSunDir.y)).mul(0.42);
-  })();
-  return m;
+  /** Clumps kept on the GPU now, and pages still free (for measuring). */
+  public get stats(): { cells: number; clumps: number; free: number; reach: number } {
+    let clumps = 0;
+    for (const c of this.cells.values()) if (c.soil) clumps += Math.min(c.soil.count, c.ready * PAGE);
+    return { cells: this.cells.size, clumps, free: this.free.length, reach: this.uReach.value as number };
+  }
 }

@@ -29,7 +29,8 @@ Editor de costa kárstica asturiana en tiempo real, en el navegador: esculpe aca
 - **Luz, cielo y óptica fotográfica**: cielo físico Rayleigh/Mie + **nubes volumétricas 3D (Nubis)** con sombras proyectadas e IBL (PMREM), sombras solares en cascada (CSM), visibilidad del cielo sobre el SDF, ciclo día/noche opcional y suite de **Cámara & Óptica** en `PostFX` (GTAO, SMAA, Bloom HDR, **AgX Punchy**, auto-exposición en cuevas, halation físico, velo solar, viñeteo $\cos^4$, nitidez RCAS, distorsión de barril + aberración cromática opcionales y grano de sensor a 24 Hz).
 - **Tiempo y hora a elegir** (pestaña `TIEMPO`): despejado, nubes y claros, nublado, niebla o temporal, a cualquier hora del día. El sol se desplaza hasta la hora elegida y el objetivo se abre solo cuando falta luz. El deslizador `Temporal` va de la brisa al temporal violento: crecen el viento, las olas y la espuma, y el mar revienta contra la roca a más de veinte metros de altura. Cada valor se puede ajustar luego por separado.
 - **Volver al mapa original** (pestaña `MAPA`): quita todo lo esculpido en menos de un segundo, porque solo se rehacen los trozos cambiados. Otro botón restaura todas las opciones. Los dos se pueden deshacer.
-- **Sonido sintetizado en el navegador**, sin grabaciones: cada rompiente, cada subida y resaca de cantos y cada golpe contra la roca suena en el sitio y el momento en que se ve, con el retraso de la distancia. El acantilado tapa el mar, las cuevas y las calas devuelven eco, las rachas que mueven la hierba se oyen pasar, y hay gaviotas, grillos y tarabillas. Empieza al primer clic; `M` lo silencia y la pestaña `SONIDO` regula cada parte.
+- **Sonido con grabaciones reales** montado como en los juegos: un fondo de mar en cuatro direcciones, la orilla más cercana, cada rompiente, resaca de cantos y golpe contra la roca en el sitio y el momento en que se ve (con el retraso de la distancia), viento distinto en cada oído, hierba que suena con la racha que la mueve, gaviotas, grillos, lluvia y truenos. Los bucles no tienen costura y ninguna toma se repite dos veces seguidas. El acantilado tapa el mar, y cuevas y calas devuelven eco. Empieza al primer clic; `M` lo silencia y la pestaña `SONIDO` regula cada parte.
+- **Hierba brizna a brizna** alrededor de la cámara en el mapa real: la gráfica elige cuáles se ven, las ensancha y aclara con la distancia y a unos 90 m deja paso a las matas pintadas. Se arquean, se tumban en remolinos, se mueven con las rachas y vuelven a crecer donde se esculpe.
 - **Lugares reales y mapa con relieve IGN**: vistas rápidas (*Puente del Diablo*, *Playa del Silencio*, *Poza de Gulpiyuri*, *Bufones de Pría* y *Costa de Llanes*) y mapa de la **Playa del Silencio (Cudillero)** construido con el modelo de elevaciones del IGN (`?map=playa-silencio`), con paredes de estratos verticales, bloques caídos al pie, playa de cantos con línea de algas/madera y matorral costero adaptado al viento.
 - **Guardar y exportar**: autoguardado en IndexedDB, guardar/cargar escenas `.terreno` (también arrastrando archivos a la ventana) y exportación de la malla a `.glb` desde la pestaña `SYS`.
 
@@ -77,7 +78,7 @@ src/
   scene/               océano espectral FFT (GPU), agua del horizonte, espuma y salpicaduras
   render/              PostFX fotográfico (GTAO, Bloom, Halation, Glare, AgX Punchy, RCAS, SMAA, grano)
   lighting/            visibilidad del cielo y sombra del sol trazadas sobre el SDF
-  audio/               síntesis de mar, viento, piedras y animales, y mezcla 3D según lo que hay alrededor
+  audio/               mezcla 3D de las grabaciones (public/sounds) según lo que hay alrededor y lo que hace el mar
   atmosphere/          cielo físico, nubes volumétricas 3D, niebla marina, sol CSM, ciclo día/noche e IBL
   rocks/               rocas de orilla compactadas con LOD, escollos y bloques caídos
   vegetation/          ecosistema procedural PBR 2K de 5 especies con viento coherente
@@ -86,6 +87,8 @@ src/
 ## Datos
 
 El relieve de la Playa del Silencio procede del Modelo Digital del Terreno, PNOA-LiDAR © Instituto Geográfico Nacional de España, con licencia CC BY 4.0 ([scne.es](https://www.scne.es)).
+
+Los sonidos salen de 71 grabaciones de campo de dominio público (CC0) de Freesound, tomadas del archivo de investigación [FSD50K](https://zenodo.org/records/4060432). La lista de autores está en [public/sounds/CREDITS.md](public/sounds/CREDITS.md) y `scripts/build-sounds.py` las corta, limpia y empalma.
 
 ## Publicar
 

@@ -1,4 +1,4 @@
-import { floor, fract, max, min, mix, smoothstep, step, vec2, vec3 } from 'three/tsl';
+import { floor, fract, max, min, mix, smoothstep, step, uniform, vec2, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { hash21, valueNoise2D } from './cliffGeology.js';
 
@@ -27,6 +27,9 @@ interface WildCoverNode {
   glade: Node<'float'>;
   thick: Node<'float'>;
 }
+
+/** Metres from the camera to the last blade of grass (NearGrass.ts); 0 where there are none. */
+export const uBladeReach = uniform(0);
 
 // [scale, offset x, offset z]: patches of about 60, 47, 42, 23, 20, 9 and 5 m.
 const N60 = [0.0165, 2.7, 9.4] as const;
@@ -220,6 +223,21 @@ export const grassPatches = (xz: Node<'vec2'>): { vary: Node<'float'>; wide: Nod
 /** Mown and grazed grass, each field its own green. */
 export function fieldColour(tone: Node<'float'>, vary: Node<'float'>): Node<'vec3'> {
   return mix(vec3(0.152, 0.182, 0.036), vec3(0.2, 0.192, 0.054), tone).mul(vary.mul(0.36).add(0.82));
+}
+
+const tones = (a: number[], b: number[], t: number, out: number[]): void => {
+  for (let k = 0; k < 3; k++) out[k] = lerp(a[k], b[k], t);
+};
+/** Twin of `meadowColour` and `fieldColour`: the grass at a point, in a field of that tone or in the wild (below 0). */
+export function swardAt(x: number, z: number, tone: number, out: number[]): void {
+  const vary = noise(x * 0.19 + 13.7, z * 0.19 + 3.2);
+  if (tone >= 0) {
+    tones([0.152, 0.182, 0.036], [0.2, 0.192, 0.054], tone, out);
+    for (let k = 0; k < 3; k++) out[k] *= vary * 0.36 + 0.82;
+    return;
+  }
+  tones([0.094, 0.115, 0.033], [0.122, 0.117, 0.039], vary, out);
+  tones(out, [0.165, 0.142, 0.06], ramp(0.5, 0.85, noise(x * 0.037 + 4.4, z * 0.037 + 17.9)) * 0.55, out);
 }
 
 /**

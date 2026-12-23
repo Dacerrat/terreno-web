@@ -41,6 +41,7 @@ import {
   meadowColour,
   scrubColour,
   wildCoverNode,
+  uBladeReach,
 } from './landCover.js';
 
 /** Real width of the photographed surfaces, metres. Sampling them at any other size makes the cliff look like a model. */
@@ -442,8 +443,10 @@ function paintPlants(o: CanopyView & { pasture: Node<'float'>; scan: Node<'vec3'
   const sward = fieldColour(field.tone, vary).mul(LIT).mul(worn).mul(clumps).mul(turf).mul(mix(tussocks, float(1.0), near));
   const relief = mix(float(0.75), float(0.34), open).mul(near.oneMinus());
   const towardsSun = o.sunDir.mul(smoothstep(0.0, 0.2, o.sunDir.y));
+  // Among real blades of grass the ground is what one sees between them: old leaves in their shade.
+  const under = smoothstep(uBladeReach, uBladeReach.mul(0.7), camDist).mul(planted).mul(mix(cover.glade.mul(0.5).add(0.5), float(0.8), pasture));
   return [
-    mix(wild, mix(sward, bushes, field.hedge), pasture),
+    mix(wild, mix(sward, bushes, field.hedge), pasture).mul(mix(vec3(1.0), vec3(0.56, 0.52, 0.48), under)),
     // Leaves let light through, so the plants look a little towards the sun wherever they stand. The ground must do the
     // same, or on slopes that face away from it there would be bright tufts on black soil.
     top.tilt.mul(relief).add(towardsSun),

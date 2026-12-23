@@ -1,17 +1,16 @@
 import { type PerspectiveCamera, type Vector2, Vector3 } from 'three';
-import { type AtmosphereState, seaSettings } from '../core/state.js';
+import { type AtmosphereState, rainFor, seaSettings } from '../core/state.js';
 import { breakingAt, type CoastalWaves, SWELL_PERIOD, waveSizeAt } from '../scene/CoastalWaves.js';
 import type { SeaSpray, SpraySite } from '../scene/SeaSpray.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import { valueNoiseAt, wildCover, wildHash } from '../terrain/landCover.js';
 import { Listening, type Screen } from './Listening.js';
 import { breakerLoudness, coastPower, type SeaState, shoreNear, type ShorePlace } from './shoreline.js';
-import { SoundBank } from './SoundBank.js';
-import type { SoundName } from './soundWorker.js';
+import { SoundBank, type SoundName, type Take } from './SoundBank.js';
 import type { SoundSettings } from './soundSettings.js';
 
-/** Seconds from the start of a breaker's sound to the moment when its crest comes down (`BREAKER_LEAD`). */
-const TOPPLING = 0.45;
+/** The longest that any recording of a wave takes to get to its strongest moment, seconds. */
+const LEAD = 3.4;
 /** Loudness at the ears, decibels, that takes up the whole range. Everything is mixed in decibels at a distance. */
 const FULL = 98;
 const gainOf = (db: number): number => Math.pow(10, (db - FULL) / 20);
@@ -106,10 +105,18 @@ class Spot {
   }
 }
 
+interface Voice {
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+  filter?: BiquadFilterNode;
+}
+
 /** A stretch of shore that is being listened to. */
 interface Shore {
   place: ShorePlace;
   spot: Spot;
+  /** The small water that never rests between one wave and the next. */
+  wash: Voice | null;
   /** Numbers of the last waves arranged for, coming in and drawing back. */
   came: number;
   left: number;
@@ -143,12 +150,16 @@ export class SoundScape {
   private wind!: GainNode;
   private animals!: GainNode;
   private tools!: GainNode;
+  private storm!: GainNode;
   private caveSend!: GainNode;
   private baySend!: GainNode;
   private bayDelay!: DelayNode;
   private readonly echoes = new Set<string>();
-  private readonly loops = new Map<string, { source: AudioBufferSourceNode; gain: GainNode; filter?: BiquadFilterNode }>();
-  private roar: { spot: PannerNode; gain: GainNode; dull: BiquadFilterNode; loud: number }[] = [];
+  private readonly loops = new Map<string, Voice>();
+  /** The rest of the coast, towards four sides: a murmur, and the thunder of a heavy sea. */
+  private roar: { spot: PannerNode; calm: GainNode; heavy: GainNode; dull: BiquadFilterNode; loud: number }[] = [];
+  /** Rain around the head, from three sides: drops, steady rain and downpour. */
+  private rain: { spot: PannerNode; dull: BiquadFilterNode; dx: number; dz: number; gains: GainNode[] }[] = [];
   private bushes: { spot: Spot; dx: number; dz: number; grass: GainNode; leaves: GainNode; green: number; stiff: number }[] = [];
   private grind: { spot: Spot; gain: GainNode } | null = null;
 
@@ -161,7 +172,6 @@ export class SoundScape {
   private nextRoar = 0;
   private nextCrickets = 0;
   private nextGull = 6;
-  private nextChat = 20;
   private nextDrip = 0;
   private bird: { x: number; y: number; z: number; vx: number; vz: number; since: number } | null = null;
 
@@ -207,7 +217,7 @@ export class SoundScape {
     this.master.connect(limiter);
     this.used = new GainNode(ctx, { gain: 1 });
     this.used.connect(this.master);
-    [this.sea, this.wind, this.animals, this.tools] = [0, 1, 2, 3].map(() => {
+    [this.sea, this.wind, this.animals, this.tools, this.storm] = [0, 1, 2, 3, 4].map(() => {
       const bus = new GainNode(ctx);
       bus.connect(this.used);
       return bus;
@@ -215,7 +225,7 @@ export class SoundScape {
     this.caveSend = new GainNode(ctx, { gain: 0 });
     this.baySend = new GainNode(ctx, { gain: 0 });
     this.bayDelay = new DelayNode(ctx, { maxDelayTime: 1.2, delayTime: 0.1 });
-    for (const bus of [this.sea, this.animals, this.tools]) {
+    for (const bus of [this.sea, this.animals, this.tools, this.storm]) {
       bus.connect(this.caveSend);
       bus.connect(this.baySend);
     }
@@ -225,11 +235,12 @@ export class SoundScape {
   private applyVolumes(): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
-    const { volume, sea, wind, animals } = this.settings;
+    const { volume, sea, wind, animals, storm } = this.settings;
     this.master.gain.setTargetAtTime(volume * volume * 2.4, now, 0.08);
     this.sea.gain.setTargetAtTime(sea * sea, now, 0.08);
     this.wind.gain.setTargetAtTime(wind * wind, now, 0.08);
     this.animals.gain.setTargetAtTime(animals * animals, now, 0.08);
+    this.storm.gain.setTargetAtTime(storm * storm, now, 0.08);
   }
 
   /** Every frame. `time`: seconds on the water clock. */
@@ -254,6 +265,7 @@ export class SoundScape {
       heard += this.far(sea, now);
     }
     heard += this.blowing(time, now, around.roof);
+    heard += this.raining(ctx, bank, now, around.roof);
     this.wildlife(ctx, bank, now, around.roof);
     this.sculpting(now);
 
@@ -294,37 +306,43 @@ export class SoundScape {
 
   // ---------------------------------------------------------------- what never stops
 
-  private loop(ctx: AudioContext, buffer: AudioBuffer, to: AudioNode, filter?: BiquadFilterNode): { source: AudioBufferSourceNode; gain: GainNode; filter?: BiquadFilterNode } {
-    const source = new AudioBufferSourceNode(ctx, { buffer, loop: true });
+  private loop(ctx: AudioContext, take: Take, to: AudioNode, filter?: BiquadFilterNode): Voice {
+    const source = new AudioBufferSourceNode(ctx, { buffer: take.buffer, loop: true, loopStart: take.at, loopEnd: take.at + take.for });
+    const even = new GainNode(ctx, { gain: take.gain });
     const gain = new GainNode(ctx, { gain: 0 });
-    if (filter) source.connect(filter).connect(gain).connect(to);
-    else source.connect(gain).connect(to);
-    source.start(0, Math.random() * buffer.duration);
+    if (filter) source.connect(even).connect(filter).connect(gain).connect(to);
+    else source.connect(even).connect(gain).connect(to);
+    source.start(0, take.at + Math.random() * take.for);
     return { source, gain, filter };
   }
 
-  /** Starts each lasting sound as soon as it has been made. */
+  /** Starts each lasting sound as soon as it is there. */
   private furnish(ctx: AudioContext, bank: SoundBank): void {
-    const roar = bank.get('roar');
-    if (roar && this.roar.length === 0) {
-      for (const [x, z] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
+    if (this.roar.length === 0 && bank.get('roar') && bank.get('surf')) {
+      [[1, 0], [0, 1], [-1, 0], [0, -1]].forEach(([x, z], i) => {
         const spot = new PannerNode(ctx, { panningModel: 'HRTF', rolloffFactor: 0, positionX: x * 300, positionZ: z * 300 });
         const dull = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 2500, Q: 0.3 });
-        const { gain } = this.loop(ctx, roar, dull);
         dull.connect(spot).connect(this.sea);
-        this.roar.push({ spot, gain, dull, loud: -40 });
+        this.roar.push({ spot, calm: this.loop(ctx, bank.get('roar', i)!, dull).gain, heavy: this.loop(ctx, bank.get('surf', i)!, dull).gain, dull, loud: -40 });
+      });
+    }
+    // Wind has no place of its own: each ear hears another stretch of it.
+    const pairs: [SoundName, number, () => BiquadFilterNode | undefined][] = [
+      ['air', 0, () => new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 600, Q: 0.5 })],
+      ['ears', 0, () => undefined],
+      ['whistle', 1, () => undefined],
+    ];
+    for (const [name, step, filter] of pairs) {
+      if (this.loops.has(`${name}0`) || !bank.get(name)) continue;
+      for (const side of [0, 1]) {
+        const pan = new StereoPannerNode(ctx, { pan: side ? 0.75 : -0.75 });
+        pan.connect(this.wind);
+        const voice = this.loop(ctx, bank.get(name, side * step)!, pan, filter());
+        voice.source.playbackRate.value = side ? 0.96 : 1;
+        this.loops.set(`${name}${side}`, voice);
       }
     }
-    const lasting: [string, SoundName, AudioNode, BiquadFilterNode?][] = [];
-    if (!this.loops.has('air')) lasting.push(['air', 'air', this.wind, new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 600, Q: 0.9 })]);
-    if (!this.loops.has('ears')) lasting.push(['ears', 'ears', this.wind]);
-    if (!this.loops.has('whistle')) lasting.push(['whistle', 'whistle', this.wind]);
-    for (const [key, name, to, filter] of lasting) {
-      const buffer = bank.get(name);
-      if (buffer) this.loops.set(key, this.loop(ctx, buffer, to, filter));
-    }
-    const [grass, leaves] = [bank.get('grass'), bank.get('leaves')];
-    if (grass && leaves && this.bushes.length === 0) {
+    if (this.bushes.length === 0 && bank.get('grass') && bank.get('leaves')) {
       for (let i = 0; i < 4; i++) {
         const angle = 0.6 + (i * Math.PI) / 2;
         const spot = new Spot(ctx, this.wind, this.ear.x, this.ear.y, this.ear.z);
@@ -332,17 +350,17 @@ export class SoundScape {
         this.bushes.push({ spot, dx: Math.cos(angle) * (3.5 + i), dz: Math.sin(angle) * (3.5 + i), grass: this.loop(ctx, a, spot.input).gain, leaves: this.loop(ctx, b, spot.input).gain, green: 0, stiff: 0.5 });
       }
     }
-    for (const [name, send] of [['cave', this.caveSend], ['bay', this.baySend]] as const) {
-      const buffer = this.echoes.has(name) ? null : bank.get(name);
-      if (!buffer) continue;
+    for (const [name, send] of [['caveEcho', this.caveSend], ['bayEcho', this.baySend]] as const) {
+      const take = this.echoes.has(name) ? null : bank.get(name);
+      if (!take) continue;
       this.echoes.add(name);
-      const echo = new ConvolverNode(ctx, { buffer: atRate(buffer, ctx.sampleRate) });
-      if (name === 'bay') send.connect(this.bayDelay).connect(echo);
+      const echo = new ConvolverNode(ctx, { buffer: atRate(take.buffer, ctx.sampleRate) });
+      if (name === 'bayEcho') send.connect(this.bayDelay).connect(echo);
       else send.connect(echo);
       echo.connect(this.used);
     }
-    const grind = bank.get('grinding');
-    if (grind && !this.grind) {
+    const grind = this.grind ? null : bank.get('grinding');
+    if (grind) {
       const spot = new Spot(ctx, this.tools, 0, 0, 0);
       this.grind = { spot, gain: this.loop(ctx, grind, spot.input).gain };
     }
@@ -350,18 +368,22 @@ export class SoundScape {
 
   // ---------------------------------------------------------------- the sea
 
-  private play(ctx: AudioContext, buffer: AudioBuffer, to: AudioNode, db: number, when: number, rate = 1, offset = 0): void {
+  /** `offset`: seconds of it that have already gone by. */
+  private play(ctx: AudioContext, take: Take, to: AudioNode, db: number, when: number, rate = 1, offset = 0): void {
     const now = ctx.currentTime;
-    const source = new AudioBufferSourceNode(ctx, { buffer, playbackRate: rate });
-    const gain = new GainNode(ctx, { gain: gainOf(db) });
-    if (offset > 0) {
-      // It had already begun: it comes up instead of cutting in.
+    const source = new AudioBufferSourceNode(ctx, { buffer: take.buffer, playbackRate: rate });
+    const loud = gainOf(db) * take.gain;
+    const gain = new GainNode(ctx, { gain: loud });
+    // One that had already begun comes up instead of cutting in.
+    const missed = Math.max(offset, (now - when) * rate);
+    if (missed > 0.02) {
       gain.gain.setValueAtTime(0, now);
-      gain.gain.linearRampToValueAtTime(gainOf(db), now + 0.5);
+      gain.gain.linearRampToValueAtTime(loud, now + 0.5);
     }
     source.connect(gain).connect(to);
     source.onended = () => gain.disconnect();
-    source.start(Math.max(now, when), offset);
+    const from = missed > 0.02 ? missed : 0;
+    if (from < take.for) source.start(Math.max(now, when), take.at + from, take.for - from);
   }
 
   private settleShores(ctx: AudioContext, sea: SeaState): void {
@@ -383,7 +405,13 @@ export class SoundScape {
       const spot = new Spot(ctx, this.sea, place.x, place.kind === 'breaker' ? 0.8 : 0.5, place.z);
       spot.screen = this.listening.screen(this.ear, spot);
       spot.hear(this.ear, now, true);
-      this.shores.set(key, { place, spot, came: -1, left: -1, gone: false });
+      let wash: Voice | null = null;
+      const small = place.kind !== 'breaker' && spot.far < 70 ? this.bank?.get('wash', place.cell) : null;
+      if (small) {
+        wash = this.loop(ctx, small, spot.input);
+        wash.source.playbackRate.value = 0.9 + 0.2 * Math.random();
+      }
+      this.shores.set(key, { place, spot, wash, came: -1, left: -1, gone: false });
     }
     for (const [key, s] of this.shores) {
       if (wanted.has(key)) continue;
@@ -392,6 +420,7 @@ export class SoundScape {
         s.gone = true;
         s.spot.until = now + 8;
       } else if (now > s.spot.until) {
+        s.wash?.source.stop();
         s.spot.drop();
         this.shores.delete(key);
       }
@@ -426,31 +455,40 @@ export class SoundScape {
       each(idx, now + due + late, 0);
       return idx;
     };
-    const vary = (): number => 0.94 + 0.12 * Math.random();
-    const sound = (name: SoundName, db: number, start: number, behind: number): void => {
-      const buffer = bank.pick(name);
-      if (buffer && behind < buffer.duration * 0.7) this.play(ctx, buffer, spot.input, db + spread, start, vary(), behind);
+    /** Puts the strongest moment of a recording `after` seconds past the moment that was arranged. */
+    const sound = (name: SoundName, db: number, start: number, behind: number, after = 0): void => {
+      const take = bank.pick(name);
+      if (!take) return;
+      const rate = 0.93 + 0.14 * Math.random();
+      const when = start + LEAD + after - take.lead / rate - behind;
+      if (behind > 0 && now - when > (take.for / rate) * 0.7) return;
+      this.play(ctx, take, spot.input, db + spread, when, rate);
+    };
+    const washed = (db: number): void => {
+      if (s.wash) glide(s.wash.gain.gain, s.gone ? 0 : gainOf(db), now, 0.8);
     };
 
     if (place.kind === 'breaker') {
-      s.came = arrange(front, TOPPLING, s.came, (idx, start, behind) => {
+      s.came = arrange(front, LEAD, s.came, (idx, start, behind) => {
         const high = height * waveSizeAt(place.x, place.z, idx);
         const breaking = ramp(0.26, 0.56, high / Math.max(coast.depth[place.cell], 0.12));
         if (breaking < 0.12) return;
-        sound(high < 0.7 ? 'breakerSmall' : high < 1.35 ? 'breakerMedium' : 'breakerBig', breakerLoudness(high) + 20 * Math.log10(breaking), start, behind);
+        sound(high < 0.62 ? 'breakerSmall' : high < 1.25 ? 'breakerMedium' : 'breakerBig', breakerLoudness(high) + 20 * Math.log10(breaking), start, behind);
       });
       return energyOf(breakerLoudness(height * 0.75) + spread - quiet - 4);
     }
 
     const strength = (idx: number): number => (0.5 + 0.5 * waveSizeAt(place.x, place.z, idx)) * (0.45 + 0.75 * energy) * (((0.55 + sea.wind) * sea.height) / 1.3);
     if (place.kind === 'rocks') {
-      s.came = arrange(0.28, 0.9, s.came, (idx, start, behind) => sound('lap', 77 + 20 * Math.log10(strength(idx)), start, behind));
+      washed(69 + 14 * Math.log10(strength(0) + 0.05));
+      s.came = arrange(0.28, LEAD, s.came, (idx, start, behind) => sound('lap', 78 + 20 * Math.log10(strength(idx)), start, behind));
       return energyOf(73 + spread - quiet);
     }
     // The sheet of water runs up for a third of the period and draws back during the rest (`tidalZone` in cliffGeology.ts).
-    s.came = arrange(0.1, -0.1, s.came, (idx, start, behind) => sound(place.stones > 0.5 ? 'stonesUp' : 'sandUp', 83 + 22 * Math.log10(strength(idx)), start, behind));
+    washed(67 + 14 * Math.log10(strength(0) + 0.05));
+    s.came = arrange(0.1, LEAD, s.came, (idx, start, behind) => sound(place.stones > 0.5 ? 'stonesUp' : 'sandUp', 82 + 22 * Math.log10(strength(idx)), start, behind, 1.1));
     if (place.stones > 0.5) {
-      s.left = arrange(0.5, 0, s.left, (idx, start, behind) => sound('stonesBack', 85 + 26 * Math.log10(strength(idx)), start, behind));
+      s.left = arrange(0.5, LEAD, s.left, (idx, start, behind) => sound('stonesBack', 82 + 26 * Math.log10(strength(idx)), start, behind, 1.0));
     }
     return energyOf(79 + spread - quiet);
   }
@@ -460,28 +498,29 @@ export class SoundScape {
     if (!this.from.state.water.spray) return;
     for (const rock of this.rocks) {
       const { site } = rock;
-      const { at, power } = this.from.spray.blowAt(site, time);
-      if (at <= rock.last || at - time > AHEAD) continue;
+      const { at, power } = this.from.spray.blowAt(site, time + LEAD);
+      if (at <= rock.last || at - time > LEAD + AHEAD) continue;
       rock.last = at;
       if (power <= 0) continue;
       const far = Math.max(3, Math.hypot(site.x - this.ear.x, 1.5 - this.ear.y, site.z - this.ear.z));
       const loud = 97 + 26 * Math.log10(power);
       // Those that would be lost in the rest are left out.
       if (loud - 20 * Math.log10(far) < 44 || this.passing.length > 14) continue;
-      const buffer = bank.pick(power > 0.75 ? 'blowBig' : 'blowSmall');
-      if (!buffer) continue;
-      this.once(ctx, buffer, this.sea, site.x, 1.5, site.z, loud, now + (at - time), 0.9 + 0.2 * Math.random());
+      const take = bank.pick(power > 0.75 ? 'blowBig' : 'blowSmall');
+      if (!take) continue;
+      const rate = (power > 1.3 ? 0.86 : 0.94) + 0.14 * Math.random();
+      this.once(ctx, take, this.sea, site.x, 1.5, site.z, loud, now + (at - time) - take.lead / rate, rate);
     }
   }
 
   /** A sound with a place of its own that goes when it ends. */
-  private once(ctx: AudioContext, buffer: AudioBuffer, to: AudioNode, x: number, y: number, z: number, db: number, when: number, rate = 1): Spot {
+  private once(ctx: AudioContext, take: Take, to: AudioNode, x: number, y: number, z: number, db: number, when: number, rate = 1): Spot {
     const spot = new Spot(ctx, to, x, y, z);
     spot.screen = this.listening.screen(this.ear, spot);
     spot.hear(this.ear, ctx.currentTime, true);
     const start = when + spot.far / SOUND_SPEED;
-    this.play(ctx, buffer, spot.input, db, start, rate);
-    spot.until = start + buffer.duration / rate + 0.2;
+    this.play(ctx, take, spot.input, db, start, rate);
+    spot.until = start + take.for / rate + 0.2;
     this.passing.push(spot);
     return spot;
   }
@@ -496,7 +535,10 @@ export class SoundScape {
         const screen = this.listening.screen(this.ear, { x: side.x, y: 0.5, z: side.z });
         // The coast goes on beyond the map.
         r.loud = 10 * Math.log10(energyOf(side.loud - screen.loss) + energyOf(33 + 12 * Math.log10(sea.height * (0.55 + sea.wind))));
-        glide(r.gain.gain, gainOf(r.loud), now, 0.8);
+        // A calm sea murmurs; a heavy one thunders.
+        const heavy = ramp(1.1, 2.6, sea.height * (0.55 + sea.wind));
+        glide(r.calm.gain, gainOf(r.loud) * Math.sqrt(1 - heavy), now, 0.8);
+        glide(r.heavy.gain, gainOf(r.loud) * Math.sqrt(heavy), now, 0.8);
         glide(r.dull.frequency, Math.min(20000 / (1 + side.far / AIR), screen.cut * 1.5, 6000), now, 0.8);
         r.spot.positionX.setTargetAtTime(side.x, now, 0.5);
         r.spot.positionY.setTargetAtTime(0, now, 0.5);
@@ -519,13 +561,17 @@ export class SoundScape {
     const speed = Math.max(0.5, (1 + 6 * state.windSpeed) * squall * Math.pow(Math.min(above, 60) / 2, 0.12) * lerp(0.35, 1, open));
     const over = (at: number, slope: number, from = 5): number => at + slope * Math.log10(speed / from);
 
-    const [air, ears, whistle] = ['air', 'ears', 'whistle'].map((k) => this.loops.get(k));
-    if (air) {
-      glide(air.gain.gain, gainOf(over(42, 44)), now, 0.35);
-      if (air.filter) glide(air.filter.frequency, 220 + 75 * speed, now, 0.4);
+    for (const side of [0, 1]) {
+      const [air, ears, whistle] = ['air', 'ears', 'whistle'].map((k) => this.loops.get(`${k}${side}`));
+      // Gusts do not reach both ears at once.
+      const own = 1 + 0.18 * (valueNoiseAt(time * 0.6, 21.3 + side * 40) - 0.5);
+      if (air) {
+        glide(air.gain.gain, gainOf(over(44, 44)) * own, now, 0.35);
+        if (air.filter) glide(air.filter.frequency, 320 + 130 * speed, now, 0.4);
+      }
+      if (ears) glide(ears.gain.gain, gainOf(over(43, 42)) * own, now, 0.25);
+      if (whistle) glide(whistle.gain.gain, speed > 7.5 ? gainOf(over(40, 58, 10)) * ramp(7.5, 10, speed) * own : 0, now, 0.5);
     }
-    if (ears) glide(ears.gain.gain, gainOf(over(46, 40)), now, 0.25);
-    if (whistle) glide(whistle.gain.gain, speed > 7.5 ? gainOf(over(36, 62, 10)) * ramp(7.5, 9, speed) : 0, now, 0.5);
 
     let sum = energyOf(over(42, 44)) + energyOf(over(46, 40) - 14);
     this.turn++;
@@ -545,6 +591,68 @@ export class SoundScape {
       if (touch > 0.01) sum += energyOf(loud + 20 * Math.log10(touch) - 20 * Math.log10(b.spot.far));
     });
     return sum;
+  }
+
+  /** Rain, from single drops to a downpour. Under a roof it is only heard outside. */
+  private raining(ctx: AudioContext, bank: SoundBank, now: number, roof: number): number {
+    const wet = rainFor(this.from.state.storm);
+    if (this.from.state.storm > 0) bank.wantStorm();
+    const names: SoundName[] = ['rainSoft', 'rainMid', 'rainHard'];
+    if (this.rain.length === 0) {
+      if (wet <= 0 || names.some((n) => !bank.get(n))) return 0;
+      for (let i = 0; i < 3; i++) {
+        const angle = 0.9 + (i * Math.PI * 2) / 3;
+        const spot = new PannerNode(ctx, { panningModel: 'HRTF', rolloffFactor: 0 });
+        const dull = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 16000, Q: 0.3 });
+        dull.connect(spot).connect(this.storm);
+        const gains = names.map((n) => {
+          const voice = this.loop(ctx, bank.get(n, i)!, dull);
+          voice.source.playbackRate.value = 0.95 + 0.05 * i;
+          return voice.gain;
+        });
+        this.rain.push({ spot, dull, dx: Math.cos(angle) * 5, dz: Math.sin(angle) * 5, gains });
+      }
+    }
+    const loud = 50 + 25 * Math.pow(wet, 0.8) - 13 * roof;
+    const mid = ramp(0.18, 0.42, wet);
+    const hard = ramp(0.52, 0.9, wet);
+    const share = [1 - mid, mid * (1 - hard), hard];
+    for (const r of this.rain) {
+      r.gains.forEach((g, k) => glide(g.gain, wet > 0 ? gainOf(loud - 4) * Math.sqrt(share[k]) : 0, now, 0.9));
+      glide(r.dull.frequency, lerp(16000, 1500, ramp(0.2, 0.8, roof)), now, 0.6);
+      r.spot.positionX.setTargetAtTime(this.ear.x + r.dx, now, 0.05);
+      r.spot.positionY.setTargetAtTime(this.ear.y + 1.5, now, 0.05);
+      r.spot.positionZ.setTargetAtTime(this.ear.z + r.dz, now, 0.05);
+    }
+    return wet > 0 ? energyOf(loud) : 0;
+  }
+
+  /** A bolt has struck: its thunder sets out from there. `power`: 1 for an ordinary one. */
+  public thunder(x: number, y: number, z: number, power: number): void {
+    const { ctx, bank } = this;
+    if (!ctx || !bank || ctx.state !== 'running') return;
+    const far = Math.max(60, Math.hypot(x - this.ear.x, y - this.ear.y, z - this.ear.z));
+    const take = bank.pick(far < 1300 ? 'thunderNear' : far < 3400 ? 'thunderMid' : 'thunderFar');
+    if (!take) return;
+    const now = ctx.currentTime;
+    const roof = this.listening.update(this.ear).roof;
+    const loud = 101 - 17 * Math.log10(Math.max(far, 250) / 400) + 12 * Math.log10(power) - 8 * roof;
+    const dull = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: Math.min(18000, 26000 / (1 + far / 420)) * (1 - 0.7 * roof), Q: 0.3 });
+    const out = new GainNode(ctx, { gain: 1 });
+    // The channel is kilometres long: it comes from its side of the sky, but not from a point.
+    const [px, pz] = [(x - this.ear.x) / far, (z - this.ear.z) / far];
+    for (const [turn, share, late] of [[0, 0.8, 0], [0.9, 0.42, 0.031], [-0.9, 0.42, 0.047]]) {
+      const [c, s] = [Math.cos(turn), Math.sin(turn)];
+      const pan = new PannerNode(ctx, {
+        panningModel: 'HRTF', rolloffFactor: 0,
+        positionX: this.ear.x + (px * c - pz * s) * 100, positionY: this.ear.y + 45, positionZ: this.ear.z + (px * s + pz * c) * 100,
+      });
+      const part = new GainNode(ctx, { gain: share });
+      out.connect(new DelayNode(ctx, { delayTime: late, maxDelayTime: 0.1 })).connect(part).connect(pan).connect(this.storm);
+    }
+    dull.connect(out);
+    this.play(ctx, take, dull, loud, now + far / SOUND_SPEED, 0.88 + 0.2 * Math.random());
+    window.setTimeout(() => out.disconnect(), (far / SOUND_SPEED + take.for * 1.3 + 1) * 1000);
   }
 
   private gustAt(x: number, z: number, time: number): number {
@@ -587,22 +695,18 @@ export class SoundScape {
     const { x, y, z } = this.ear;
     if (this.settings.animals > 0 && day > 0.2 && now > this.nextGull) this.gull(ctx, bank, now, calm, y);
 
-    if (day > 0.5 && calm > 0.7 && now > this.nextChat) {
-      this.nextChat = now + 14 - 34 * Math.log(1 - Math.random());
-      const angle = Math.random() * Math.PI * 2;
-      const far = 11 + 24 * Math.random();
-      const [px, pz] = [x + Math.cos(angle) * far, z + Math.sin(angle) * far];
-      const buffer = bank.pick('stonechat');
-      if (buffer && this.green(px, pz) > 0.5 && this.stiff(px, pz) > 0.4) this.once(ctx, buffer, this.animals, px, this.listening.ground(px, pz) + 1.6, pz, 82, now + 0.1);
-    }
-
     if (roof > 0.45 && now > this.nextDrip) {
       this.nextDrip = now - (0.9 / roof) * Math.log(1 - Math.random());
-      const buffer = bank.pick('drip');
+      const take = bank.pick('drip');
       const angle = Math.random() * Math.PI * 2;
       const far = 2.5 + 7 * Math.random();
-      if (buffer) this.once(ctx, buffer, this.tools, x + Math.cos(angle) * far, y - 1.2, z + Math.sin(angle) * far, 58 + 8 * Math.random(), now + 0.05, 0.85 + 0.4 * Math.random());
+      if (take) this.once(ctx, take, this.tools, x + Math.cos(angle) * far, y - 1.2, z + Math.sin(angle) * far, 58 + 8 * Math.random(), now + 0.05, 0.85 + 0.4 * Math.random());
     }
+
+    // Inside a cave by the sea the water never rests.
+    if (roof > 0.3 && !this.loops.has('cave') && bank.get('caveSea')) this.loops.set('cave', this.loop(ctx, bank.get('caveSea')!, this.sea));
+    const cave = this.loops.get('cave');
+    if (cave) glide(cave.gain.gain, roof > 0.3 ? gainOf(58 - 0.6 * Math.max(0, y - 3)) * ramp(0.3, 0.8, roof) : 0, now, 0.8);
 
     if (now > this.nextCrickets) {
       this.nextCrickets = now + 0.9;
@@ -631,9 +735,9 @@ export class SoundScape {
     b.z += b.vz * flown;
     b.since = now;
     const luck = Math.random();
-    const [name, loud]: [SoundName, number] = luck < 0.52 ? ['gullCall', 98] : luck < 0.72 ? ['gullLong', 101] : luck < 0.92 ? ['gullMew', 94] : ['gullAlarm', 95];
-    const buffer = bank.pick(name);
-    if (buffer && Math.hypot(b.x - x, b.z - z) < 260) this.once(ctx, buffer, this.animals, b.x, b.y, b.z, loud, now + 0.05, 0.95 + 0.1 * Math.random());
+    const [name, loud]: [SoundName, number] = luck < 0.6 ? ['gullCall', 97] : luck < 0.82 ? ['gullLong', 99] : ['gullMew', 93];
+    const take = bank.pick(name);
+    if (take && Math.hypot(b.x - x, b.z - z) < 260) this.once(ctx, take, this.animals, b.x, b.y, b.z, loud, now + 0.05, 0.95 + 0.1 * Math.random());
     // One long call often gets an answer.
     if (name === 'gullLong' && Math.random() < 0.55) {
       this.bird = null;
@@ -668,12 +772,12 @@ export class SoundScape {
       this.crickets.delete(key);
     }
     for (const [key, { x, z, n }] of nearest) {
-      const buffer = bank.get('cricket', n);
-      if (this.crickets.has(key) || !buffer) continue;
+      const take = bank.get('cricket', n);
+      if (this.crickets.has(key) || !take) continue;
       const spot = new Spot(ctx, this.animals, x, this.listening.ground(x, z) + 0.1, z);
       spot.screen = this.listening.screen(this.ear, spot);
       spot.hear(this.ear, now, true);
-      const { source, gain } = this.loop(ctx, buffer, spot.input);
+      const { source, gain } = this.loop(ctx, take, spot.input);
       source.playbackRate.value = 0.965 + 0.07 * ((n % 97) / 97);
       this.crickets.set(key, { spot, voice: gain, source, shy: 0 });
     }
