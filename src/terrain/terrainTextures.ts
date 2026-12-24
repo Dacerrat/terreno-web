@@ -140,7 +140,14 @@ export interface TurfTextures {
 }
 
 /** Ground of the real maps (scripts/paint-turf.py, paint-canopy.py); the island's grass scan is littered with leaves. */
-export async function loadTurf(): Promise<TurfTextures> {
+export function loadTurf(): Promise<TurfTextures> {
+  turf ??= fetchTurf();
+  turf.catch(() => (turf = null));
+  return turf;
+}
+let turf: Promise<TurfTextures> | null = null;
+
+async function fetchTurf(): Promise<TurfTextures> {
   const loader = new TextureLoader();
   const load = (name: string): Promise<Texture> => loader.loadAsync(`${import.meta.env.BASE_URL}textures/grass/${name}.webp`);
   const [diff, nor, canopy] = await Promise.all([load('turf_diff'), load('turf_nor'), load('canopy')]);

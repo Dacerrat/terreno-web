@@ -1,4 +1,4 @@
-import type { Camera } from 'three';
+import type { Camera, Material } from 'three';
 import {
   min,
   vec2,
@@ -32,6 +32,7 @@ import type Node from 'three/src/nodes/core/Node.js';
 import type { WebGPURenderer } from 'three/webgpu';
 import { BANK_HEIGHT, BANK_MEAN, uAirOn, uAirReach, uAirSky, uAirSun, uBanks } from './air.js';
 import type { AtmosphereUniforms } from './atmosphereParams.js';
+import { ClearSky } from './ClearSky.js';
 import { CloudMap } from './CloudMap.js';
 import { nightGlow, starsAt, uDark } from './night.js';
 import { rainThickness, uFlash, uFlashDir, uRain, uRainTime } from './storm.js';
@@ -44,11 +45,16 @@ import {
   type VolumetricCloudsNodes,
 } from './VolumetricClouds.js';
 
+/** Light of the air towards the horizon and around the sun, of the mist, of its banks and of the rain. */
+export type AirColours = Record<'horizon' | 'sun' | 'mist' | 'bank' | 'rain', Node<'vec3'>>;
+
 export interface SkyShaderNodes {
   clouds: VolumetricCloudsNodes;
   cloudMap: CloudMap;
-  /** Once per frame. `key` changes when someone picks another weather. */
-  /** `camera`: who looks at it, or null to have all of it ready. */
+  /**
+   * Once per frame, before anything that shows the sky. `key` changes when someone picks another weather. `camera`: who
+   * looks at it, or null to have all of it ready.
+   */
   updateClouds: (renderer: WebGPURenderer, time: number, key: string, camera: Camera | null) => void;
   computeAtmosphereScattering: (rayDir: Node<'vec3'>) => Node<'vec3'>;
   computeSkyRadiance: (
@@ -56,6 +62,8 @@ export interface SkyShaderNodes {
     includeSun?: boolean,
     includeClouds?: boolean,
   ) => Node<'vec3'>;
+  /** `computeSkyRadiance` without sun nor clouds but for a glimpse of them, and with one texture less. */
+  computeSkyOnTheSpot: (rayDir: Node<'vec3'>) => Node<'vec3'>;
   computeSkyRadianceForIBL: (rayDir: Node<'vec3'>) => Node<'vec3'>;
   computeCloudShadow: (worldPos: Node<'vec3'>) => Node<'float'>;
   applyAerialPerspective: (
@@ -63,7 +71,10 @@ export interface SkyShaderNodes {
     worldPos: Node<'vec3'>,
     camPos: Node<'vec3'>,
   ) => Node<'vec3'>;
-  createAerialFogNode: () => Node<'vec4'>;
+  createAerialFogNode: (solidToo: boolean) => Node<'vec4'>;
+  airColours: (dir: Node<'vec3'>) => AirColours;
+  /** What gets through the air between two points, and the light the air itself adds. */
+  airOver: (worldPos: Node<'vec3'>, camPos: Node<'vec3'>, colours?: AirColours) => { transmittance: Node<'vec3'>; inScatter: Node<'vec3'> };
   /** What a direction of view gets from the whole sky through what floats in the air: fog, and falling rain. */
   airLight: (viewDir: Node<'vec3'>) => { fog: Node<'vec3'>; rain: Node<'vec3'> };
   /** Blends the low sea fog into a sky colour seen along `viewDir` from the camera. */
@@ -259,12 +270,18 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
   const clouds = createVolumetricClouds(uniforms, computeLightTransmittance);
   const cloudMap = new CloudMap(clouds.computeClouds, clouds.wind, clouds.height, clouds.beginSky);
 
-  const computeBaseSkyWithSun = Fn(
+  /** Behind a closed deck there is no blue to show through. */
+  const clearSkyAlong = (dir: Node<'vec3'>): Node<'vec3'> =>
+    mix(mix(computeAtmosphereScattering(dir), computeFastHorizonColor(dir), overcast), nightGlow(dir, overcast), uDark);
+  const clearSky = new ClearSky(clearSkyAlong, uSunDir, () =>
+    [...uSunDir.value.toArray(), uHaze.value, uOzone.value, uCloudCoverage.value, uDark.value].join(),
+  );
+
+  /** `mapped`: read from `ClearSky` instead of worked out on the spot, for whoever has room for one more texture. */
+  const baseSkyWithSun = (mapped: boolean) => Fn(
     ([rd, includeSunFlag, sunPeakEnergy]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
       const upperDir = normalize(vec3(rd.x, max(rd.y, 0.006), rd.z));
-      // Behind a closed deck there is no blue to show through.
-      const sky = mix(computeAtmosphereScattering(upperDir), computeFastHorizonColor(upperDir), overcast).toVar();
-      sky.assign(mix(sky, nightGlow(upperDir, overcast), uDark));
+      const sky = (mapped ? clearSky.sample(upperDir) : clearSkyAlong(upperDir)).toVar();
 
       // True 0.53° angular-radius solar disk seamlessly melted into physical Mie aureole (ZERO sticker ring!)
       const cosSun = dot(rd, uSunDir);
@@ -280,6 +297,8 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       return sky;
     },
   );
+  const computeBaseSkyWithSun = baseSkyWithSun(true);
+  const computeBaseSkyOnTheSpot = baseSkyWithSun(false);
 
   /** Light of the clouds in front of the sky. In the dead of night they are shapes that hide the stars. */
   const cloudLight = (dir: Node<'vec3'>, seen: Node<'vec4'>): Node<'vec3'> =>
@@ -318,9 +337,9 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
   /**
    * Fast sky + 1-tap analytic cloud reflection (used for far ocean fallback & wet-sand mirror Fresnel!).
    */
-  const computeSkyRadianceClear = Fn(([rayDir, includeSunFlag]: [Node<'vec3'>, Node<'float'>]) => {
+  const skyRadianceClear = (mapped: boolean) => Fn(([rayDir, includeSunFlag]: [Node<'vec3'>, Node<'float'>]) => {
     const rd = normalize(rayDir);
-    const sky = computeBaseSkyWithSun(rd, includeSunFlag, float(18.0));
+    const sky = (mapped ? computeBaseSkyWithSun : computeBaseSkyOnTheSpot)(rd, includeSunFlag, float(18.0));
     const fastCloud = clouds.computeFastCloudReflection(rd);
     const withFastCloud = mix(sky, mix(vec3(fastCloud.x, fastCloud.y, fastCloud.z), nightGlow(rd, overcast).mul(0.72), uDark), fastCloud.w);
     const belowTint = withFastCloud.mul(vec3(0.45, 0.58, 0.72));
@@ -328,6 +347,8 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
 
     return mix(belowTint, withFastCloud, belowMix);
   });
+  const computeSkyRadianceClear = skyRadianceClear(true);
+  const computeSkyOnTheSpot = skyRadianceClear(false);
 
   const computeSkyRadiance = (
     rayDir: Node<'vec3'>,
@@ -395,17 +416,16 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
 
   /**
    * Low sea fog ("bruma marina"): exponential height fog, density rho0 * exp(-h / H) with H a few tens
-   * of metres, integrated analytically along the ray from the camera. Returns (fog colour, transmittance).
+   * of metres, integrated analytically along the ray from the camera. Returns (share of it that is banks, transmittance).
    * The first ~25 m stay clear so close-up rock keeps its contrast. Where the air is drawn as a volume (`AirVolume`) this is
    * only what lies beyond it: `from` metres. The same goes for banks of fog, of which only their mean is left here.
    */
-  const computeSeaMist = Fn(
-    ([dir, rayLen, camY, from]: [Node<'vec3'>, Node<'float'>, Node<'float'>, Node<'float'>]) => {
+  const mistOnTheWay = Fn(
+    ([dy, rayLen, camY, from]: [Node<'float'>, Node<'float'>, Node<'float'>, Node<'float'>]) => {
       const H = max(uSeaMistHeight, 1.0);
       // Balanced maritime mist for soft natural horizon transition without washing out deep navy sea
       const rho0 = uSeaMist.mul(0.0021);
       const L = max(rayLen.sub(max(from, 25.0)), 0.0);
-      const dy = dir.y;
       const height = max(camY.add(from.mul(dy)), 0.0);
       // ∫0^L exp(-(h0 + t dy)/H) dt  (limit L when the ray is horizontal), as the difference between its two ends: with
       // the first taken out as a factor it is nothing times infinity from a kilometre up.
@@ -418,14 +438,21 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       const thin = rho0.mul(along(H));
       const banks = uBanks.mul(BANK_MEAN).mul(along(float(BANK_HEIGHT)));
       const tau = thin.add(banks);
-      const transmittance = exp(tau.negate());
+      return vec2(banks.div(max(tau, 0.000001)), exp(tau.negate()));
+    },
+  );
 
-      // Mist colour: the horizon sky it scatters, brightened toward the sun (forward Mie).
-      const horizon = computeFastHorizonColor(normalize(vec3(dir.x, 0.02, dir.z)));
-      const sunTrans = computeLightTransmittance(float(0.05), uSunDir.y);
-      const forward = henyeyGreenstein(dot(dir, uSunDir), float(0.6)).mul(0.9);
-      const mistColor = horizon.mul(0.92).add(sunTrans.mul(forward).mul(0.35));
-      return vec4(mix(mistColor, bankLight(dir), banks.div(max(tau, 0.000001))), transmittance);
+  /** The horizon sky that the mist scatters, brightened toward the sun (forward Mie). */
+  const mistLight = (dir: Node<'vec3'>): Node<'vec3'> => {
+    const horizon = computeFastHorizonColor(normalize(vec3(dir.x, 0.02, dir.z)));
+    const forward = henyeyGreenstein(dot(dir, uSunDir), float(0.6)).mul(0.9);
+    return horizon.mul(0.92).add(computeLightTransmittance(float(0.05), uSunDir.y).mul(forward).mul(0.35));
+  };
+
+  const computeSeaMist = Fn(
+    ([dir, rayLen, camY, from]: [Node<'vec3'>, Node<'float'>, Node<'float'>, Node<'float'>]) => {
+      const seen = mistOnTheWay(dir.y, rayLen, camY, from);
+      return vec4(mix(mistLight(dir), bankLight(dir), seen.x), seen.y);
     },
   );
 
@@ -433,7 +460,19 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
   const rainLight = (dir: Node<'vec3'>, horizon: Node<'vec3'>): Node<'vec3'> =>
     horizon.mul(0.9).add(uFlash.mul(exp(dot(dir, uFlashDir).sub(1.0).mul(5.0)).mul(0.34).add(0.05)));
 
-  const computeAerialTransmittanceAndInScatter = (wPos: Node<'vec3'>, cPos: Node<'vec3'>) => {
+  /** The colours air takes along a direction of view: all that is costly in it, and smooth from one direction to the next. */
+  const airColours = (dir: Node<'vec3'>): AirColours => {
+    const sky = normalize(vec3(dir.x, max(dir.y, 0.01), dir.z));
+    // Physically matched horizon & directional solar Mie in-scattering (L_in)
+    const horizon = computeFastHorizonColor(sky);
+    const sun = computeLightTransmittance(float(0.05), uSunDir.y)
+      .mul(henyeyGreenstein(dot(dir, uSunDir), float(0.72)))
+      .mul(float(0.22).add(uHaze.mul(0.32)))
+      .mul(overcast.mul(-0.85).add(1.0)); // through a closed sky it does not get
+    return { horizon, sun, mist: mistLight(dir), bank: bankLight(dir), rain: rainLight(sky, horizon) };
+  };
+
+  const airOver = (wPos: Node<'vec3'>, cPos: Node<'vec3'>, colours?: AirColours): { transmittance: Node<'vec3'>; inScatter: Node<'vec3'> } => {
     const toWorld = wPos.sub(cPos);
     const dist = length(toWorld);
     const dir = toWorld.div(max(dist, 0.0001));
@@ -460,39 +499,27 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     const farFade = smoothstep(16000.0, 26000.0, dist);
     const transmittance = exp(tauTotal.negate()).mul(float(1.0).sub(farFade));
 
-    // Physically matched horizon & directional solar Mie in-scattering (L_in)
-    const skySampleDir = normalize(vec3(dir.x, max(dir.y, 0.01), dir.z));
-    const baseInScatterColor = computeFastHorizonColor(skySampleDir);
-    const sunTrans = computeLightTransmittance(float(0.05), uSunDir.y);
-    const miePhaseDir = henyeyGreenstein(dot(dir, uSunDir), float(0.72));
-    const sunInScatterBoost = sunTrans
-      .mul(miePhaseDir)
-      .mul(float(0.22).add(uHaze.mul(0.32)))
-      .mul(float(1.0).sub(farFade))
-      .mul(overcast.mul(-0.85).add(1.0)); // through a closed sky it does not get
-
-    const aerialInScatter = vec3(1.0, 1.0, 1.0)
-      .sub(transmittance)
-      .mul(baseInScatterColor.add(sunInScatterBoost));
-
     // Sea mist sits between the camera and the aerial-perspective haze.
     const from = airEnd(dir, cPos);
-    const mist = computeSeaMist(dir, dist, cPos.y, from);
+    const mist = mistOnTheWay(dir.y, dist, cPos.y, from).toVar();
     // And the rain in front of it all: less than a kilometre of view in a downpour.
     const rainT = exp(rainThickness().mul(max(dist.sub(max(from, 18.0)), 0.0)).negate());
-    const mistT = mist.w.mul(rainT);
-    const transmittanceWithMist = transmittance.mul(mistT);
-    const inScatter = aerialInScatter
-      .mul(mistT)
-      .add(mist.xyz.mul(float(1.0).sub(mist.w)).mul(rainT))
-      .add(rainLight(skySampleDir, baseInScatterColor).mul(rainT.oneMinus()));
+    const mistT = mist.y.mul(rainT);
 
-    return { transmittance: transmittanceWithMist, inScatter };
+    const c = colours ?? airColours(dir);
+    const inScatter = vec3(1.0)
+      .sub(transmittance)
+      .mul(c.horizon.add(c.sun.mul(farFade.oneMinus())))
+      .mul(mistT)
+      .add(mix(c.mist, c.bank, mist.x).mul(mist.y.oneMinus()).mul(rainT))
+      .add(c.rain.mul(rainT.oneMinus()));
+
+    return { transmittance: transmittance.mul(mistT), inScatter };
   };
 
   const applyAerialPerspectiveImpl = Fn(
     ([colorIn, wPos, cPos]: [Node<'vec3'>, Node<'vec3'>, Node<'vec3'>]) => {
-      const { transmittance, inScatter } = computeAerialTransmittanceAndInScatter(wPos, cPos);
+      const { transmittance, inScatter } = airOver(wPos, cPos);
       return colorIn.mul(transmittance).add(inScatter);
     },
   );
@@ -507,15 +534,14 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
 
   /**
    * Scene-level physical aerial perspective node: finalColor = output.rgb * T + L_in (preserves output.a!).
+   * `solidToo`: false leaves out what is solid, which gets it afterwards from `Haze`.
    */
-  const createAerialFogNode = (): Node<'vec4'> => {
-    const { transmittance, inScatter } = computeAerialTransmittanceAndInScatter(
-      positionWorld,
-      cameraPosition,
-    );
-    const finalRGB = output.rgb.mul(transmittance).add(inScatter);
-    return vec4(finalRGB.x, finalRGB.y, finalRGB.z, output.a);
-  };
+  const createAerialFogNode = (solidToo: boolean): Node<'vec4'> =>
+    (Fn as unknown as (f: (builder: { material: Material }) => Node<'vec4'>) => () => Node<'vec4'>)((builder) => {
+      if (!solidToo && !builder.material.transparent) return output;
+      const { transmittance, inScatter } = airOver(positionWorld, cameraPosition);
+      return vec4(output.rgb.mul(transmittance).add(inScatter), output.a);
+    })();
 
   const applySeaMistToSky = (skyColor: Node<'vec3'>, viewDir: Node<'vec3'>): Node<'vec3'> => {
     const from = airEnd(viewDir, cameraPosition);
@@ -540,14 +566,18 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     clouds,
     cloudMap,
     updateClouds: (renderer, time, key, camera) => {
+      clearSky.update(renderer);
       cloudMap.update(renderer, time, key, uSunDir.value.y, camera);
       clouds.updateShade(renderer, key);
     },
     computeAtmosphereScattering,
     computeSkyRadiance,
+    computeSkyOnTheSpot: (dir) => computeSkyOnTheSpot(dir, float(0.0)),
     computeSkyRadianceForIBL,
     computeCloudShadow: clouds.computeCloudShadow,
     applyAerialPerspective,
     createAerialFogNode,
+    airColours,
+    airOver,
   };
 }

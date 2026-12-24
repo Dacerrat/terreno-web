@@ -188,11 +188,11 @@
     }
     const passes = [...groups].map(([k, l]) => ({
       k, ms: med(l.map((a) => a.ms)), avg: l.reduce((s, a) => s + a.ms, 0) / fr.length,
-      passes: l[l.length >> 1].passes, draws: l[l.length >> 1].draws, tris: l[l.length >> 1].tris, inFrames: l.length / fr.length,
+      low: Math.min(...l.map((a) => a.ms)), passes: l[l.length >> 1].passes, draws: l[l.length >> 1].draws, tris: l[l.length >> 1].tris, inFrames: l.length / fr.length,
     }));
     return {
       cmd: Object.fromEntries(Object.entries(B.cmd).map(([k, v]) => [k, +(v / fr.length).toFixed(1)])), nPasses: Math.round(n / fr.length), draws: fr[fr.length - 1].reduce((a, p) => a + p.draws, 0),
-      frames: fr.length, sum: med(sums), main: med(mains), gpu: med(totals), gpuMax: Math.max(...totals), wall, cpu: med(B.rafMs), cpuMax: Math.max(...B.rafMs), passes,
+      frames: fr.length, sum: med(sums), main: med(mains), /* the best frame: what counts while another program uses the chip as well */ low: { main: Math.min(...mains), sum: Math.min(...sums) }, gpu: med(totals), gpuMax: Math.max(...totals), wall, cpu: med(B.rafMs), cpuMax: Math.max(...B.rafMs), passes,
       materials: (() => { // draws/tris per pipeline in every multi-draw pass of the last frame
         const o = {};
         for (const p of fr[fr.length - 1]) if (p.draws > 1) { const t = (o[p.target] ??= {}); for (const [k, v] of Object.entries(p.by)) { const m = k.replace(/_\d+$/, '').replace(/^renderPipeline_/, ''); const e = (t[m] ??= [0, 0]); e[0] += v[0]; e[1] += v[1]; } }

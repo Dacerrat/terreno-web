@@ -20,7 +20,7 @@ const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'terrenoweb-gpubench-'));
 const child = spawn(edge, ['--headless=new', `--remote-debugging-port=${dbg}`, `--user-data-dir=${profile}`,
   '--enable-unsafe-webgpu', '--enable-webgpu-developer-features', '--ignore-gpu-blocklist', '--force-high-performance-gpu',
   '--disable-backgrounding-occluded-windows',
-  '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--disable-features=CalculateNativeWinOcclusion',
+  '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--disable-features=CalculateNativeWinOcclusion,UseEcoQoSForBackgroundProcess',
   ...(process.env.BENCH_VSYNC ? [] : ['--disable-frame-rate-limit', '--disable-gpu-vsync']), `--window-size=${width},${height}`, '--no-first-run', 'about:blank'], { stdio: 'ignore' });
 // Never hang: the whole run is capped (BENCH_TIMEOUT seconds, default 60 per view).
 const killAll = () => { child.kill(); try { fs.rmSync(profile, { recursive: true, force: true }); } catch { /* locked */ } };
@@ -118,7 +118,7 @@ try {
     const t0 = Date.now();
     await send('Page.navigate', { url: `http://localhost:${port}/?${process.env.BENCH_LIVE ? 'view' : 'benchmark'}=${view}&profile=1${extra}` });
     let ok = false;
-    while (Date.now() - t0 < 120000 && !ok) { await sleep(250); ok = await evaluate(process.env.BENCH_LIVE ? `!!window.__tw && !document.getElementById('loading')` : `document.body?.dataset?.renderReady === 'true'`).catch(() => false); }
+    while (Date.now() - t0 < 120000 && !ok) { await sleep(250); ok = await evaluate(process.env.BENCH_LIVE ? `!!window.__tw && (document.getElementById('loading')?.classList.contains('done') ?? true)` : `document.body?.dataset?.renderReady === 'true'`).catch(() => false); }
     if (!ok) { console.log(`${view}: no llegó a renderReady`, errors.slice(0, 3)); continue; }
     if (view === views[0]) console.log('GPU:', await evaluate('window.__gpuBench.adapter'));
     console.log(`\n${view}: listo en ${((Date.now() - t0) / 1000).toFixed(1)} s`);

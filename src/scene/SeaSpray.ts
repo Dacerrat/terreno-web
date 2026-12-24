@@ -40,9 +40,9 @@ import {
   vec2,
   vec3,
   vec4,
-  viewportDepthTexture,
 } from 'three/tsl';
 import { SpriteNodeMaterial } from 'three/webgpu';
+import { depthSoFar } from '../core/depthSoFar.js';
 import type Node from 'three/src/nodes/core/Node.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
@@ -124,7 +124,7 @@ export class SeaSpray {
 
   constructor(
     private readonly world: KarstSDFWorld,
-    private readonly uniforms: AtmosphereUniforms,
+    uniforms: AtmosphereUniforms,
     private readonly windDir: HorizonWater['uWindDir'],
     private readonly getNotchDepth: () => number,
     /** See `SkyEnvironmentIBL.skyLight`. */
@@ -226,7 +226,7 @@ export class SeaSpray {
     const water = look.x.mul(smoothstep(worn, worn.add(0.42), look.y));
 
     // Soft where it meets rock or sea instead of a hard straight cut.
-    const sceneViewZ = perspectiveDepthToViewZ(viewportDepthTexture(), cameraNear, cameraFar);
+    const sceneViewZ = perspectiveDepthToViewZ(depthSoFar, cameraNear, cameraFar);
     const soft = clamp(positionView.z.sub(sceneViewZ).div(varying(pick(0.7, 0.35, 0.5, 2.4))), 0.0, 1.0);
 
     // Drops turn back at the top: until then there is nothing falling.

@@ -36,7 +36,6 @@ import { tremble, veer } from './wind.js';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import { uWet } from '../atmosphere/storm.js';
 import { random } from '../rocks/stoneMaterial.js';
-import { valueNoise2D } from '../terrain/cliffGeology.js';
 import { PlantedMaterial } from '../terrain/PlantedMaterial.js';
 import { SCALE } from './grassCells.js';
 

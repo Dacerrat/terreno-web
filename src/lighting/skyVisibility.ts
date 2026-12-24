@@ -1,3 +1,4 @@
+import { shared } from '../core/shared.js';
 import {
   ClampToEdgeWrapping,
   Color,
@@ -9,7 +10,7 @@ import {
   UnsignedByteType,
   type Vector3,
 } from 'three';
-import { clamp, float, max, mix, smoothstep, texture, texture3D, uniform, varying, vec2, vec3 } from 'three/tsl';
+import { clamp, float, max, mix, smoothstep, texture, texture3D, varying, vec2, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
@@ -82,9 +83,9 @@ const skyVolume = makeVolume();
 const seaSunTex = makeSeaSun();
 
 /** Warm light bounced off sunlit rock and sand into enclosed spaces (radiance per unit albedo). */
-export const uBounceLight = uniform(new Color(0, 0, 0));
+export const uBounceLight = shared(new Color(0, 0, 0));
 /** 0 → 1 fade after the first bake, so the effect eases in instead of popping. */
-const uSkyVisBlend = uniform(0.0);
+const uSkyVisBlend = shared(0.0);
 
 /** 1 inside the map, 0 out of it: there nothing is known, and the last value of its edge would go on in stripes. */
 const known = (posW: Node<'vec3'>): Node<'float'> => smoothstep(HALF - 2.0, HALF - 46.0, max(posW.x.abs(), posW.z.abs()));

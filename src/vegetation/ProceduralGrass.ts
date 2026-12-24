@@ -1,3 +1,4 @@
+import { shared } from '../core/shared.js';
 import {
   Box3,
   BufferAttribute,
@@ -17,6 +18,7 @@ import {
   TextureLoader,
   Vector3,
 } from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   attribute,
   cameraPosition,
@@ -45,9 +47,7 @@ import {
   smoothstep,
   sqrt,
   step,
-  texture,
   transformNormalToView,
-  uniform,
   uv,
   varying,
   vec2,
@@ -55,7 +55,7 @@ import {
   vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
-import { MeshPhysicalNodeMaterial, type WebGPURenderer } from 'three/webgpu';
+import { type MeshBasicNodeMaterial, MeshPhysicalNodeMaterial, type WebGPURenderer } from 'three/webgpu';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import type { VegetationState } from '../core/state.js';
 import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
@@ -65,6 +65,7 @@ import { REAL_SALT_DROP, SPRAY_SALT, valueNoise2D } from '../terrain/cliffGeolog
 import { gustNode, leanNode, tremble, veer } from './wind.js';
 import type { Paint } from '../sculpt/paint.js';
 import { fieldAt, fieldColour, grassHeight, grassPatches, HAY, HEDGE, meadowColour, patchTint, PLANTED_BELT, type WildCover, wildCover } from '../terrain/landCover.js';
+import { coverFirst } from './coverFirst.js';
 import { FarScrub, HANDOVER } from './FarScrub.js';
 import { NearGrass } from './NearGrass.js';
 import { moundSprays, uprightSprays } from './sprays.js';
@@ -74,6 +75,8 @@ import { uWet } from '../atmosphere/storm.js';
 import { LIGHT } from '../core/device.js';
 import { fitToDevice } from '../terrain/terrainTextures.js';
 import { StillGroup } from '../core/StillGroup.js';
+import { picture as finely } from '../render/finer.js';
+import { scrubPictures } from './scrubPictures.js';
 
 export interface GrassStats {
   activeChunks: number;
@@ -536,19 +539,27 @@ function createUprightGeometry(near: boolean): BufferGeometry {
   return buildCurvedClusterGeometry(cards, UV_WHOLE, 0.3, 0.78, 0.56);
 }
 
-/** A loose group of tall flowers, each two crossed cards. */
-function createFlowerGeometry(): BufferGeometry {
-  const cards: CardSpec[] = [];
+/**
+ * A loose group of tall flowers, each two crossed cards; and after them the same group for the distance, of one flat and
+ * broader card each. Which of the two is drawn is a matter of `drawRange`: the first so many indices, or the rest.
+ */
+function createFlowerGeometry(): { shape: BufferGeometry; nearCount: number } {
   const at = [[0.05, -0.04, 1.0], [0.34, 0.2, 0.78], [-0.24, 0.31, 0.9], [-0.37, -0.22, 0.66], [0.16, -0.42, 0.84]];
-  at.forEach(([x, z, h], i) => {
-    for (const cross of [0, 1.57]) {
-      cards.push({
-        offsetX: x, offsetY: -0.02, offsetZ: z, yaw: i * 1.31 + cross, pitch: 0.03 + (i % 3) * 0.03,
-        width: h * 0.17, height: h, bendZ: 0.03, cupZ: 0, segsX: 1, segsY: 3, phase: i * 1.3, flipU: i % 2 === 1,
-      });
-    }
-  });
-  return buildCurvedClusterGeometry(cards, UV_WHOLE, 0.2, 0.6, 0.7);
+  const group = (crossed: number[], wide: number, segsY: number): BufferGeometry =>
+    buildCurvedClusterGeometry(
+      at.flatMap(([x, z, h], i) =>
+        crossed.map((cross) => ({
+          offsetX: x, offsetY: -0.02, offsetZ: z, yaw: i * 1.31 + cross, pitch: 0.03 + (i % 3) * 0.03,
+          width: h * wide, height: h, bendZ: 0.03, cupZ: 0, segsX: 1, segsY, phase: i * 1.3, flipU: i % 2 === 1,
+        })),
+      ),
+      UV_WHOLE,
+      0.2,
+      0.6,
+      0.7,
+    );
+  const near = group([0, 1.57], 0.17, 2);
+  return { shape: mergeGeometries([near, group([0], 0.25, 1)]), nearCount: near.index!.count };
 }
 
 /** Added to the tone of its field, this marks a tuft of grass that takes its colour from there. */
@@ -619,7 +630,7 @@ interface ScrubKit extends PlantAtlas {
   moundFar: BufferGeometry;
   uprightNear: BufferGeometry;
   uprightFar: BufferGeometry;
-  flower: BufferGeometry;
+  flower: ReturnType<typeof createFlowerGeometry>;
   mounds: MeshPhysicalNodeMaterial;
   uprights: MeshPhysicalNodeMaterial;
   moundsNear: MeshPhysicalNodeMaterial;
@@ -661,10 +672,11 @@ const MEADOW_LOD_DIST = 48.0 * SEEN;
 const MEADOW_MAX_DIST = 185.0 * SEEN;
 const PLUME_MAX_DIST = 128.0 * SEEN;
 const GROUNDCOVER_MAX_DIST = 44.0; // Ultra-dense close-up carpet ring ONLY (< 44 m)
-const SHRUB_LOD_DIST = 76.0 * SEEN; // Cap shadow-casting shrub LOD0 at 76 m -> +10-15 FPS in wide views!
+const SHRUB_LOD_DIST = LIGHT ? 14.0 : 76.0; // Cap shadow-casting shrub LOD0 at 76 m -> +10-15 FPS in wide views!
 const SHRUB_MAX_DIST = 460.0 * SEEN; // Extended to 460 m -> distant islands keep real 3D scrub volume!
 const FERN_MAX_DIST = 96.0 * SEEN;
 const FLOWER_MAX_DIST = 110.0 * SEEN;
+const FLOWER_LOD_DIST = 10.0 * SEEN;
 const LOD_HYSTERESIS = 5.0;
 
 /**
@@ -716,16 +728,16 @@ export class ProceduralGrass {
   /** Set on real maps: closed scrub in patches (see landCover.ts), also on slopes of up to ~50 degrees, and fields. */
   private land: RealLand | null = null;
   /** Reflection of the sky on leaves. Full strength veils plants with grey when the light comes from behind them. */
-  private readonly uShine = uniform(1.0);
+  private readonly uShine = shared(1.0);
   /**
    * 1 on real maps. Short grass shows only the tips of its picture there: squashed whole, it would be all streaks. And
    * from afar a meadow is one soft colour instead of a pattern of dark tufts.
    */
-  private readonly uReal = uniform(0.0);
+  private readonly uReal = shared(0.0);
   /** Colour of the low plants relative to the island's deep green turf. */
-  private readonly uTurfTint = uniform(new Vector3(1, 1, 1));
-  public readonly uHeightScale = uniform(1.0);
-  public readonly uWindStrength = uniform(1.0);
+  private readonly uTurfTint = shared(new Vector3(1, 1, 1));
+  public readonly uHeightScale = shared(1.0);
+  public readonly uWindStrength = shared(1.0);
 
   private readonly atlasAlbedo: Texture;
   private readonly atlasNormal: Texture;
@@ -747,6 +759,8 @@ export class ProceduralGrass {
   private scrub: ScrubKit | null = null;
   private readonly makeMaterial: (kind: SpeciesKind, atlas: PlantAtlas, far?: boolean, sprays?: boolean) => MeshPhysicalNodeMaterial;
   private readonly farPlanted = new WeakMap<Mesh, PlantedSpecies>();
+  /** What goes before the plants of a material (see `coverFirst`), if anything. */
+  private readonly covers = new Map<MeshPhysicalNodeMaterial, MeshBasicNodeMaterial>();
   private paint: Paint | null = null;
   private readonly nearGrass: NearGrass;
   private strataAngleRad = 0;
@@ -793,14 +807,14 @@ export class ProceduralGrass {
       this.createBotanicalMaterial(kind, uSunDir, uTime, uWindSpeed, uWindDir, skyShader, atlas, far, sprays);
 
     const loader = new TextureLoader();
-    this.atlasAlbedo = loader.load(`${import.meta.env.BASE_URL}textures/foliage/atlas_albedo.png`, fitToDevice);
+    this.atlasAlbedo = loader.load(`${import.meta.env.BASE_URL}textures/foliage/atlas_albedo.webp`, fitToDevice);
     this.atlasAlbedo.colorSpace = SRGBColorSpace;
     this.atlasAlbedo.wrapS = ClampToEdgeWrapping;
     this.atlasAlbedo.wrapT = ClampToEdgeWrapping;
     this.atlasAlbedo.minFilter = LinearMipmapLinearFilter;
     this.atlasAlbedo.anisotropy = 4;
 
-    this.atlasNormal = loader.load(`${import.meta.env.BASE_URL}textures/foliage/atlas_normal.png`, fitToDevice);
+    this.atlasNormal = loader.load(`${import.meta.env.BASE_URL}textures/foliage/atlas_normal.webp`, fitToDevice);
     this.atlasNormal.colorSpace = NoColorSpace;
     this.atlasNormal.wrapS = ClampToEdgeWrapping;
     this.atlasNormal.wrapT = ClampToEdgeWrapping;
@@ -1051,8 +1065,8 @@ export class ProceduralGrass {
       const cut = varying(mix(float(1.0), shown, this.uReal), 'vFolCut');
       uvCoord = vec2(uvCoord.x, float(UV_GRASS_LUSH.v1).sub(float(UV_GRASS_LUSH.v1).sub(uvCoord.y).mul(cut)));
     }
-    const atlasSample = texture(scrub?.albedo ?? this.atlasAlbedo, uvCoord);
-    const normSample = texture(scrub?.normal ?? this.atlasNormal, uvCoord).xyz.mul(2.0).sub(1.0);
+    const atlasSample = finely(scrub?.albedo ?? this.atlasAlbedo, uvCoord);
+    const normSample = finely(scrub?.normal ?? this.atlasNormal, uvCoord).xyz.mul(2.0).sub(1.0);
 
     // Coverage-preserving mipmap alpha boost: prevents fine grass & shrub twigs from thinning out at 60-300 m!
     const alphaBoost = float(1.0).add(
@@ -1337,6 +1351,18 @@ export class ProceduralGrass {
     if (this.land) mesh.layers.set(ROCK_DETAIL_LAYER);
     mesh.visible = initiallyVisible;
     mesh.matrixAutoUpdate = false;
+    const cover = this.covers.get(material);
+    if (cover) {
+      const first = new Mesh(geo, cover);
+      first.name = `${name}_Cover`;
+      first.castShadow = mesh.castShadow;
+      mesh.castShadow = false;
+      first.renderOrder = mesh.renderOrder;
+      mesh.renderOrder += 0.1;
+      first.layers.mask = mesh.layers.mask;
+      first.matrixAutoUpdate = false;
+      mesh.add(first);
+    }
     return mesh;
   }
 
@@ -1933,7 +1959,7 @@ export class ProceduralGrass {
           );
     const uprightPair = kit ? pair(uprights, kit.uprightNear, kit.uprightFar, kit.uprights, kit.uprightsNear, 'VegUpright') : null;
     const flowerMesh = kit
-      ? this.buildSingleMesh(kit.flower, kit.flowers, flowers.count, flowers.posYaw, flowers.normalAO, flowers.colony, bMin, bMax, `VegFlower_${slotKey}`, false)
+      ? this.buildSingleMesh(kit.flower.shape, kit.flowers, flowers.count, flowers.posYaw, flowers.normalAO, flowers.colony, bMin, bMax, `VegFlower_${slotKey}`, false)
       : null;
     const fernMesh = this.buildSingleMesh(
       this.fernGeo,
@@ -2083,16 +2109,18 @@ export class ProceduralGrass {
     terrainChunkMeshes: readonly Mesh[],
     densityScale: number,
     strataAngleDeg: number,
+    /** Which to plant at once: the others follow, a few per frame. All of them if left out. */
+    first?: (chunk: Mesh) => boolean,
   ): GrassStats {
     const t0 = performance.now();
     this.clearAll();
     this.replant.clear();
 
     if (this.enabled && densityScale > 0.01) {
-      for (let i = 0; i < terrainChunkMeshes.length; i++) {
-        this.rebuildChunkFromTerrainMesh(terrainChunkMeshes[i], densityScale, strataAngleDeg);
+      for (const m of [...terrainChunkMeshes, ...this.around]) {
+        if (!first || first(m)) this.rebuildChunkFromTerrainMesh(m, densityScale, strataAngleDeg, this.around.includes(m));
+        else this.replant.add(m.name);
       }
-      for (const m of this.around) this.rebuildChunkFromTerrainMesh(m, densityScale, strataAngleDeg, true);
     }
 
     return this.refreshStats(performance.now() - t0);
@@ -2106,17 +2134,9 @@ export class ProceduralGrass {
     const activeNames = new Set(this.around.map((m) => m.name));
     for (const m of terrainChunkMeshes) {
       activeNames.add(m.name);
-      const sphere = m.geometry.boundingSphere;
-      if (!sphere) continue;
-      const r = sphere.radius;
-      if (
-        sphere.center.x + r >= bounds.minX - 2.0 &&
-        sphere.center.x - r <= bounds.maxX + 2.0 &&
-        sphere.center.z + r >= bounds.minZ - 2.0 &&
-        sphere.center.z - r <= bounds.maxZ + 2.0
-      ) {
-        this.replant.add(m.name);
-      }
+      if (!m.geometry.boundingBox) m.geometry.computeBoundingBox();
+      const { min, max } = m.geometry.boundingBox!;
+      if (max.x > bounds.minX - 1 && min.x < bounds.maxX + 1 && max.z > bounds.minZ - 1 && min.z < bounds.maxZ + 1) this.replant.add(m.name);
     }
     for (const [key, entry] of this.chunks) {
       if (!activeNames.has(key)) {
@@ -2138,13 +2158,13 @@ export class ProceduralGrass {
     for (const name of this.replant) {
       this.replant.delete(name);
       const mesh = terrainChunkMeshes.find((m) => m.name === name);
-      if (mesh) this.rebuildChunkFromTerrainMesh(mesh, densityScale, strataAngleDeg);
+      const around = mesh ? undefined : this.around.find((m) => m.name === name);
+      if (mesh ?? around) this.rebuildChunkFromTerrainMesh((mesh ?? around)!, densityScale, strataAngleDeg, !mesh);
       if (performance.now() - t0 > budgetMs) return;
     }
     this.refreshStats(performance.now() - t0);
   }
 
-  /** Pictures and shapes of the plants of real maps. Call before `setRealGround`. */
   /** What was planted by hand. */
   public setPaint(paint: Paint): void {
     this.paint = paint;
@@ -2161,21 +2181,19 @@ export class ProceduralGrass {
     return this.paint?.any ? this.paint.cover(x, z, own) : own;
   }
 
+  /** Pictures and shapes of the plants of real maps. Call before `setRealGround`. */
   public async loadScrub(): Promise<void> {
     if (this.scrub) return;
-    const loader = new TextureLoader();
-    const load = async (name: string, colorSpace: typeof SRGBColorSpace | typeof NoColorSpace): Promise<Texture> => {
-      const t = await loader.loadAsync(`${import.meta.env.BASE_URL}textures/foliage/${name}.webp`);
-      fitToDevice(t);
-      t.colorSpace = colorSpace;
-      t.minFilter = LinearMipmapLinearFilter;
-      t.anisotropy = 4;
-      return t;
-    };
-    const [albedo, normal] = await Promise.all([load('scrub_albedo', SRGBColorSpace), load('scrub_normal', NoColorSpace)]);
-    const atlas = { albedo, normal };
+    const atlas = await scrubPictures();
+    if (this.scrub) return;
     const moundFar = createShrubFarGeometry(UV_WHOLE);
     const uprightFar = createUprightGeometry(false);
+    // Not on phones: their chips draw in another way, where this brings nothing.
+    const leafy = (kind: SpeciesKind): MeshPhysicalNodeMaterial => {
+      const material = this.makeMaterial(kind, atlas, false, true);
+      if (!LIGHT) this.covers.set(material, coverFirst(material));
+      return material;
+    };
     this.scrub = {
       ...atlas,
       far: new FarScrub(
@@ -2202,8 +2220,8 @@ export class ProceduralGrass {
       flower: createFlowerGeometry(),
       mounds: this.makeMaterial('shrub', atlas),
       uprights: this.makeMaterial('upright', atlas),
-      moundsNear: this.makeMaterial('shrub', atlas, false, true),
-      uprightsNear: this.makeMaterial('upright', atlas, false, true),
+      moundsNear: leafy('shrub'),
+      uprightsNear: leafy('upright'),
       flowers: this.makeMaterial('flower', atlas),
     };
   }
@@ -2275,6 +2293,12 @@ export class ProceduralGrass {
       show(entry.shrubFarMesh, scrub && !entry.isShrubNear, d, SHRUB_MAX_DIST, THINNING.shrub);
       show(entry.uprightFarMesh, scrub && !entry.isShrubNear, d, SHRUB_MAX_DIST, THINNING.upright);
       show(entry.flowerMesh, true, d, FLOWER_MAX_DIST, THINNING.flower);
+      if (entry.flowerMesh?.visible) {
+        const { geometry } = entry.flowerMesh;
+        const { nearCount } = this.scrub!.flower;
+        if (d < FLOWER_LOD_DIST) geometry.setDrawRange(0, nearCount);
+        else geometry.setDrawRange(nearCount, geometry.index!.count - nearCount);
+      }
       show(entry.fernMesh, true, d, FERN_MAX_DIST, THINNING.fern);
       show(entry.frondMesh, d < BRACKEN_NEAR, d, BRACKEN_NEAR, THINNING.fern);
 

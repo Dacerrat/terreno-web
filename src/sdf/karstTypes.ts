@@ -138,3 +138,6 @@ export interface KarstWorldSnapshot {
   /** What was planted by hand (see `Paint`). */
   paint?: Float32Array;
 }
+
+/** Scrub also grows on the land around the editable square, this far out, metres. */
+export const PLANTED_BELT = 192;

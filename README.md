@@ -32,7 +32,7 @@ Editor de costas en tiempo real, en el navegador: dibuja cordilleras, cabos y ca
 - **Interfaz de cámara de campo vintage (EN / ES)**: menú LCD estilo cámara digital retro gastada con 7 pestañas y **selector de idioma `EN | ES` en vivo** arriba a la derecha (inglés por defecto). La cámara no atraviesa el terreno.
 - **Océano espectral FFT (GPU)** en 3 cascadas (`128×128`), refracción en espacio de pantalla con profundidad óptica Beer-Lambert, reflejos planares, Specular AA (Toksvig), frentes de rompiente con *swash* sincronizado sobre la arena mojada y **salpicaduras** contra las rocas.
 - **Vegetación atlántica**: prado, tojo, brezo, helechos y flores que se reparten según el relieve, la pendiente y el abrigo. Las rachas de viento cruzan el campo en manchas: cada planta cede, se pasa un poco y vuelve, y el sonido sigue a la misma racha.
-- **Luz, cielo y óptica fotográfica**: cielo físico Rayleigh/Mie + **nubes volumétricas 3D (Nubis)** con sombras proyectadas e IBL (PMREM), sombras solares en cascada (CSM), visibilidad del cielo sobre el SDF, ciclo día/noche opcional y suite de **Cámara & Óptica** en `PostFX` (GTAO, antialiasing temporal con reescalado, Bloom HDR, **AgX Punchy**, auto-exposición en cuevas, halation físico, velo solar, viñeteo $\cos^4$, nitidez RCAS, distorsión de barril + aberración cromática opcionales y grano de sensor a 24 Hz).
+- **Luz, cielo y óptica fotográfica**: cielo físico Rayleigh/Mie + **nubes volumétricas 3D (Nubis)** con sombras proyectadas e IBL (PMREM), sombras solares en cascada (CSM), visibilidad del cielo sobre el SDF, ciclo día/noche opcional y suite de **Cámara & Óptica** en `PostFX` (GTAO, antialiasing temporal con reescalado, Bloom HDR, **AgX Punchy**, auto-exposición en cuevas, halation físico, velo solar, viñeteo $\cos^4$, nitidez a elegir entre cinco (pestaña `ÓPT`), distorsión de barril + aberración cromática opcionales y grano de sensor a 24 Hz).
 - **Tiempo y hora a elegir**: despejado, nubes y claros, nublado, niebla, temporal o tormenta, a cualquier hora, hasta la noche cerrada. El sol se desplaza hasta la hora elegida y el objetivo se abre solo cuando falta luz. El oleaje va de la calma chicha al temporal violento, con el mar reventando contra la roca a más de veinte metros de altura. En la pestaña `CIELO` se ajusta cada valor por separado.
 - **Volver al mapa original** (pestaña `MAPA`): quita todo lo esculpido en menos de un segundo, porque solo se rehacen los trozos cambiados. Otro botón restaura todas las opciones. Los dos se pueden deshacer.
 - **Sonido con grabaciones reales** montado como en los juegos: un fondo de mar en cuatro direcciones, la orilla más cercana, cada rompiente, resaca de cantos y golpe contra la roca en el sitio y el momento en que se ve (con el retraso de la distancia), viento distinto en cada oído, hierba que suena con la racha que la mueve, gaviotas, grillos, lluvia y truenos. Los bucles no tienen costura y ninguna toma se repite dos veces seguidas. El acantilado tapa el mar, y cuevas y calas devuelven eco. Empieza al primer clic; `M` lo silencia y la pestaña `SONIDO` regula cada parte.
@@ -40,6 +40,7 @@ Editor de costas en tiempo real, en el navegador: dibuja cordilleras, cabos y ca
 - **Tormenta de verdad**: la lluvia empapa roca, arena y plantas, corre por las paredes, llena charcos que reflejan el cielo y abre anillos en el agua, y no moja bajo arcos ni cuevas. A partir de dos tercios hay rayos: guía, descarga y réplicas, con la luz y las sombras que arrojan sobre la costa, el brillo en el mar y el trueno que llega según la distancia.
 - **Hierba brizna a brizna** alrededor de la cámara: la gráfica elige cuáles se ven, las ensancha y aclara con la distancia y a unos 90 m deja paso a las matas pintadas. Se arquean, se tumban en remolinos, se mueven con las rachas y vuelven a crecer donde se esculpe.
 - **Paisaje hasta el horizonte**: alrededor de los 768 m editables sigue la costa, con su oleaje, sus campos con setos y sus bosques, y tierra adentro las colinas crecen hasta la sierra.
+- **Fluidez antes que píxeles**: con la resolución en automático se dibujan menos píxeles de los que tiene la pantalla y el antialiasing temporal pone el resto. Busca 120 FPS sin que se note en la imagen, y solo baja más si no llega a 60. En una RTX 4060 a 1440p ronda los 105–115.
 - **Guardar y exportar**: autoguardado en IndexedDB, guardar/cargar escenas `.terreno` (también arrastrando archivos a la ventana) y exportación de la malla a `.glb` desde la pestaña `SYS`.
 
 ## Controles
@@ -70,7 +71,7 @@ En móviles y tabletas:
 | Tiempo, hora, oleaje y lluvia | Botón de la nube |
 | Salir del modo cine | Un toque |
 
-Hace falta un navegador con WebGPU ([situación actual](https://web.dev/blog/webgpu-supported-major-browsers)): Chrome 121 con Android 12, o iOS 26, o posteriores. Los móviles usan una versión ligera (menos sombras, sin reflejo de la costa en el mar, detalle más cercano); se cambia en `SYS › Calidad` o con `?quality=light|full`.
+Hace falta un navegador con WebGPU ([situación actual](https://web.dev/blog/webgpu-supported-major-browsers)): Chrome 121 con Android 12, o iOS 26, o posteriores. Los móviles usan una versión ligera (menos sombras, detalle más cercano y una malla rápida que se afina sola nada más cargar); se cambia en `SYS › Calidad` o con `?quality=light|full`.
 
 ### Parámetros de URL
 
@@ -91,6 +92,7 @@ npm run build      # comprobación TypeScript + build de producción en dist/
 Scripts de apoyo (Windows, Microsoft Edge headless con WebGPU):
 
 - `node scripts/capture-benchmark.mjs <nombre> [puerto] [vista] [sculpt]`: captura un render determinista en `renders/` y mide FPS en reposo y esculpiendo. Con `BENCH_QUERY` se añaden parámetros (p. ej. `BENCH_QUERY="t=2.4&hora=19"` o `BENCH_QUERY="profile=1"` junto a `PROFILE_FILE=scripts/profile-parts.js`).
+- `node scripts/gpu-bench.mjs [puerto] [vista] [ancho x alto]`: milisegundos de gráfica de cada pasada. Con `BENCH_FILE=scripts/gpu-bench-parts.js` dice cuánto cuesta cada cosa (suelo, plantas, mar, reflejo…), aunque otro programa esté usando la gráfica.
 - `node scripts/record-demo.mjs [puerto] [carpeta]`: graba la demo animada (necesita `ffmpeg`).
 - `node scripts/build-island.mjs`: vuelve a crear Isla Brava a partir de `scripts/island.ts`, donde están dibujados su costa, sus cumbres y sus valles.
 - `node scripts/build-real-map.mjs`: crea un mapa con el relieve real de cualquier sitio de España.
@@ -100,12 +102,12 @@ Scripts de apoyo (Windows, Microsoft Edge headless con WebGPU):
 ```text
 src/
   main.ts              arranque, escena y bucle de render WebGPU
-  core/                HUD, cámara WASD/Órbita, menú LCD vintage, i18n (EN/ES), pinceles, sincronía y guardado (.terreno/.glb)
-  sdf/                 mundo SDF kárstico, LUT 3D de fractura, Dual Contouring QEF, arcos/farallones/bufones/islotes/grutas
+  core/                HUD, cámara WASD/Órbita, menú LCD vintage, i18n (EN/ES), carga en paralelo, sincronía y guardado (.terreno/.glb)
+  sdf/                 mundo SDF kárstico, LUT 3D de fractura, Dual Contouring QEF en varios hilos, mallas ligeras para la distancia
   terrain/             shader geológico cantábrico, texturas PBR y modo heightmap GPU
   sculpt/              pinceles, relieves con erosión, ríos y cascadas, plantas pintadas y deshacer
   scene/               océano espectral FFT (GPU), ríos, lluvia, rayos, salpicaduras y el paisaje de alrededor
-  render/              PostFX fotográfico (GTAO, Bloom, Halation, Glare, AgX Punchy, RCAS, antialiasing temporal, grano)
+  render/              PostFX fotográfico (GTAO, Bloom, Halation, Glare, AgX Punchy, nitidez, antialiasing temporal, grano) y resolución automática
   lighting/            visibilidad del cielo y sombra del sol trazadas sobre el SDF
   audio/               mezcla 3D de las grabaciones (public/sounds) según lo que hay alrededor y lo que hace el mar
   atmosphere/          cielo físico, nubes volumétricas 3D, niebla marina, sol CSM, ciclo día/noche e IBL

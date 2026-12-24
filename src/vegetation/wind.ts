@@ -1,13 +1,14 @@
+import { shared } from '../core/shared.js';
 import type { Vector2 } from 'three';
-import { clamp, dot, max, pow, smoothstep, uniform, vec2 } from 'three/tsl';
+import { dot, max, pow, smoothstep, vec2 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { valueNoise2D } from '../terrain/cliffGeology.js';
 import { wildHash } from '../terrain/landCover.js';
 import { NOISE_LATTICE_SIZE } from '../terrain/noiseLattice.js';
 
 /** Metres that the air has gone since the start, and a second of it: patterns that travel with it never jump. */
-const uGone = uniform(0);
-const uPace = uniform(5);
+const uGone = shared(0);
+const uPace = shared(5);
 
 /** Metres a second at which gusts run over the ground, for a wind of 0 (calm) to 1.3 (gale). */
 const paceOf = (wind: number): number => 2.2 + 6.4 * wind;
@@ -61,9 +62,6 @@ export const tremble = (time: Node<'float'>, own: Node<'float'>, at: Node<'float
 /** A slow turning aside of the wind, -1 to 1, that changes from place to place. */
 export const veer = (xz: Node<'vec2'>, time: Node<'float'>): Node<'float'> =>
   dot(xz, vec2(0.23, 0.17)).sub(time.mul(0.8)).add(dot(xz, vec2(0.09, -0.13)).add(time.mul(0.31)).sin().mul(2.2)).sin();
-
-/** What a leaning plant gives in, once it is far over: it cannot lean for ever. */
-export const givesIn = (lean: Node<'float'>): Node<'float'> => clamp(lean, -0.4, 1.25);
 
 const HALF = NOISE_LATTICE_SIZE / 2;
 const lattice = (i: number, j: number): number => wildHash(((i + HALF) & (NOISE_LATTICE_SIZE - 1)) - HALF, ((j + HALF) & (NOISE_LATTICE_SIZE - 1)) - HALF);

@@ -7,11 +7,9 @@ import {
   dot,
   float,
   floor,
-  Fn,
   fract,
   If,
   length,
-  mat3,
   max,
   min,
   mix,
@@ -45,6 +43,7 @@ import {
 } from './landCover.js';
 import { DETAIL } from '../core/device.js';
 import { onlyWhere, type Three } from './onlyWhere.js';
+import { uFinerStep } from '../render/finer.js';
 
 /** Real width of the photographed surfaces, metres. Sampling them at any other size makes the cliff look like a model. */
 export const PALE_ROCK_SIZE = 4.3;
@@ -225,7 +224,7 @@ function rockGrain(
   const byX = step(max(n.y, n.z), n.x);
   const byY = step(n.z, n.y).mul(byX.oneMinus());
   const flat = (v: Node<'vec3'>): Node<'vec2'> => mix(mix(v.xy, v.xz, byY), v.zy, byX).div(0.8);
-  const read = texture(scan, flat(p).add(vec2(byX, byY).mul(0.37))).grad(flat(dx), flat(dy)).xyz;
+  const read = texture(scan, flat(p).add(vec2(byX, byY).mul(0.37))).grad(flat(dx).mul(uFinerStep), flat(dy).mul(uFinerStep)).xyz;
   const light = clamp(dot(read, vec3(0.299, 0.587, 0.114)).div(0.36), 0.42, 1.5);
   return mix(float(1.0), light, smoothstep(17.0, 4.0, camDist).mul(0.72));
 }
@@ -348,7 +347,7 @@ export interface CanopyView {
 export function canopyAt(o: CanopyView, fine: Node<'float'>): { light: Node<'float'>; tilt: Node<'vec3'> } {
   const k = fine.div(CANOPY_SIZE);
   const read = (x: Node<'float'>, z: Node<'float'>): Node<'vec2'> =>
-    texture(o.cover, o.xz.mul(k).add(vec2(x, z).div(CANOPY_SIZE))).grad(o.dx.mul(k), o.dy.mul(k)).zw;
+    texture(o.cover, o.xz.mul(k).add(vec2(x, z).div(CANOPY_SIZE))).grad(o.dx.mul(k).mul(uFinerStep), o.dy.mul(k).mul(uFinerStep)).zw;
   const here = read(float(0.0), float(0.0)).toVar();
   const e = max(float(0.3), pixelSize(o.camDist).mul(fine));
   const slope = vec2(read(e, float(0.0)).y, read(float(0.0), e).y).sub(here.y).mul(CANOPY_TOP).div(e);
@@ -417,7 +416,7 @@ function paintPlants(o: CanopyView & { pasture: Node<'float'>; scan: Node<'vec3'
   const field = fieldNode(xz, 0.9);
   const { vary, wide } = grassPatches(xz);
   // Bushes push into the openings and fields beside them.
-  const bush = texture(o.cover, xz.div(CANOPY_SIZE)).grad(o.dx.div(CANOPY_SIZE), o.dy.div(CANOPY_SIZE)).w.sub(0.16);
+  const bush = texture(o.cover, xz.div(CANOPY_SIZE)).grad(o.dx.div(CANOPY_SIZE).mul(uFinerStep), o.dy.div(CANOPY_SIZE).mul(uFinerStep)).w.sub(0.16);
   const glade = smoothstep(0.3, 0.7, cover.glade.sub(bush.mul(0.9)));
   const open = mix(glade, field.hedge.oneMinus(), pasture);
   const top = canopyAt(o, mix(float(1.5), float(4.0), step(0.5, open)));

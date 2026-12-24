@@ -1,3 +1,4 @@
+import { shared } from '../core/shared.js';
 import {
   Box3,
   BufferGeometry,
@@ -10,7 +11,7 @@ import {
   Vector3,
 } from 'three';
 import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
-import { attribute, uniform } from 'three/tsl';
+import { attribute } from 'three/tsl';
 import type { MeshStandardNodeMaterial } from 'three/webgpu';
 import { TERRAIN_HALF_WORLD } from '../terrain/TerrainGPU.js';
 import type { TerrainTextures } from '../terrain/terrainTextures.js';
@@ -122,9 +123,9 @@ export class CliffRocksGPU {
   private readonly cobbleLayer: CompactRockLayer;
   private readonly pebbleLayer: CompactRockLayer;
 
-  private readonly uStrataAngleRad = uniform((68 * Math.PI) / 180);
-  public readonly uDebugRed = uniform(0.0);
-  private readonly uLayeredRock = uniform(0.0);
+  private readonly uStrataAngleRad = shared((68 * Math.PI) / 180);
+  public readonly uDebugRed = shared(0.0);
+  private readonly uLayeredRock = shared(0.0);
 
   private readonly tmpMat = new Matrix4();
   private readonly tmpUp = new Vector3();

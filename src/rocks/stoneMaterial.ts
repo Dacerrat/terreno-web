@@ -12,7 +12,6 @@ import {
   positionLocal,
   positionWorld,
   smoothstep,
-  texture,
   uv,
   varying,
   vec2,
@@ -24,6 +23,7 @@ import { applyIntertidalZone, valueNoise2D } from '../terrain/cliffGeology.js';
 import { soak } from '../atmosphere/storm.js';
 import { skyVisibilityVertex } from '../lighting/skyVisibility.js';
 import { PEBBLE_REACH, STONE_REACH } from '../terrain/landCover.js';
+import { picture } from '../render/finer.js';
 
 /** Height over width of worn stones. */
 export const FLAT = 0.62;
@@ -68,7 +68,7 @@ export function stoneMaterial(
   }
 
   // The photograph gives the grain and the veins; each stone its own colour (the instance's, multiplied by three).
-  const scan = texture(albedo, uv()).xyz;
+  const scan = picture(albedo, uv() as unknown as Node<'vec2'>).xyz;
   const grain = clamp(dot(scan, vec3(0.299, 0.587, 0.114)).div(light), 0.3, 2.1);
   const chroma = mix(vec3(1.0), scan.div(dot(scan, vec3(0.333))).clamp(0.6, 1.5), 0.22);
   const vStone = varying(stone, 'vStone');
@@ -111,7 +111,7 @@ export function stoneMaterial(
   m.roughnessNode = clamp(soaked.rough, 0.21, 0.95);
   m.metalnessNode = float(0.0);
   m.aoNode = tidal.ao;
-  m.normalNode = normalMap(texture(normals, uv()), vec2(0.9, 0.9));
+  m.normalNode = normalMap(picture(normals, uv() as unknown as Node<'vec2'>), vec2(0.9, 0.9));
   return m;
 }
 

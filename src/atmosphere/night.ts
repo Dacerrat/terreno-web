@@ -1,9 +1,10 @@
-import { dFdx, dFdy, dot, exp, floor, fract, length, max, mix, normalize, pow, sin, smoothstep, step, uniform, vec3 } from 'three/tsl';
+import { shared } from '../core/shared.js';
+import { dFdx, dFdy, dot, exp, floor, fract, length, max, mix, normalize, pow, sin, smoothstep, step, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { DARKEST_DEG, NIGHT_FLOOR_DEG } from './solarPosition.js';
 
 /** 0 by day and through the twilight, 1 in the dead of night: no moon, and next to no light. */
-export const uDark = uniform(0);
+export const uDark = shared(0);
 
 /** The model of the sky ends with the blue of dusk. From there on it only gets darker, up to here. */
 export function darknessFor(elevationDeg: number): number {

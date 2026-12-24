@@ -35,42 +35,24 @@
     },
     GTAO: { off: () => { tw.state.postfx.ao = false; }, on: () => { tw.state.postfx.ao = true; } },
     bloom: { off: () => { tw.state.postfx.bloom = false; }, on: () => { tw.state.postfx.bloom = true; } },
-    SMAA: { off: () => { tw.state.postfx.smaa = false; }, on: () => { tw.state.postfx.smaa = true; } },
+    antialias: { off: () => { tw.state.postfx.antialias = 'none'; }, on: () => { tw.state.postfx.antialias = 'temporal'; } },
     'terrain: near mat': {
-      off: () => { for (const m of tw.karstTerrain.getChunkMeshes()) m.material = tw.karstTerrain.farMaterial; },
-      on: () => { for (const m of tw.karstTerrain.getChunkMeshes()) m.material = tw.karstTerrain.material; tw.karstTerrain.updateChunkMaterialLOD(tw.camera.position); },
+      off: () => { const kt = tw.karstTerrain; kt.batch.near.material = kt.farMaterial; },
+      on: () => { const kt = tw.karstTerrain; kt.batch.near.material = kt.material; },
     },
-    // Cost of the terrain's own shading: chunks drawn with a flat lit material instead.
+    // Cost of the terrain's own shading: a flat lit material instead.
     'terrain shader': {
       off: () => {
         const kt = tw.karstTerrain;
         if (!tw.plainMat) { tw.plainMat = new kt.farMaterial.constructor(); tw.plainMat.color.set(0x8a8070); }
-        for (const m of kt.getChunkMeshes()) m.material = tw.plainMat;
+        kt.batch.near.material = kt.batch.far.material = tw.plainMat;
       },
-      on: () => {
-        const kt = tw.karstTerrain;
-        for (const m of kt.getChunkMeshes()) m.material = kt.material;
-        kt.updateChunkMaterialLOD(tw.camera.position);
-      },
+      on: () => { const kt = tw.karstTerrain; kt.batch.setMaterials(kt.material, kt.farMaterial); },
     },
-    // Saved by NOT having a depth pre-pass under the terrain (negative = the pre-pass helps).
-    'no terrain prepass': {
-      off: () => {
-        const kt = tw.karstTerrain;
-        if (!tw.prepass) {
-          const dm = new kt.farMaterial.constructor();
-          dm.colorWrite = false;
-          tw.prepass = kt.getChunkMeshes().map((m) => {
-            const t = new m.constructor(m.geometry, dm);
-            t.position.copy(m.position); t.quaternion.copy(m.quaternion); t.scale.copy(m.scale);
-            t.renderOrder = -100; t.frustumCulled = m.frustumCulled;
-            m.parent.add(t);
-            return t;
-          });
-        }
-        for (const t of tw.prepass) t.visible = true;
-      },
-      on: () => { if (tw.prepass) for (const t of tw.prepass) t.visible = false; },
+    // Negative = the depth pre-pass under the terrain helps.
+    'terrain prepass': {
+      off: () => { tw.karstTerrain.batch.depth.layers.mask = 0; },
+      on: () => { tw.karstTerrain.batch.depth.layers.mask = tw.karstTerrain.batch.near.layers.mask; },
     },
     'aerial fog': {
       off: () => { tw.fogSaved = tw.scene.fogNode; tw.scene.fogNode = null; },

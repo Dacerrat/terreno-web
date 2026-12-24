@@ -5,7 +5,6 @@ import {
   fbm2D3,
   mix,
   sdCapsule,
-  smax,
   smin,
   valueNoise2D,
   valueNoise3D,

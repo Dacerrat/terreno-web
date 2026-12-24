@@ -274,13 +274,6 @@ export class StoneArchManager {
     return true;
   }
 
-  public undoLast(): boolean {
-    const last = this.arches.pop();
-    if (!last) return false;
-    this.disposeGroup(last);
-    return true;
-  }
-
   public clearAll(): void {
     while (this.arches.length > 0) {
       const arch = this.arches.pop()!;

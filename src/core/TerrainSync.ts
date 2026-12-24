@@ -1,3 +1,4 @@
+import type { Mesh } from 'three';
 import type { WebGPURenderer } from 'three/webgpu';
 import type { SunLighting } from '../atmosphere/SunLighting.js';
 import type { BeachStones } from '../rocks/BeachStones.js';
@@ -12,7 +13,7 @@ import {
   TERRAIN_WORLD_SIZE,
   type TerrainGPU,
 } from '../terrain/TerrainGPU.js';
-import type { CoastalWaves } from '../scene/CoastalWaves.js';
+import type { HorizonWater } from '../scene/HorizonWater.js';
 import type { TerrainMesh } from '../terrain/TerrainMesh.js';
 import type { ProceduralGrass } from '../vegetation/ProceduralGrass.js';
 import { BoundsXZ } from './BoundsXZ.js';
@@ -29,8 +30,15 @@ export interface TerrainSystems {
   intertidalSkerries: IntertidalSkerries;
   proceduralGrass: ProceduralGrass;
   sunLighting: SunLighting;
-  coastalWaves: CoastalWaves;
+  sea: HorizonWater;
 }
+
+/** What the options say about the ground. */
+export const karstParams = ({ terrain }: AtmosphereState): KarstSDFParams => ({
+  strataAngleRad: (terrain.strataAngleDeg * Math.PI) / 180,
+  fractureStrength: terrain.sdfFracture,
+  notchDepth: terrain.sdfNotchDepth,
+});
 
 /**
  * Keeps everything derived from the terrain in step with it: waterline/ground heightmaps for the ocean,
@@ -69,11 +77,7 @@ export class TerrainSync {
   }
 
   getKarstParams(): KarstSDFParams {
-    return {
-      strataAngleRad: (this.state.terrain.strataAngleDeg * Math.PI) / 180,
-      fractureStrength: this.state.terrain.sdfFracture,
-      notchDepth: this.state.terrain.sdfNotchDepth,
-    };
+    return karstParams(this.state);
   }
 
   syncTerrainModeVisibility(): void {
@@ -83,6 +87,8 @@ export class TerrainSync {
     intertidalSkerries.setVisible(this.isSDF && t.showTerrain);
     proceduralGrass.setEnabled(this.isSDF && t.showTerrain && this.state.vegetation.enabled);
     terrainMesh.mesh.visible = !this.isSDF && t.showTerrain;
+    // That other ground is only known to the graphics chip.
+    if (!this.isSDF) this.sys.sea.setGround(null);
     const hotbar = document.getElementById('tool-hotbar');
     if (hotbar) {
       hotbar.style.opacity = '1';
@@ -129,7 +135,7 @@ export class TerrainSync {
     this.groundBounds.reset();
     this.lastGroundHeight = ground;
     this.sys.terrainGPU.uploadHeightmapData(waterline);
-    this.sys.coastalWaves.setHeights(waterline);
+    this.sys.sea.setGround(waterline);
     this.sys.terrainGPU.uploadGroundHeightmapData(ground);
   }
 
@@ -140,7 +146,8 @@ export class TerrainSync {
     this.sys.sunLighting.markShadowDirty();
   }
 
-  rebuildAllGrass(): void {
+  /** `first`: see `ProceduralGrass.rebuildAllFromChunks`. */
+  rebuildAllGrass(first?: (chunk: Mesh) => boolean): void {
     const { proceduralGrass, karstTerrain } = this.sys;
     proceduralGrass.setEnabled(
       this.isSDF && this.state.terrain.showTerrain && this.state.vegetation.enabled,
@@ -150,6 +157,7 @@ export class TerrainSync {
         karstTerrain.getChunkMeshes(),
         this.state.vegetation.density,
         this.state.terrain.strataAngleDeg,
+        first,
       );
     } else {
       proceduralGrass.clearAll();
@@ -157,9 +165,9 @@ export class TerrainSync {
   }
 
   /** Same as `rebuildKarstAndSyncWater`, spread over many frames behind a progress bar. */
-  async rebuildKarstInSteps(onProgress: (fraction: number) => Promise<void>): Promise<void> {
+  async rebuildKarstInSteps(onProgress: (fraction: number) => Promise<void>, plantFirst?: (chunk: Mesh) => boolean): Promise<void> {
     await this.sys.karstTerrain.rebuildAllChunksInSteps(this.sys.karstWorld, this.getKarstParams(), onProgress);
-    this.syncAfterRebuild();
+    this.syncAfterRebuild(plantFirst);
   }
 
   rebuildKarstAndSyncWater(): void {
@@ -167,11 +175,11 @@ export class TerrainSync {
     this.syncAfterRebuild();
   }
 
-  private syncAfterRebuild(): void {
+  private syncAfterRebuild(plantFirst?: (chunk: Mesh) => boolean): void {
     this.sys.intertidalSkerries.syncFromFootprints(this.sys.karstWorld.skerries);
     if (this.isSDF) {
       this.syncWaterAndRocks();
-      this.rebuildAllGrass();
+      this.rebuildAllGrass(plantFirst);
     }
   }
 
@@ -347,7 +355,9 @@ export class TerrainSync {
     if (this.isSDF) {
       const settled = karstTerrain.settle(karstWorld, this.getKarstParams());
       if (settled) {
-        this.grassBounds.expand(settled);
+        // Not as far as the pieces beside it, which are as they were.
+        const { minX, maxX, minZ, maxZ } = settled;
+        this.grassBounds.expand({ minX: minX + 3, maxX: maxX - 3, minZ: minZ + 3, maxZ: maxZ - 3 });
         this.grassDirtyPending = true;
         sunLighting.markShadowsStaggeredDirty();
       }

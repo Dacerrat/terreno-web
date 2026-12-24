@@ -1,4 +1,4 @@
-import { BufferAttribute, BufferGeometry, type Camera, Color, type DirectionalLight, type Light, Mesh, Vector2 } from 'three';
+import { type Camera, Color, type DirectionalLight, type Light, Mesh, Vector2 } from 'three';
 import {
   abs,
   cameraFar,
@@ -7,6 +7,8 @@ import {
   cameraViewMatrix,
   clamp,
   cos,
+  dFdx,
+  dFdy,
   dot,
   exp,
   float,
@@ -37,115 +39,24 @@ import {
   vec2,
   vec3,
   vec4,
-  viewportDepthTexture,
   viewportSharedTexture,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshStandardNodeMaterial, type WebGPURenderer } from 'three/webgpu';
+import { depthSoFar } from '../core/depthSoFar.js';
 import type { AtmosphereUniforms } from '../atmosphere/atmosphereParams.js';
 import { rainRings, rainSplashes, uRain } from '../atmosphere/storm.js';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import type { WaterSettingsState } from '../core/state.js';
-import { TERRAIN_HALF_WORLD, TerrainGPU } from '../terrain/TerrainGPU.js';
+import { hash21, valueNoise2D } from '../terrain/cliffGeology.js';
+import { TERRAIN_HALF_WORLD, type TerrainGPU } from '../terrain/TerrainGPU.js';
 import { breakerNoise, CoastalWaves, coastalClock, coastalWaveFoam, coastalWaveSurface, sampleCoastalField } from './CoastalWaves.js';
 import { createCellularFoamTexture } from './foamTexture.js';
 import { FFT_CASCADE_LENGTHS, SpectralOceanFFT } from './SpectralOceanFFT.js';
 
+import { SeaMesh } from './seaMesh.js';
 import { seaSkyVisibilityAt, seaSunVisibilityAt } from '../lighting/skyVisibility.js';
-const hash21 = Fn(([p]: [Node<'vec2'>]) => {
-  const p3 = fract(vec3(p.x, p.y, p.x).mul(0.1031)).toVar();
-  p3.addAssign(dot(p3, vec3(p3.y, p3.z, p3.x).add(33.33)));
-  return fract(p3.x.add(p3.y).mul(p3.z));
-});
-
-const valueNoise2D = Fn(([p]: [Node<'vec2'>]) => {
-  const i = floor(p);
-  const f = fract(p);
-  const u = f.mul(f).mul(float(3.0).sub(f.mul(2.0)));
-  return mix(
-    mix(hash21(i), hash21(i.add(vec2(1.0, 0.0))), u.x),
-    mix(hash21(i.add(vec2(0.0, 1.0))), hash21(i.add(vec2(1.0, 1.0))), u.x),
-    u.y,
-  );
-});
-
-/**
- * Seamless nested-density ocean mesh (180x180 -> 64.8k triangles, 0 T-junctions):
- * - Dense coastal core (|u| <= 0.72 -> ±460 m at ~3.5 m vertex spacing) for crisp trochoidal swells
- * - Cubic outer horizon skirt expanding smoothly from 460 m out to 27 km, where the haze has swallowed all of it: from
- *   high up its edge would show otherwise
- */
-function createNestedOceanGeometry(segments = 180): BufferGeometry {
-  const vertsPerSide = segments + 1;
-  const vertCount = vertsPerSide * vertsPerSide;
-  const positions = new Float32Array(vertCount * 3);
-  const normals = new Float32Array(vertCount * 3);
-  const uvs = new Float32Array(vertCount * 2);
-
-  const mapAxis = (u: number): number => {
-    const s = u < 0 ? -1.0 : 1.0;
-    const a = Math.abs(u);
-    const coreBreak = 0.72;
-    const coreHalfM = 460.0;
-    const farHalfM = 27000.0;
-    if (a <= coreBreak) {
-      return s * (a / coreBreak) * coreHalfM;
-    }
-    const t = (a - coreBreak) / (1.0 - coreBreak);
-    return s * (coreHalfM + Math.pow(t, 3.0) * (farHalfM - coreHalfM));
-  };
-
-  let pIdx = 0;
-  let uvIdx = 0;
-  for (let iz = 0; iz <= segments; iz++) {
-    const vz = (iz / segments) * 2.0 - 1.0;
-    const wz = mapAxis(vz);
-    for (let ix = 0; ix <= segments; ix++) {
-      const ux = (ix / segments) * 2.0 - 1.0;
-      const wx = mapAxis(ux);
-      positions[pIdx] = wx;
-      positions[pIdx + 1] = 0.0;
-      positions[pIdx + 2] = wz;
-
-      normals[pIdx] = 0.0;
-      normals[pIdx + 1] = 1.0;
-      normals[pIdx + 2] = 0.0;
-      pIdx += 3;
-
-      uvs[uvIdx] = ix / segments;
-      uvs[uvIdx + 1] = iz / segments;
-      uvIdx += 2;
-    }
-  }
-
-  const indices = new Uint32Array(segments * segments * 6);
-  let iIdx = 0;
-  for (let iz = 0; iz < segments; iz++) {
-    const row0 = iz * vertsPerSide;
-    const row1 = (iz + 1) * vertsPerSide;
-    for (let ix = 0; ix < segments; ix++) {
-      const a = row0 + ix;
-      const b = row0 + ix + 1;
-      const c = row1 + ix;
-      const d = row1 + ix + 1;
-      indices[iIdx++] = a;
-      indices[iIdx++] = c;
-      indices[iIdx++] = b;
-      indices[iIdx++] = b;
-      indices[iIdx++] = c;
-      indices[iIdx++] = d;
-    }
-  }
-
-  const geom = new BufferGeometry();
-  geom.setAttribute('position', new BufferAttribute(positions, 3));
-  geom.setAttribute('normal', new BufferAttribute(normals, 3));
-  geom.setAttribute('uv', new BufferAttribute(uvs, 2));
-  geom.setIndex(new BufferAttribute(indices, 1));
-  geom.computeBoundingBox();
-  geom.computeBoundingSphere();
-  return geom;
-}
+import { picture, pictureWhere } from '../render/finer.js';
 
 /** Size of the mirrored picture beside the one on screen. */
 const MIRROR = 0.35;
@@ -153,7 +64,7 @@ const MIRROR = 0.35;
 /**
  * AAA Cantabrian / Atlantic Ocean Surface (v19):
  * - Paso 1 (always active):
- *   1) Real screen-space refraction (`viewportSharedTexture` + single `viewportDepthTexture` + `linearDepth`)
+ *   1) Real screen-space refraction (`viewportSharedTexture` + `depthSoFar` + `linearDepth`)
  *      with depth-rejection, continuous deep seabed closure (< 4.2 m), and soft shoreline fade (< 0.28 m)
  *   2) Realistic low-cyan shallow transmittance showing real wet golden sand & rocks underneath,
  *      dark Cantabrian slate-green deep body + Schlick Fresnel (F0 = 0.02) + planar reflector (0.35x)
@@ -169,6 +80,8 @@ export class HorizonWater {
   public readonly mesh: Mesh;
   public readonly spectralFFT: SpectralOceanFFT;
 
+  /** Whatever has to be otherwise while the mirrored picture is drawn. */
+  public withinMirror: <T>(draw: () => T) => T = (draw) => draw();
   public readonly uUseFFT = uniform(1.0);
   public readonly uPlanarReflEnabled = uniform(1.0);
   public readonly uLangmuirEnabled = uniform(0.0);
@@ -181,13 +94,13 @@ export class HorizonWater {
 
   public readonly foamTex;
   private readonly planarReflection: ReturnType<typeof reflector>;
+  private readonly sea: SeaMesh;
   /** See `SkyEnvironmentIBL.skyLight`. To be set before the first picture. */
   public skyLight: (() => Node<'vec3'>) | null = null;
 
   constructor(skyShader: SkyShaderNodes, uniforms: AtmosphereUniforms, terrainGPU: TerrainGPU) {
-    const geometry = createNestedOceanGeometry(400);
     this.spectralFFT = new SpectralOceanFFT();
-    this.foamTex = createCellularFoamTexture(512);
+    this.foamTex = createCellularFoamTexture();
 
     const planarReflection = reflector({
       resolutionScale: MIRROR,
@@ -199,7 +112,7 @@ export class HorizonWater {
     // The mirrored scene is a second picture to draw: not at all while nobody looks at it.
     const mirror = planarReflection.reflector;
     const draw = mirror.updateBefore.bind(mirror);
-    mirror.updateBefore = (frame) => ((this.uPlanarReflEnabled.value as number) > 0 ? draw(frame) : false);
+    mirror.updateBefore = (frame) => ((this.uPlanarReflEnabled.value as number) > 0 ? this.withinMirror(() => draw(frame)) : false);
 
     const material = new MeshStandardNodeMaterial({
       fog: true,
@@ -442,7 +355,7 @@ export class HorizonWater {
         const k = scale / FFT_CASCADE_LENGTHS[cascade];
         const q = shift ? wPos.xz.add(shift) : wPos.xz;
         const uv = vec2(q.x.mul(c * k).sub(q.y.mul(sn * k)), q.x.mul(sn * k).add(q.y.mul(c * k)));
-        const g = texture(this.spectralFFT.gradTextures[cascade], uv) as unknown as Node<'vec4'>;
+        const g = picture(this.spectralFFT.gradTextures[cascade], uv) as unknown as Node<'vec4'>;
         slope.addAssign(vec2(g.x.mul(c).add(g.y.mul(sn)), g.y.mul(c).sub(g.x.mul(sn))).mul(weight));
         variance.addAssign(max(g.w.sub(g.x.mul(g.x)).sub(g.y.mul(g.y)), 0.0).mul(weight).mul(weight));
         if (folds) fold.addAssign(g.z.sub(1.0).mul(weight));
@@ -540,8 +453,8 @@ export class HorizonWater {
       vec2(0.998, 0.998),
     );
 
-    // Single ViewportDepthTextureNode lookup (0 duplicate depth copy!) with above-water rock rejection
-    const sceneLinAtRaw = linearDepth(viewportDepthTexture(rawRefrUV));
+    // One look at the depth, turning down rock that stands above the water
+    const sceneLinAtRaw = linearDepth(depthSoFar.sample(rawRefrUV));
     const rawDiff = sceneLinAtRaw.sub(waterLinear);
     const hitAboveWater = rawDiff.lessThan(0.0);
     const safeRefrUV = hitAboveWater.select(screenUV, rawRefrUV);
@@ -575,16 +488,7 @@ export class HorizonWater {
         const uvF2 = vec2(wPos.x.mul(0.21).sub(wPos.z.mul(0.15)), wPos.x.mul(0.15).add(wPos.z.mul(0.21))).add(
           vec2(t.mul(-0.024), t.mul(0.018)),
         );
-        const f1 = texture(this.foamTex, uvF1); // R = lace, G = froth, B = bubbles
-        const f2 = texture(this.foamTex, uvF2);
-        // Remapped to ranks (roughly even 0-1 distributions, measured on the texture): keeping the top 40% of a
-        // pattern then really covers 40% of the water.
-        const lace = pow(clamp(f1.x.mul(0.55).add(f2.x.mul(0.5)).div(0.42), 0.0, 1.0), 0.32);
-        const froth = smoothstep(0.05, 0.47, f1.y.mul(0.55).add(f2.y.mul(0.45)));
-        const bubbles = smoothstep(0.0, 0.5, f1.z.mul(0.5).add(f2.z.mul(0.5)));
-
-        const web = smoothstep(0.12, 0.88, f1.w.mul(0.62).add(f2.w.mul(0.38)));
-
+        const [dx1, dy1, dx2, dy2] = [dFdx(uvF1).toVar(), dFdy(uvF1).toVar(), dFdx(uvF2).toVar(), dFdy(uvF2).toVar()];
         const patchy = valueNoise2D(wPos.xz.mul(0.055).add(vec2(t.mul(0.03), t.mul(-0.02))));
 
         // (1) Breakers and the foam they leave behind.
@@ -629,33 +533,48 @@ export class HorizonWater {
           .mul(mix(float(0.4), float(1.0), shelter))
           .mul(insideDomainMask);
 
-        const coverage = clamp(max(max(max(surf, rim), wall), max(caps, langmuir)).mul(this.uFoamIntensity), 0.0, 0.93);
-        // Fresh foam is froth, old foam is lace.
-        const fresh = smoothstep(0.45, 0.9, coverage);
-        const pattern = mix(web.mul(0.8).add(lace.mul(0.2)), froth.mul(0.5).add(bubbles.mul(0.3)).add(web.mul(0.2)), fresh);
-        const edge = float(1.0).sub(coverage);
-        // Old foam thins out: softer edges, more water showing through, not white confetti.
-        const mask = smoothstep(edge.sub(0.06), edge.add(mix(float(0.42), float(0.24), fresh)), pattern).mul(
-          smoothstep(0.0, 0.1, coverage),
-        );
+        const coverage = clamp(max(max(max(surf, rim), wall), max(caps, langmuir)).mul(this.uFoamIntensity), 0.0, 0.93).toVar();
         const dryCut = smoothstep(0.72, 0.14, terrainHApprox);
-        // Single bubbles, a few cm wide, only resolved close up (mipmaps average them out farther away).
-        const fizz = texture(this.foamTex, uvF2.mul(4.3)).w;
-        const opacity = mix(float(0.5), float(0.97), fresh).mul(mix(float(0.62), float(1.18), fizz));
-        // Foam is a heap of bubbles, not paint: lit on the side facing the sun, darker behind, and the foot of the
-        // roller sits in its own shadow.
-        const toSun = uniforms.uSunDir.xz.mul(0.28);
-        const uvS = uvF2.add(vec2(toSun.x.mul(0.21).sub(toSun.y.mul(0.15)), toSun.x.mul(0.15).add(toSun.y.mul(0.21))));
-        const relief = clamp(f2.y.sub(texture(this.foamTex, uvS).y).mul(1.3).add(1.0), 0.6, 1.25);
-        const foot = mix(float(1.0), smoothstep(-0.15, 0.55, breaker.y).mul(0.45).add(0.55), smoothstep(0.1, 0.4, surf));
-        const shade = clamp(
-          mix(float(0.66), float(1.0), froth.mul(0.55).add(bubbles.mul(0.45))).mul(relief).mul(foot),
-          0.3,
-          1.08,
-        );
+        const shade = float(1.0).toVar();
+        const solid = float(0.0).toVar();
+        // Most of the sea has none.
+        If(coverage.greaterThan(0.0004), () => {
+          const f1 = pictureWhere(this.foamTex, uvF1, dx1, dy1); // R = lace, G = froth, B = bubbles
+          const f2 = pictureWhere(this.foamTex, uvF2, dx2, dy2);
+          // Remapped to ranks (roughly even 0-1 distributions, measured on the texture): keeping the top 40% of a
+          // pattern then really covers 40% of the water.
+          const lace = pow(clamp(f1.x.mul(0.55).add(f2.x.mul(0.5)).div(0.42), 0.0, 1.0), 0.32);
+          const froth = smoothstep(0.05, 0.47, f1.y.mul(0.55).add(f2.y.mul(0.45)));
+          const bubbles = smoothstep(0.0, 0.5, f1.z.mul(0.5).add(f2.z.mul(0.5)));
+          const web = smoothstep(0.12, 0.88, f1.w.mul(0.62).add(f2.w.mul(0.38)));
+
+          // Fresh foam is froth, old foam is lace.
+          const fresh = smoothstep(0.45, 0.9, coverage);
+          const pattern = mix(web.mul(0.8).add(lace.mul(0.2)), froth.mul(0.5).add(bubbles.mul(0.3)).add(web.mul(0.2)), fresh);
+          const edge = float(1.0).sub(coverage);
+          // Old foam thins out: softer edges, more water showing through, not white confetti.
+          const mask = smoothstep(edge.sub(0.06), edge.add(mix(float(0.42), float(0.24), fresh)), pattern).mul(
+            smoothstep(0.0, 0.1, coverage),
+          );
+          // Single bubbles, a few cm wide, only resolved close up (mipmaps average them out farther away).
+          const fizz = pictureWhere(this.foamTex, uvF2.mul(4.3), dx2.mul(4.3), dy2.mul(4.3)).w;
+          const opacity = mix(float(0.5), float(0.97), fresh).mul(mix(float(0.62), float(1.18), fizz));
+          // Foam is a heap of bubbles, not paint: lit on the side facing the sun, darker behind, and the foot of the
+          // roller sits in its own shadow.
+          const toSun = uniforms.uSunDir.xz.mul(0.28);
+          const uvS = uvF2.add(vec2(toSun.x.mul(0.21).sub(toSun.y.mul(0.15)), toSun.x.mul(0.15).add(toSun.y.mul(0.21))));
+          const relief = clamp(f2.y.sub(pictureWhere(this.foamTex, uvS, dx2, dy2).y).mul(1.3).add(1.0), 0.6, 1.25);
+          const foot = mix(float(1.0), smoothstep(-0.15, 0.55, breaker.y).mul(0.45).add(0.55), smoothstep(0.1, 0.4, surf));
+          shade.assign(clamp(
+            mix(float(0.66), float(1.0), froth.mul(0.55).add(bubbles.mul(0.45))).mul(relief).mul(foot),
+            0.3,
+            1.08,
+          ));
+          solid.assign(mask.mul(opacity));
+        });
         // Air stirred into the water under and around the foam: a pale, milky glow.
         const aerated = smoothstep(0.02, 0.75, max(surf, wall)).mul(0.8);
-        return vec3(clamp(mask.mul(opacity).mul(dryCut), 0.0, 0.97), shade, aerated.mul(dryCut));
+        return vec3(clamp(solid.mul(dryCut), 0.0, 0.97), shade, aerated.mul(dryCut));
       },
     );
 
@@ -842,14 +761,20 @@ export class HorizonWater {
     const waterCloudShadowFn = Fn(([shadow]: [Node<'vec3'>]) => shadow.mul(cloudShadowWater));
     material.receivedShadowNode = waterCloudShadowFn as unknown as typeof material.receivedShadowNode;
 
-    this.mesh = new Mesh(geometry, material);
+    this.sea = new SeaMesh(material);
+    this.mesh = this.sea.mesh;
     this.mesh.name = 'HorizonWater';
     this.mesh.position.y = 0;
     this.mesh.add(planarReflection.target);
     this.mesh.receiveShadow = true;
     this.mesh.castShadow = false;
     this.mesh.renderOrder = 2;
-    this.mesh.frustumCulled = false;
+  }
+
+  /** Heights of the ground the sea lies on, for the waves that reach the coast; null if they are not known. */
+  public setGround(heights: Float32Array | null): void {
+    this.sea.setGround(heights);
+    if (heights) this.coastalWaves.setHeights(heights);
   }
 
   /** Pixels the scene is drawn with for each one on screen, side by side. */

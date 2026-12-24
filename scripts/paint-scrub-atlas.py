@@ -501,8 +501,8 @@ def recolour(colour, alpha, mean, contrast):
 
 
 def main():
-    old = cv2.cvtColor(cv2.imread(str(FOLIAGE / "atlas_albedo.png"), cv2.IMREAD_UNCHANGED), cv2.COLOR_BGRA2RGBA).astype(np.float32)
-    old_n = cv2.cvtColor(cv2.imread(str(FOLIAGE / "atlas_normal.png")), cv2.COLOR_BGR2RGB).astype(np.float32)
+    old = cv2.cvtColor(cv2.imread(str(FOLIAGE / "atlas_albedo.webp"), cv2.IMREAD_UNCHANGED), cv2.COLOR_BGRA2RGBA).astype(np.float32)
+    old_n = cv2.cvtColor(cv2.imread(str(FOLIAGE / "atlas_normal.webp")), cv2.COLOR_BGR2RGB).astype(np.float32)
 
     def cell(x, y, w, h):
         a = old[y : y + h, x : x + w]

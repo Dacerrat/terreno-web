@@ -1,4 +1,5 @@
 import { LoadingManager } from 'three';
+import { L } from './i18n.js';
 
 const el = () => document.getElementById('loading');
 
@@ -43,7 +44,7 @@ export function loadingSteps(label: string, from: number, to: number): (fraction
 export function createAssetLoadingManager(from: number, to: number): LoadingManager {
   const manager = new LoadingManager();
   manager.onProgress = (_url, loaded, total) => {
-    setLoading(`Descargando texturas y rocas 3D… ${loaded}/${total}`, from + (to - from) * (loaded / total));
+    setLoading(`${L('Downloading textures and 3D rocks…', 'Descargando texturas y rocas 3D…')} ${loaded}/${total}`, from + (to - from) * (loaded / total));
   };
   return manager;
 }

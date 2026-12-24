@@ -1,5 +1,5 @@
 import { BackSide, Camera, Mesh, SphereGeometry } from 'three';
-import { cameraPosition, normalize, positionWorld } from 'three/tsl';
+import { cameraPosition, cameraProjectionMatrix, modelViewMatrix, normalize, positionLocal, positionWorld, vec4 } from 'three/tsl';
 import { MeshBasicNodeMaterial } from 'three/webgpu';
 import type { SkyShaderNodes } from './skyShader.js';
 
@@ -17,6 +17,10 @@ export class SkyDome {
 
     const viewDir = normalize(positionWorld.sub(cameraPosition));
     material.colorNode = skyShader.applySeaMistToSky(skyShader.computeSkyRadiance(viewDir, true), viewDir);
+
+    // Behind everything, however far: at its own distance it hid the mountains beyond.
+    const at = cameraProjectionMatrix.mul(modelViewMatrix).mul(vec4(positionLocal, 1.0)).toVar();
+    material.vertexNode = vec4(at.xy, at.w, at.w);
 
     this.mesh = new Mesh(geometry, material);
     this.mesh.name = 'SkyDome';

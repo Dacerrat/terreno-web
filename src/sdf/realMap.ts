@@ -56,8 +56,8 @@ interface PackedGrid extends Omit<HeightGrid, 'data'> {
 
 const loaded = new Map<string, Promise<RealMap>>();
 
-async function fetchMap(file: string): Promise<RealMap> {
-  const res = await fetch(`${import.meta.env.BASE_URL}maps/${file}.bin`);
+export async function fetchMap(url: string): Promise<RealMap> {
+  const res = await fetch(url);
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
   const buf = await new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
   if (new TextDecoder().decode(new Uint8Array(buf, 0, 4)) !== 'TRM1') throw new Error('Mapa no válido');
@@ -288,10 +288,33 @@ function reliefAt(map: RealMap, x: number, z: number): number {
   return t * t * (3 - 2 * t);
 }
 
+/** `fetchMap` on another thread: half a second that the page has better uses for. */
+function fetchAside(url: string): Promise<RealMap> {
+  return new Promise((resolve, reject) => {
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL('./mapWorker.ts', import.meta.url), { type: 'module' });
+    } catch {
+      resolve(fetchMap(url));
+      return;
+    }
+    worker.onmessage = ({ data }: MessageEvent<RealMap | { error: string }>) => {
+      if ('error' in data) reject(new Error(data.error));
+      else resolve(data);
+      worker.terminate();
+    };
+    worker.onerror = () => {
+      worker.terminate();
+      resolve(fetchMap(url));
+    };
+    worker.postMessage(url);
+  });
+}
+
 export function loadRealMap(file: string): Promise<RealMap> {
   let p = loaded.get(file);
   if (!p) {
-    p = fetchMap(file);
+    p = fetchAside(new URL(`${import.meta.env.BASE_URL}maps/${file}.bin`, document.baseURI).href);
     p.catch(() => loaded.delete(file));
     loaded.set(file, p);
   }

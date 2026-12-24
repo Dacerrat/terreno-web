@@ -1,3 +1,4 @@
+import { shared } from '../core/shared.js';
 import {
   ClampToEdgeWrapping,
   DataTexture,
@@ -27,7 +28,6 @@ import {
   sin,
   smoothstep,
   texture,
-  uniform,
   varying,
   vec2,
   vec4,
@@ -79,7 +79,7 @@ const field = makeMap(RGBAFormat, 4);
 /** Terrain height (m), for coarse reflection tests. */
 const landHeight = makeMap(RedFormat, 1);
 /** Swell direction the current field was solved for. */
-const uSwellDir = uniform(new Vector2(1, 0));
+const uSwellDir = shared(new Vector2(1, 0));
 
 const mapUV = (xz: Node<'vec2'>): Node<'vec2'> =>
   clamp(xz.add(TERRAIN_HALF_WORLD).div(TERRAIN_WORLD_SIZE).mul((N - 1) / N).add(0.5 / N), 0.0, 1.0);

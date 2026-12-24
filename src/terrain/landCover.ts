@@ -1,6 +1,8 @@
-import { floor, fract, max, min, mix, smoothstep, step, uniform, vec2, vec3 } from 'three/tsl';
+import { shared } from '../core/shared.js';
+import { floor, fract, max, min, mix, smoothstep, step, vec2, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { hash21, valueNoise2D } from './cliffGeology.js';
+import { PLANTED_BELT } from '../sdf/karstTypes.js';
 
 /**
  * What grows where on real maps: bracken, gorse and heather in patches on the slopes, fields split by hedges on level
@@ -29,7 +31,7 @@ interface WildCoverNode {
 }
 
 /** Metres from the camera to the last blade of grass (NearGrass.ts); 0 where there are none. */
-export const uBladeReach = uniform(0);
+export const uBladeReach = shared(0);
 
 // [scale, offset x, offset z]: patches of about 60, 47, 42, 23, 20, 9 and 5 m.
 const N60 = [0.0165, 2.7, 9.4] as const;
@@ -48,8 +50,7 @@ const FIELD_Z = 95;
 /** Distance at which cobbles and pebbles turn from geometry (BeachStones) into paint, metres. */
 export const STONE_REACH = 30;
 export const PEBBLE_REACH = 13;
-/** Scrub also grows on the land around the editable square, this far out, metres. */
-export const PLANTED_BELT = 192;
+export { PLANTED_BELT };
 /** Half the width of a hedge, metres. */
 export const HEDGE = 1.7;
 

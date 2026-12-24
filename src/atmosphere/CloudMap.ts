@@ -2,9 +2,10 @@ import { type Camera, ClampToEdgeWrapping, HalfFloatType, LinearFilter, Matrix4,
 import { asin, atan, clamp, cos, float, floor, Fn, int, max, mix, normalize, pow, sin, texture, uniform, uniformArray, uv, vec2, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshBasicNodeMaterial, QuadMesh, type WebGPURenderer } from 'three/webgpu';
+import { shared } from '../core/shared.js';
 import { LIGHT } from '../core/device.js';
 
-const WIDTH = LIGHT ? 1536 : 3072;
+const WIDTH = LIGHT ? 2048 : 3072;
 const HEIGHT = WIDTH / 4;
 /** The sky is drawn by tiles, those in view first. */
 const COLUMNS = 32;
@@ -86,8 +87,8 @@ export class CloudMap {
   private readonly ages = [0, 1].map(() => Array.from({ length: TILES / 4 }, () => new Vector4()));
   private readonly uOlderAt = uniformArray(this.ages[0], 'vec4');
   private readonly uNewerAt = uniformArray(this.ages[1], 'vec4');
-  private readonly uNow = uniform(0);
-  private readonly uBlend = uniform(1);
+  private readonly uNow = shared(0);
+  private readonly uBlend = shared(1);
   private readonly uTime = uniform(0);
   private readonly view = new Matrix4();
   private readonly quad: QuadMesh;

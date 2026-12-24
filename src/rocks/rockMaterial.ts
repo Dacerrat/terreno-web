@@ -35,6 +35,7 @@ import type { TerrainTextures } from '../terrain/terrainTextures.js';
 import type { RockAsset } from './rockAssets.js';
 
 import { skyVisibilityVertex, uBounceLight } from '../lighting/skyVisibility.js';
+import { picture } from '../render/finer.js';
 export function createCliffRockMaterial(
   asset: RockAsset,
   terrainTextures: TerrainTextures,
@@ -117,10 +118,10 @@ export function createCliffRockMaterial(
   const terrainCliffAlbedo = mix(geology.albedo, layeredAlbedo, uLayeredRock);
 
   const sandUV = wPos.xz.mul(0.085);
-  const sandRaw = texture(terrainTextures.sand.diff, sandUV).xyz;
+  const sandRaw = picture(terrainTextures.sand.diff, sandUV).xyz;
   const sandHeight = texture(terrainTextures.sand.disp, sandUV).x;
   const grassUV = wPos.xz.mul(0.11);
-  const grassRaw = texture(terrainTextures.grass.diff, grassUV).xyz;
+  const grassRaw = picture(terrainTextures.grass.diff, grassUV).xyz;
   const grassHeight = texture(terrainTextures.grass.disp, grassUV).x;
 
   const surface = evaluateCoastalSurfaceBlend(
@@ -141,7 +142,7 @@ export function createCliffRockMaterial(
     .add(surface.grassAlbedo.mul(surface.wGrass));
 
   // Preserve each unique photogrammetry scan's authentic mineral detail & slight chroma + per-instance tint
-  const rawScan = texture(asset.albedoMap, uvNode).xyz;
+  const rawScan = picture(asset.albedoMap, uvNode).xyz;
   const scanLuma = dot(rawScan, vec3(0.299, 0.587, 0.114));
   const scanChroma = rawScan.div(max(scanLuma, 0.08));
   const scanNormalized = mix(vec3(1.0, 1.0, 1.0), clamp(scanChroma, 0.78, 1.22), 0.18).mul(
@@ -156,7 +157,7 @@ export function createCliffRockMaterial(
       )
     : terrainCliffAlbedo.mul(scanNormalized).mul(instTint);
 
-  const armSample = asset.armMap ? texture(asset.armMap, uvNode).xyz : vec3(1.0, 0.86, 0.0);
+  const armSample = asset.armMap ? picture(asset.armMap, uvNode).xyz : vec3(1.0, 0.86, 0.0);
   const rockAO = clamp(armSample.x, 0.68, 1.0);
   const rockRough = clamp(armSample.y.add(instRoughShift), 0.55, 0.96);
 
@@ -209,7 +210,7 @@ export function createCliffRockMaterial(
   material.roughnessNode = soaked.rough;
   material.aoNode = tidal.ao.mul(skyVis);
   material.emissiveNode = finalAlbedo.mul(uBounceLight).mul(float(1.0).sub(skyVis));
-  material.normalNode = normalMap(texture(asset.normalMap, uvNode), vec2(0.62, 0.62));
+  material.normalNode = normalMap(picture(asset.normalMap, uvNode), vec2(0.62, 0.62));
 
   return material;
 }

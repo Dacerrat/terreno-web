@@ -37,7 +37,6 @@ import {
   vec2,
   vec3,
   vec4,
-  viewportDepthTexture,
   viewportSharedTexture,
 } from 'three/tsl';
 import { MeshStandardNodeMaterial, SpriteNodeMaterial } from 'three/webgpu';
@@ -45,9 +44,11 @@ import type Node from 'three/src/nodes/core/Node.js';
 import type { AtmosphereUniforms } from '../atmosphere/atmosphereParams.js';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import { skyVisibilityAt, skyVisibilityVertex } from '../lighting/skyVisibility.js';
+import { depthSoFar } from '../core/depthSoFar.js';
 import { ROCK_DETAIL_LAYER } from '../rocks/CliffRocksGPU.js';
 import type { Splash, StreamShapes } from '../sculpt/streamShapes.js';
 import { valueNoise2D } from '../terrain/cliffGeology.js';
+import { picture } from '../render/finer.js';
 
 const MAX_DROPS = 5200;
 const UP = vec3(0.0, 1.0, 0.0);
@@ -154,7 +155,7 @@ export class StreamWater {
 
     // Foam, drawn out along the current the faster it runs.
     const speck = (q: Node<'vec2'>): Node<'float'> => {
-      const f = texture(d.foam, q.div(2.5));
+      const f = picture(d.foam, q.div(2.5));
       return f.a.mul(0.62).add(f.g.mul(0.38));
     };
     const drawn = ahead.mul(pace.mul(0.13).add(0.05));
@@ -166,7 +167,7 @@ export class StreamWater {
     // Seen through it, bent: the bed, that fades away with depth.
     const bend = normal.xz.mul(clamp(depth, 0.0, 0.6)).mul(float(0.9).div(camDist.add(2.0)));
     const bentUv = screenUV.add(vec2(bend.x, bend.y.negate())).toVar();
-    const behind = perspectiveDepthToViewZ(viewportDepthTexture(bentUv), cameraNear, cameraFar);
+    const behind = perspectiveDepthToViewZ(depthSoFar.sample(bentUv), cameraNear, cameraFar);
     // Not what stands in front of the water.
     const seenUv = select(behind.lessThan(positionView.z.add(0.02)), bentUv, screenUV);
     const bed = viewportSharedTexture(seenUv).xyz;
@@ -218,7 +219,7 @@ export class StreamWater {
     const apart = smoothstep(0.35, 1.5, vOwn.y);
     const kept = mix(float(1.0), smoothstep(0.3, 0.62, lumps), apart.mul(0.85));
     const torn = smoothstep(0.2, 0.52, grain.mul(round.mul(0.62).add(0.55))).mul(kept);
-    const near = perspectiveDepthToViewZ(viewportDepthTexture(), cameraNear, cameraFar);
+    const near = perspectiveDepthToViewZ(depthSoFar, cameraNear, cameraFar);
     const soft = clamp(positionView.z.sub(near).div(0.14), 0.0, 1.0);
     material.opacityNode = mix(torn.mul(0.92), float(0.62), whole).mul(smoothstep(0.0, 0.42, round)).mul(body).mul(soft);
     material.colorNode = mix(vec3(0.93, 0.97, 0.98).mul(grain.mul(0.75).add(0.42)).mul(fract(vOwn.z.mul(7.7)).mul(0.34).add(0.72)).mul(mix(float(1.0), lumps.mul(0.8).add(0.55), apart)), vec3(0.1, 0.125, 0.115), whole);
@@ -260,7 +261,7 @@ export class StreamWater {
     const column = floor(luck.x.mul(1.999)).add(2.0);
     const at = varying(vec4(column, 0.0, isMist, luck.w));
     const look = texture(spray, vec2(uv().x.mul(0.98).add(0.01).add(at.x).div(4.0), uv().y.mul(0.49).add(0.005).add(at.y)));
-    const near = perspectiveDepthToViewZ(viewportDepthTexture(), cameraNear, cameraFar);
+    const near = perspectiveDepthToViewZ(depthSoFar, cameraNear, cameraFar);
     const soft = clamp(positionView.z.sub(near).div(mix(float(0.08), float(1.4), at.z)), 0.0, 1.0);
     const worn = age.mul(0.5);
     const water = look.x.mul(smoothstep(worn, worn.add(0.42), look.y));

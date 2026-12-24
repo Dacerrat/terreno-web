@@ -325,7 +325,7 @@ export function createInitialState(): AtmosphereState {
     },
     water: {
       fftEnabled: true,
-      planarReflections: !LIGHT,
+      planarReflections: true,
       langmuirStreaks: false,
       waveHeight: 1.0,
       choppiness: 1.05,
@@ -340,11 +340,12 @@ export function createInitialState(): AtmosphereState {
       windStrength: 1.0,
     },
     performance: {
-      maxPixelRatio: LIGHT ? 1.25 : 1.5,
+      maxPixelRatio: 1.5,
       shadowsEnabled: true,
       renderScale: 'auto',
     },
-    postfx: { ...DEFAULT_POSTFX, ao: !LIGHT, bloom: !LIGHT, sharpen: !LIGHT },
+    // On the small screen of a phone, drawn with few pixels, crisper does more than anything else for its cost.
+    postfx: { ...DEFAULT_POSTFX, ao: !LIGHT, bloom: !LIGHT, ...(LIGHT ? { sharpness: 'both', sharpenStrength: 0.8 } : null) },
   };
 }
 

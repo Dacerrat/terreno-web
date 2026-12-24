@@ -128,7 +128,7 @@ export function applySettings(state: AtmosphereState, s: PersistedSettings): voi
   applyWeather(state, named ?? (preset === 'Nublado Costero' ? 'overcast' : 'fair'));
   Object.assign(state, top);
   Object.assign(state.terrain, terrain, { terrainMode: 'sdf' });
-  // Reflections cost too much for a phone, whatever machine the scene comes from.
+  // On phones they are a matter of speed, which is not for the scene to decide: older ones were saved there without.
   Object.assign(state.water, water, LIGHT ? { planarReflections: state.water.planarReflections } : null);
   Object.assign(state.vegetation, vegetation);
 }

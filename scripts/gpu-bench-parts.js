@@ -1,83 +1,46 @@
-// A/B cost of each part of the frame (BENCH_FILE=scripts/gpu-bench-parts.js node scripts/gpu-bench.mjs ...).
-// Toggles one thing at a time in the running app, alternated with the full frame, and compares GPU pass time.
-// 'postfx entero' and 'GTAO+MRT' change the main pass itself (without post-processing the app switches to 4x MSAA).
-// window.__only (BENCH_ONLY env) limits which parts run.
+// What each part of the frame costs (BENCH_FILE=scripts/gpu-bench-parts.js node scripts/gpu-bench.mjs ...).
+// Switches one thing off at a time, in turns with the full frame, and compares the best frames of each: another program
+// using the graphics chip meanwhile only ever adds time. BENCH_ONLY=names,with,commas limits which parts run.
 (async () => {
-  const tw = window.__tw, B = window.__gpuBench, kt = tw.karstTerrain, st = tw.state;
-  const chunks = () => kt.getChunkMeshes();
-  const lod = kt.updateChunkMaterialLOD.bind(kt);
-  const swap = (mat) => ({
-    off: () => { kt.updateChunkMaterialLOD = () => {}; for (const m of chunks()) m.material = mat(); },
-    on: () => { kt.updateChunkMaterialLOD = lod; for (const m of chunks()) m.material = kt.material; lod(tw.camera.position); },
-  });
-  const vis = (k) => ({ off: () => { tw[k].visible = false; }, on: () => { tw[k].visible = true; } });
-  const flag = (o, k, off = false) => { const v = o[k]; return { off: () => { o[k] = off; }, on: () => { o[k] = v; } }; };
-  const nodes = (mats, set) => {
-    const keep = mats.map((m) => ({ ...Object.fromEntries(Object.keys(set).map((k) => [k, m[k]])) }));
-    return {
-      off: () => mats.forEach((m) => { Object.assign(m, set); m.needsUpdate = true; }),
-      on: () => mats.forEach((m, i) => { Object.assign(m, keep[i]); m.needsUpdate = true; }),
-      slow: true,
-    };
+  const tw = window.__tw, B = window.__gpuBench, st = tw.state, { batch, farMaterial } = tw.karstTerrain;
+  const meshes = (re) => { const l = []; tw.scene.traverse((o) => { if (o.isMesh && re.test(o.name)) l.push(o); }); return l; };
+  const flag = (o, k, off = false) => { const v = o[k]; return [() => { o[k] = off; }, () => { o[k] = v; }]; };
+  /** Without touching `visible`, which many of them set anew in every frame. */
+  const hide = (list) => {
+    const was = new Map();
+    return [() => { for (const o of list()) { was.set(o, o.layers.mask); o.layers.mask = 0; } }, () => { for (const [o, m] of was) o.layers.mask = m; was.clear(); }];
   };
-  const plain = () => (tw.plainMat ??= (() => { const m = new kt.farMaterial.constructor(); m.color.set(0x8a8070); return m; })());
-  const refl = tw.horizonWater.planarReflection?.reflector;
-  const reflUpd = refl?.updateBefore;
-  const grassMats = new Map();
-  tw.grass.traverse((o) => { if (o.isMesh) { const n = (o.material.name || o.name).replace(/[-_ ]?-?\d.*$/, ''); if (!grassMats.has(o.material)) grassMats.set(o.material, n); } });
-  const waterMat = tw.water.material;
+  const material = (set) => { const was = [batch.near.material, batch.far.material]; return [() => set(), () => batch.setMaterials(...was)]; };
+  const plain = new farMaterial.constructor(); plain.color.set(0x8a8070);
+  let whole = false;
+  const update = batch.update.bind(batch);
+  batch.update = (renderer, camera) => { update(renderer, camera); if (whole) for (const p of batch.pieces) if (p) p.level = 0; };
+  const PLANTS = /^Veg|NearGrass/;
   const parts = {
-    terreno: vis('terrain'), hierba: flag(st.vegetation, 'enabled'), rocas: vis('rocks'), farallones: vis('skerries'), arcos: vis('arches'),
-    'cielo+nubes': vis('sky'), 'agua (con reflejo)': vis('water'), spray: flag(st.water, 'spray'),
-    'pasada de reflejo': { off: () => { refl.updateBefore = () => {}; }, on: () => { refl.updateBefore = reflUpd; } },
-    ...Object.fromEntries([...grassMats].map(([m, n], i) => [`hierba/${n || i}`, flag(m, 'visible')])),
-    'GTAO+MRT': flag(st.postfx, 'ao'), bloom: flag(st.postfx, 'bloom'), SMAA: flag(st.postfx, 'smaa'), sharpen: flag(st.postfx, 'sharpen'),
-    'postfx entero': flag(st.postfx, 'enabled'),
-    'escala 85%': { off: () => tw.renderer.setPixelRatio(0.85), on: () => tw.renderer.setPixelRatio(1) },
-    'escala 70%': { off: () => tw.renderer.setPixelRatio(0.7), on: () => tw.renderer.setPixelRatio(1) },
-    'escala 50%': { off: () => tw.renderer.setPixelRatio(0.5), on: () => tw.renderer.setPixelRatio(1) },
-    'S:terreno plano (PBR simple)': swap(plain),
-    'S:terreno todo farMaterial': swap(() => kt.farMaterial),
-    'S:terreno sin recibir sombra': { off: () => chunks().forEach((m) => { m.receiveShadow = false; }), on: () => chunks().forEach((m) => { m.receiveShadow = true; }), slow: true },
-    'S:terreno sin clearcoat': nodes([kt.material], { clearcoatNode: null, clearcoat: 0, clearcoatRoughnessNode: null }),
-    'S:terreno sin normal': nodes([kt.material, kt.farMaterial], { normalNode: null }),
-    'S:terreno sin emissive': nodes([kt.material, kt.farMaterial], { emissiveNode: null }),
-    'S:agua plana': { off: () => { tw.water.material = plain(); }, on: () => { tw.water.material = waterMat; }, slow: true },
-    // Positive = a depth-only pre-pass under the terrain helps (it is switched ON in the "off" half).
-    'S:prepass de profundidad': {
-      off: () => {
-        if (!tw.prepass) {
-          const dm = new kt.farMaterial.constructor(); dm.colorWrite = false;
-          tw.prepass = chunks().map((m) => { const t = new m.constructor(m.geometry, dm); t.position.copy(m.position); t.renderOrder = -100; m.parent.add(t); return t; });
-        }
-        for (const t of tw.prepass) t.visible = true;
-      },
-      on: () => { for (const t of tw.prepass ?? []) t.visible = false; },
-    },
-    'S:niebla aerea': flag(tw.scene, 'fogNode', null),
-    'S:sombras del sol': flag(tw.sun, 'castShadow'),
-    'S:IBL (environment)': flag(tw.scene, 'environment', null),
+    'suelo: sombreado': material(() => batch.setMaterials(plain, plain)),
+    'suelo: detalle cercano': material(() => batch.setMaterials(farMaterial, farMaterial)),
+    'suelo: todos los triangulos': [() => { whole = true; }, () => { whole = false; }],
+    'suelo: pasada previa': hide(() => [batch.depth]),
+    alrededores: hide(() => meshes(/^(Surround|Beyond|Region|Surf)/)),
+    matas: hide(() => meshes(/^Veg(Shrub|Upright|FarScrub)/)), hierba: hide(() => meshes(/^Veg(Meadow|Plume|Fern|Frond)|NearGrass/)), flores: hide(() => meshes(/^VegFlower/)), plantas: hide(() => meshes(PLANTS)),
+    bloques: hide(() => tw.scene.getObjectByName('FallenBlocks')?.children ?? []),
+    mar: flag(tw.water, 'visible'), reflejo: flag(st.water, 'planarReflections'), cielo: flag(tw.sky, 'visible'),
+    'GTAO+MRT': flag(st.postfx, 'ao'), bloom: flag(st.postfx, 'bloom'), nitidez: flag(st.postfx, 'sharpness', 'none'), 'sombras del sol': flag(tw.sun, 'castShadow'),
   };
   const only = (window.__only || '').split(',').filter(Boolean);
-  const full = await B.run(30);
-  const say = (l) => console.log('[bench]', l);
-  say(`frame completo: pasadas ${full.sum.toFixed(2)} ms, pasada principal ${full.main.toFixed(2)} ms`);
+  const best = (l, k) => Math.min(...l.map((r) => r.low[k]));
   const t0 = performance.now();
-  for (const [name, p] of Object.entries(parts)) {
-    if (only.length ? !only.some((o) => name.startsWith(o)) : name.startsWith('S:')) continue;
-    if (performance.now() - t0 > Number(window.__budget || 45) * 1000) { say(`(sin tiempo: ${name})`); continue; }
-    const tp = performance.now();
-    try {
-      const slow = p.slow || name.startsWith('S:');
-      const reps = slow ? 2 : 4, settle = slow ? 25 : 8, n = 14;
-      const A = [], C = [];
-      for (let r = 0; r < reps; r++) { A.push(await B.run(n, settle)); p.off(); C.push(await B.run(n, settle)); p.on(); }
-      // Median of paired differences; the spread shows how far to trust it.
-      const diff = (k) => A.map((a, i) => a[k] - C[i][k]).sort((x, y) => x - y);
-      const mid = (l) => (l[(l.length - 1) >> 1] + l[l.length >> 1]) / 2;
-      const ds = diff('sum');
-      say(`${name.padEnd(32)} ${mid(ds).toFixed(2).padStart(6)} ms GPU  [${ds[0].toFixed(2)}..${ds[ds.length - 1].toFixed(2)}]  inicio-fin ${mid(diff('gpu')).toFixed(2).padStart(6)}  principal ${mid(diff('main')).toFixed(2).padStart(6)}  (${((performance.now() - tp) / 1000).toFixed(1)} s)`);
-    } catch (e) { p.on(); say(`${name}: ERROR ${e.message}`); }
+  for (const [name, [off, on]] of Object.entries(parts)) {
+    if (only.length && !only.includes(name)) continue;
+    if (performance.now() - t0 > Number(window.__budget || 50) * 1000) { console.log('[bench]', `(sin tiempo: ${name})`); continue; }
+    // Whatever changes a shader has to be built once before it counts.
+    off(); await B.run(2, 40); on(); await B.run(2, 40);
+    const [full, without] = [[], []];
+    // Three.js builds the shaders of the whole scene again for these.
+    const settle = name === 'sombras del sol' ? 60 : 4;
+    for (let i = 0; i < 6; i++) { full.push(await B.run(6, settle)); off(); without.push(await B.run(6, settle)); on(); }
+    const cost = (k) => (best(full, k) - best(without, k)).toFixed(2).padStart(6);
+    console.log('[bench]', `${name.padEnd(30)} ${cost('sum')} ms, de ellos ${cost('main')} en la pasada principal (entero ${best(full, 'sum').toFixed(2)})`);
   }
   return 'fin';
 })()

@@ -24,11 +24,14 @@ import {
   textureLoad,
   vec2,
   vec3,
+  vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { NOISE_LATTICE_SIZE, noiseLatticeTexture } from './noiseLattice.js';
 import { waveSize } from '../scene/CoastalWaves.js';
 import { DETAIL } from '../core/device.js';
+import { picture } from '../render/finer.js';
+import { eitherWay } from './onlyWhere.js';
 
 export const hash21 = Fn(([p]: [Node<'vec2'>]) => {
   const p3 = fract(vec3(p.x, p.y, p.x).mul(0.1031)).toVar();
@@ -135,9 +138,9 @@ export function sampleRotatedTriplanar(
 ): Node<'vec3'> {
   const c = cos(angleRad);
   const s = sin(angleRad);
-  const tx = texture(tex, rotateUV2D(wPos.zy.mul(scale), c, s)).xyz;
-  const ty = texture(tex, rotateUV2D(wPos.xz.mul(scale), c, s)).xyz;
-  const tz = texture(tex, rotateUV2D(wPos.xy.mul(scale), c, s)).xyz;
+  const tx = picture(tex, rotateUV2D(wPos.zy.mul(scale), c, s)).xyz;
+  const ty = picture(tex, rotateUV2D(wPos.xz.mul(scale), c, s)).xyz;
+  const tz = picture(tex, rotateUV2D(wPos.xy.mul(scale), c, s)).xyz;
   return tx.mul(weights.x).add(ty.mul(weights.y)).add(tz.mul(weights.z));
 }
 
@@ -153,9 +156,9 @@ export function samplePrecomputedTriplanarNormalOffset(
   c: Node<'float'>,
   s: Node<'float'>,
 ): Node<'vec3'> {
-  const nxSample = texture(norTex, uvX).xyz.mul(2.0).sub(1.0);
-  const nySample = texture(norTex, uvY).xyz.mul(2.0).sub(1.0);
-  const nzSample = texture(norTex, uvZ).xyz.mul(2.0).sub(1.0);
+  const nxSample = picture(norTex, uvX).xyz.mul(2.0).sub(1.0);
+  const nySample = picture(norTex, uvY).xyz.mul(2.0).sub(1.0);
+  const nzSample = picture(norTex, uvZ).xyz.mul(2.0).sub(1.0);
 
   const offX = vec3(
     float(0.0),
@@ -739,6 +742,50 @@ export interface IntertidalResult {
   tidalWetRock: Node<'float'>;
 }
 
+/** Clock of the waves on the beach, the same as in HorizonWater. */
+const shoreClock = (time: Node<'float'>, wind: Node<'float'>): Node<'float'> => time.mul(float(0.52).add(wind.mul(0.42)));
+
+function foamOnSand(foam: Texture, wPos: Node<'vec3'>, time: Node<'float'>, wind: Node<'float'>): [Node<'vec4'>, Node<'vec4'>] {
+  const t = shoreClock(time, wind);
+  return [
+    picture(foam, wPos.xz.mul(0.11).add(vec2(t.mul(0.045), t.mul(-0.03)))),
+    picture(foam, wPos.xz.mul(0.24).add(vec2(t.mul(-0.065), t.mul(0.048)))),
+  ];
+}
+
+/** Metres above the sea where nothing of the tide or its spray is left. */
+const DRY = 6.4;
+
+/** `applyIntertidalZone` for real maps, worked out only down where the sea reaches. */
+export function tideOn(o: {
+  albedo: Node<'vec3'>;
+  rough: Node<'float'>;
+  ao: Node<'float'>;
+  wPos: Node<'vec3'>;
+  sand: Node<'float'>;
+  normal: Node<'vec3'>;
+  time: Node<'float'>;
+  wind: Node<'float'>;
+  windDir: Node<'vec2'>;
+  foam: Texture;
+  clock: Node<'vec2'>;
+}): IntertidalResult {
+  const [a, b, c] = eitherWay(
+    o.wPos.y.lessThan(DRY),
+    () => {
+      const [f1, f2] = foamOnSand(o.foam, o.wPos, o.time, o.wind);
+      return { albedo: o.albedo.toVar(), rough: o.rough.toVar(), ao: o.ao.toVar(), sand: o.sand.toVar(), normal: o.normal.toVar(), clock: o.clock.toVar(), foam: [f1.toVar(), f2.toVar()] as const };
+    },
+    (r) => {
+      const n = r.normal;
+      const t = applyIntertidalZone(r.albedo, r.rough, r.ao, o.wPos, r.sand, n.y, o.time, o.wind, vec2(n.x, n.z), o.windDir, o.foam, r.clock, 0, r.foam);
+      return [vec4(t.albedo, t.roughness), vec4(t.ao, t.swashSmoothMask, t.dampZoneMask, t.wetMirrorMask), vec4(t.wetDryProgress, t.tidalWetRock, 0.0, 0.0), vec4(0.0)];
+    },
+    (r) => [vec4(r.albedo, clamp(mix(r.rough, float(0.9), r.sand), 0.055, 0.96)), vec4(clamp(r.ao, 0.12, 1.0), 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0)],
+  );
+  return { albedo: a.xyz, roughness: a.w, ao: b.x, swashSmoothMask: b.y, dampZoneMask: b.z, wetMirrorMask: b.w, wetDryProgress: c.x, tidalWetRock: c.y };
+}
+
 /**
  * Physical Atlantic Intertidal + Continuous Connected Beach Swash Sheet & Mirror-Wet Sand:
  * - Covers the ENTIRE sheet from y = 0 up to y <= swashReach with glossy thin water + continuous
@@ -763,6 +810,8 @@ export function applyIntertidalZone(
   swashClock?: Node<'vec2'>,
   /** Share of the lichens to paint: real maps have their own (see `seaWorn` in layeredRock.ts). */
   lichens = 1,
+  /** The two looks at `foamTex`, taken beforehand: inside a branch the GPU cannot (see `foamOnSand`). */
+  foamSeen?: readonly [Node<'vec4'>, Node<'vec4'>],
 ): IntertidalResult {
   const nY = surfaceNormalY ?? float(1.0);
   const tNow = uTime ?? float(0.0);
@@ -788,7 +837,7 @@ export function applyIntertidalZone(
 
   // --- 1. CONTINUOUS CONNECTED BEACH SWASH SHEET (y in [0, swashReach]) + 3-ZONE CANTABRIAN SAND ---
   // Exact same shoreTime clock as HorizonWater.ts so advancing waves flow straight onto the beach!
-  const shoreTime = tNow.mul(float(0.52).add(wSpd.mul(0.42)));
+  const shoreTime = shoreClock(tNow, wSpd);
   const gentleBeachMask = smoothstep(0.82, 0.92, nY).mul(wSand);
 
   // Smooth low-frequency noise shapes broad organic swash tongues along the beach
@@ -835,10 +884,7 @@ export function applyIntertidalZone(
   let laceTex: Node<'float'>;
   let frothTex: Node<'float'>;
   if (foamTex) {
-    const fUV1 = wPos.xz.mul(0.11).add(vec2(shoreTime.mul(0.045), shoreTime.mul(-0.03)));
-    const fUV2 = wPos.xz.mul(0.24).add(vec2(shoreTime.mul(-0.065), shoreTime.mul(0.048)));
-    const f1 = texture(foamTex, fUV1);
-    const f2 = texture(foamTex, fUV2);
+    const [f1, f2] = foamSeen ?? foamOnSand(foamTex, wPos, tNow, wSpd);
     // Same net of old foam as the water, only its strongest strands.
     laceTex = smoothstep(0.45, 0.95, f1.w.mul(0.6).add(f2.w.mul(0.4)));
     frothTex = clamp(f1.y.mul(0.65).add(f2.y.mul(0.5)), 0.0, 1.0);

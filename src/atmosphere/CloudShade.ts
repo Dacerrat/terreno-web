@@ -1,5 +1,6 @@
+import { shared } from '../core/shared.js';
 import { LinearFilter, MirroredRepeatWrapping, RenderTarget, Vector2 } from 'three';
-import { float, Fn, texture, uniform, uv, vec4 } from 'three/tsl';
+import { float, Fn, texture, uv, vec4 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshBasicNodeMaterial, QuadMesh, type WebGPURenderer } from 'three/webgpu';
 
@@ -23,7 +24,7 @@ export class CloudShade {
     generateMipmaps: false,
   });
   private readonly map = texture(this.target.texture);
-  private readonly uCentre = uniform(new Vector2());
+  private readonly uCentre = shared(new Vector2());
   private readonly material = new MeshBasicNodeMaterial({ depthTest: false, depthWrite: false, fog: false, toneMapped: false });
   private readonly quad: QuadMesh;
   private key = '';

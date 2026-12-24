@@ -2,6 +2,7 @@ import {
   type Camera,
   type DepthTexture,
   LinearSRGBColorSpace,
+  MaterialBlending,
   NoToneMapping,
   type Scene,
   SRGBColorSpace,
@@ -11,7 +12,6 @@ import {
 } from 'three';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
-import { sharpen } from 'three/addons/tsl/display/SharpenNode.js';
 import { smaa } from 'three/addons/tsl/display/SMAANode.js';
 import {
   clamp,
@@ -47,14 +47,16 @@ import {
   vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
-import { RenderPipeline, type Node as WebGPUNode, type WebGPURenderer } from 'three/webgpu';
+import { BlendMode, RenderPipeline, type Node as WebGPUNode, type WebGPURenderer } from 'three/webgpu';
 import { uAirOn, uAirReach } from '../atmosphere/air.js';
 import type { AirVolume } from '../atmosphere/AirVolume.js';
 import { uRain } from '../atmosphere/storm.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import type { Rain } from '../scene/Rain.js';
 import { rainVeil } from './rainVeil.js';
+import { sharpen, type Sharpness } from './sharpness.js';
 import { Temporal } from './Temporal.js';
+import { readFor } from './finer.js';
 
 export interface PostFXSettings {
   enabled: boolean;
@@ -79,7 +81,7 @@ export interface PostFXSettings {
   barrelStrength: number;
   chromaticAberration: boolean;
   caStrength: number;
-  sharpen: boolean;
+  sharpness: Sharpness;
   sharpenStrength: number;
   sensorGrain: boolean;
   grainStrength: number;
@@ -107,7 +109,7 @@ export const DEFAULT_POSTFX: PostFXSettings = {
   barrelStrength: 0.015,
   chromaticAberration: false,
   caStrength: 0.001,
-  sharpen: true,
+  sharpness: 'fine',
   sharpenStrength: 0.28,
   sensorGrain: true,
   grainStrength: 0.011,
@@ -122,7 +124,7 @@ const _size = new Vector2();
  * 2) Asymmetric eye auto-exposure (adapts smoothly when entering dark sea caves vs bright coastline)
  * 3) Physical Bloom + Halation (per-mip spectral tint) + Sun-facing Veiling Glare (HDR linear)
  * 4) Physical cos^4(theta) lens vignetting (HDR linear, pre-tonemapping) + split-tone grade
- * 5) Tone Mapping + AgX Punchy micro-contrast curve -> FidelityFX RCAS sharpen
+ * 5) Tone Mapping + AgX Punchy micro-contrast curve -> sharpness
  * 6) Fused Brown-Conrady barrel distortion + edge-only r^2 lateral chromatic aberration
  * 7) sRGB output + luminance-weighted Photon Shot/Read sensor grain (24 Hz) & anti-banding dither
  */
@@ -146,7 +148,7 @@ export class PostFX {
   private readonly uVignetteK = uniform(DEFAULT_POSTFX.vignetteStrength);
   private readonly uBarrelK = uniform(DEFAULT_POSTFX.barrelStrength);
   private readonly uCaStrength = uniform(DEFAULT_POSTFX.caStrength);
-  private readonly uRcasSharpness = uniform(1.72);
+  private readonly uSharpness = uniform(DEFAULT_POSTFX.sharpenStrength);
   private readonly uGrainStrength = uniform(DEFAULT_POSTFX.grainStrength);
   private readonly uTime24Hz = uniform(0.0);
   private readonly uAspect = uniform(16 / 9);
@@ -223,7 +225,10 @@ export class PostFX {
     // Single-sampled: the water's depth/colour copies can't read an MSAA target.
     const scenePass = (this.scenePass = pass(this.scene, this.camera, { samples: 0 }));
     if (s.ao) {
-      scenePass.setMRT(mrt({ output, normal: packNormalToRGB(normalView) }));
+      const targets = mrt({ output, normal: packNormalToRGB(normalView) });
+      // As in the picture itself, or what is laid over it (`Haze`) would wipe the directions of all surfaces.
+      targets.setBlendMode('normal', new BlendMode(MaterialBlending));
+      scenePass.setMRT(targets);
     }
     const color = scenePass.getTextureNode('output');
     const depth = scenePass.getTextureNode('depth');
@@ -287,6 +292,7 @@ export class PostFX {
     rgb = this.behindDrops(rgb, drops, scenePass.renderTarget.depthTexture as DepthTexture);
     this.applyShare = () => {
       const share = this.temporal ? this.share : 1;
+      readFor(share);
       scenePass.setResolutionScale(share);
       drops.setResolutionScale(share);
       small?.setResolutionScale(share);
@@ -364,10 +370,10 @@ export class PostFX {
     // 7. SMAA Anti-Aliasing
     let postAA: Node<'vec4'> | WebGPUNode = s.antialias === 'smaa' ? smaa(toneMapped) : toneMapped;
 
-    // 8. FidelityFX RCAS subtle micro-contrast sharpen (restores rock/sand grain softened by SMAA)
-    if (s.sharpen) {
-      const aaTex = convertToTexture(postAA as Node<'vec4'>);
-      postAA = sharpen(aaTex, this.uRcasSharpness, true);
+    // 8. Crisper: the grain that smoothing the edges took away. In the last pass, not in one of its own.
+    if (s.sharpness !== 'none') {
+      const smooth = convertToTexture(postAA as Node<'vec4'>) as unknown as Parameters<typeof sharpen>[1];
+      postAA = vec4(sharpen(s.sharpness, smooth, screenUV, vec2(1.0).div(screenSize), this.uSharpness), 1.0);
     }
 
     // 9. Single fused Optical Lens pass: Brown-Conrady barrel distortion + edge-only r^2 lateral CA
@@ -474,7 +480,7 @@ export class PostFX {
       s.vignette,
       s.lensDistortion,
       s.chromaticAberration,
-      s.sharpen,
+      s.sharpness,
       s.sensorGrain,
       this.renderer.toneMapping,
     ].join('|');
@@ -485,17 +491,6 @@ export class PostFX {
       this.builtKey = key;
     }
     return this.pipeline;
-  }
-
-  /**
-   * Has the driver build what the scene needs, several things at a time and without stopping the page. It has to be asked
-   * for in the buffers the scene is really drawn to: `renderer.compileAsync(scene, camera)` alone builds it for the canvas,
-   * and then everything is built once more with the first picture.
-   */
-  async compile(s: PostFXSettings): Promise<void> {
-    if (!s.enabled) return this.renderer.compileAsync(this.scene, this.camera);
-    this.prepare(s);
-    await this.scenePass?.compileAsync(this.renderer);
   }
 
   /** Renders a frame. Falls back to a plain render when disabled. */
@@ -526,8 +521,8 @@ export class PostFX {
     this.uVignetteK.value = s.vignetteStrength;
     this.uBarrelK.value = s.barrelStrength;
     this.uCaStrength.value = s.caStrength;
-    // Map user-friendly sharpenStrength [0..0.6] -> RCAS sharpness [2.0 (off) .. 1.16]
-    this.uRcasSharpness.value = Math.max(0.8, 2.0 - s.sharpenStrength * 1.4);
+    // The fewer pixels are drawn, the softer the picture comes out of `Temporal`.
+    this.uSharpness.value = s.sharpenStrength > 0 ? Math.min(1, s.sharpenStrength + (this.temporal ? 1 - this.share : 0) * 0.5) : 0;
     this.uGrainStrength.value = s.grainStrength;
     this.uTime24Hz.value = Math.floor(elapsedSeconds * 24.0) % 2048;
 

@@ -2,12 +2,13 @@ import { Box3, BufferAttribute, BufferGeometry, Sphere, Vector3 } from 'three';
 import { LIGHT } from '../core/device.js';
 import type { KarstSDFWorld } from './KarstSDF.js';
 import type { KarstSDFParams } from './karstTypes.js';
-import type { MeshReply, MeshRequest } from './meshWorker.js';
+import type { MeshReply, MeshRequest, PackedMesh } from './meshWorker.js';
 import type { RealMap } from './realMap.js';
+import type { RingTile } from './ringTile.js';
 import type { ChunkGeoLOD } from './SurfaceNetsMesher.js';
 
 interface Waiting {
-  resolve(g: BufferGeometry | null): void;
+  resolve(reply: MeshReply): void;
   reject(err: Error): void;
 }
 
@@ -16,6 +17,7 @@ interface Waiting {
  * world, brought up to date before the first job that follows an edit.
  */
 export class MeshFarm {
+  public readonly threads: number;
   /** Jobs worth having under way at once: enough to keep every thread busy. */
   public readonly capacity: number;
   private readonly waiting = new Map<number, Waiting>();
@@ -23,13 +25,14 @@ export class MeshFarm {
   private syncedRevision = -1;
 
   private constructor(private readonly workers: Worker[]) {
+    this.threads = workers.length;
     this.capacity = workers.length * 2;
     for (const w of workers) {
       w.onmessage = ({ data }: MessageEvent<MeshReply>) => {
         const job = this.waiting.get(data.id);
         this.waiting.delete(data.id);
         if (data.error) job?.reject(new Error(data.error));
-        else job?.resolve(data.mesh ? toGeometry(data.mesh) : null);
+        else job?.resolve(data);
       };
       w.onerror = (e) => {
         for (const job of this.waiting.values()) job.reject(new Error(e.message || 'mesh worker'));
@@ -41,7 +44,7 @@ export class MeshFarm {
   /** Null where the browser gives no threads: the caller meshes on its own then. */
   public static create(): MeshFarm | null {
     try {
-      const count = Math.min(LIGHT ? 2 : 4, Math.max(1, (navigator.hardwareConcurrency || 4) - 2));
+      const count = Math.min(LIGHT ? 3 : 8, Math.max(1, (navigator.hardwareConcurrency || 4) - 2));
       return new MeshFarm(
         Array.from({ length: count }, () => new Worker(new URL('./meshWorker.ts', import.meta.url), { type: 'module' })),
       );
@@ -58,14 +61,24 @@ export class MeshFarm {
   }
 
   /** Same mesh as `buildSurfaceNetsChunk`, with the world as it is at the time of the call. */
-  public build(world: KarstSDFWorld, cx: number, cz: number, params: KarstSDFParams, lod: ChunkGeoLOD): Promise<BufferGeometry | null> {
+  public async build(world: KarstSDFWorld, cx: number, cz: number, params: KarstSDFParams, lod: ChunkGeoLOD): Promise<BufferGeometry | null> {
+    const { mesh } = await this.ask(world, (id) => ({ job: { id, cx, cz, params, lod, compact: LIGHT && lod === 0 } }));
+    return mesh ? toGeometry(mesh) : null;
+  }
+
+  /** The same for `buildRingTile`. */
+  public async buildTile(world: KarstSDFWorld, tile: number, params: KarstSDFParams): Promise<RingTile | null> {
+    const { tile: t } = await this.ask(world, (id) => ({ around: { id, tile, params } }));
+    return t ? { whole: toGeometry(t.whole), rocky: t.rocky, near: t.near.map(({ name, mesh }) => ({ name, geometry: toGeometry(mesh) })) } : null;
+  }
+
+  private ask(world: KarstSDFWorld, request: (id: number) => MeshRequest): Promise<MeshReply> {
     if (world.revision !== this.syncedRevision) {
       this.tell({ patch: world.takePatch() });
       this.syncedRevision = world.revision;
     }
     const id = this.nextId++;
-    const request: MeshRequest = { job: { id, cx, cz, params, lod } };
-    this.workers[id % this.workers.length].postMessage(request);
+    this.workers[id % this.workers.length].postMessage(request(id));
     return new Promise((resolve, reject) => this.waiting.set(id, { resolve, reject }));
   }
 
@@ -78,10 +91,11 @@ export class MeshFarm {
   }
 }
 
-function toGeometry(m: NonNullable<MeshReply['mesh']>): BufferGeometry {
+function toGeometry(m: PackedMesh): BufferGeometry {
   const g = new BufferGeometry();
   for (const a of m.attributes) g.setAttribute(a.name, new BufferAttribute(a.array, a.itemSize, a.normalized));
   g.setIndex(new BufferAttribute(m.index, 1));
+  if (m.lighter) g.userData.lighter = m.lighter;
   g.boundingBox = new Box3(new Vector3().fromArray(m.box[0]), new Vector3().fromArray(m.box[1]));
   g.boundingSphere = new Sphere(new Vector3().fromArray(m.sphere[0]), m.sphere[1]);
   return g;

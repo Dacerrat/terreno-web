@@ -1,6 +1,6 @@
 import { Euler, MOUSE, PerspectiveCamera, TOUCH, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import type { AtmosphereState, BrushTool, FormationKind } from './state.js';
+import type { AtmosphereState, BrushTool,} from './state.js';
 import { getQuality, isHandheld, type Quality, setQuality } from './device.js';
 import { getControlsHint, getLang, getTouchHint, L, onLangChange, setLang, type Lang } from './i18n.js';
 import { type CameraView, type LandId, LANDS, type MapId, nameOf, placesOf } from './maps.js';
@@ -1216,19 +1216,27 @@ export function createSceneControls(
             },
           },
           {
-            kind: 'toggle',
-            label: L('RCAS sharpening', 'Nitidez RCAS'),
-            get: () => state.postfx.sharpen,
+            kind: 'select',
+            label: L('Sharpness', 'Nitidez'),
+            options: [
+              { label: L('None', 'Ninguna'), value: 'none' },
+              { label: L('Fine', 'Fina'), value: 'fine' },
+              { label: L('Adaptive', 'Adaptativa'), value: 'adaptive' },
+              { label: L('Classic', 'Clásica'), value: 'classic' },
+              { label: L('Clarity', 'Claridad'), value: 'clarity' },
+              { label: L('Adaptive + clarity', 'Adaptativa + claridad'), value: 'both' },
+            ],
+            get: () => state.postfx.sharpness,
             set: (v) => {
-              state.postfx.sharpen = v;
+              state.postfx.sharpness = v as AtmosphereState['postfx']['sharpness'];
             },
           },
           {
             kind: 'range',
             label: L('Sharpen strength', 'Fuerza nitidez'),
             min: 0,
-            max: 0.6,
-            step: 0.02,
+            max: 1,
+            step: 0.05,
             decimals: 2,
             get: () => state.postfx.sharpenStrength,
             set: (v) => {

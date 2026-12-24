@@ -15,7 +15,7 @@ import {
   Vector2,
   Vector3,
 } from 'three';
-import { abs, attribute, cameraFar, cameraNear, cameraPosition, clamp, cross, float, fract, length, max, mix, mod, normalize, perspectiveDepthToViewZ, positionGeometry, positionView, screenUV, smoothstep, step, texture, uniform, uniformArray, varying, vec2, vec3 } from 'three/tsl';
+import { abs, attribute, cameraFar, cameraNear, cameraPosition, clamp, cross, float, fract, length, max, mix, mod, normalize, perspectiveDepthToViewZ, positionGeometry, positionView, screenUV, smoothstep, step, texture, uniform, uniformArray, varying, vec3} from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshBasicNodeMaterial } from 'three/webgpu';
 import { gloomFor } from '../atmosphere/atmosphereParams.js';

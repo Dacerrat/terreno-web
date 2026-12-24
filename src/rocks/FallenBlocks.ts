@@ -8,9 +8,10 @@ import {
   Vector3,
 } from 'three';
 import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
-import type { MeshStandardNodeMaterial } from 'three/webgpu';
+import { MeshStandardNodeMaterial } from 'three/webgpu';
 import type { StreamStone } from '../sculpt/streamShapes.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
+import { LIGHT } from '../core/device.js';
 import { valueNoiseAt } from '../terrain/landCover.js';
 import { CellSweep } from './CellSweep.js';
 import type { RockAssetKey, RockAssetMap } from './rockAssets.js';
@@ -19,11 +20,14 @@ import { StillGroup } from '../core/StillGroup.js';
 
 const CELL = 10; // metres
 const MAX_PER_SHAPE = 2200;
+/** Pictures of phones have fewer pixels for the same thing. */
+const SEEN = LIGHT ? 1.5 : 1;
 /** Share of the scan's vertices at each level of detail, and the apparent size (radius over distance) it is for. */
 const LEVELS = [
-  { keep: 1, from: 0.045 },
-  { keep: 0.3, from: 0.013 },
-  { keep: 0.09, from: 0.0016 },
+  { keep: 1, from: 0.09 * SEEN },
+  { keep: 0.3, from: 0.03 * SEEN },
+  { keep: 0.09, from: 0.011 * SEEN },
+  { keep: 0.03, from: 0.0016 * SEEN },
 ];
 
 /** Scanned blocks with their edges, then boulders the sea has worn round, and the mean light of each photograph. */
@@ -73,6 +77,8 @@ export class FallenBlocks {
   public readonly group = new StillGroup();
   private readonly meshes: InstancedMesh[][] = SHAPES.map(() => []);
   private world: KarstSDFWorld | null = null;
+  private readonly looks = new Map<InstancedMesh, MeshStandardNodeMaterial>();
+  private readonly grey = new MeshStandardNodeMaterial({ color: 0x77746c, roughness: 0.92, metalness: 0 });
   private laid = SHAPES.map(emptyBlocks);
   private next = SHAPES.map(emptyBlocks);
   /** Those of the streams, which have nothing to do with cliffs. */
@@ -110,7 +116,13 @@ export class FallenBlocks {
     mesh.receiveShadow = true;
     mesh.frustumCulled = false;
     this.group.add(mesh);
+    this.looks.set(mesh, material);
     return mesh;
+  }
+
+  /** In the mirror of the sea all of them are of one plain grey: nobody can tell there, and it is one shader, not six. */
+  public plain(on: boolean): void {
+    for (const levels of this.meshes) for (const m of levels) m.material = on ? this.grey : this.looks.get(m)!;
   }
 
   /** `world` when it stands in a real place, null on the island. */

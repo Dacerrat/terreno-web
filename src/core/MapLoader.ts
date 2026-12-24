@@ -29,10 +29,32 @@ interface MapSystems {
   rocks: CliffRocksGPU;
   stones: BeachStones;
   getParams: () => KarstSDFParams;
+  /** The rock of the map is known, though nothing of it has been meshed. */
+  onRock: () => void;
 }
 
 type Progress = (fraction: number) => Promise<void>;
 const silent: Progress = async () => {};
+
+/** The ground of a map as it comes, with all there is on it. */
+function lay(world: KarstSDFWorld, map: RealMap): void {
+  world.initRealMap(realMapHeights(map));
+  dressMap(world, map.extras);
+}
+
+/** The ground of a map, and nothing of what it takes to draw it. See `MapLoader.open`. */
+export async function prepareGround(world: KarstSDFWorld, id: MapId, fillHeights?: () => void): Promise<RealMap | null> {
+  const map = hasLand(id) ? await loadRealMap(id) : null;
+  if (fillHeights) fillHeights();
+  else if (map) lay(world, map);
+  else world.initCalaKarstPreset();
+  world.mapId = id;
+  world.land = map && landOf(map);
+  // Before the threads get their own copy of the map: beds are worn smooth, and there is no scrub in the water.
+  world.wetBeds();
+  world.follow();
+  return map;
+}
 
 /** Puts a map in place: its kind of rock, the land around it and, for a fresh start, its heights. */
 export class MapLoader {
@@ -40,36 +62,23 @@ export class MapLoader {
 
   /**
    * Opens a map. `fillHeights` sets the ground of the editable square: the map's own by default, or that of a saved
-   * scene. The caller rebuilds the square's meshes.
+   * scene. `prepared`: from `prepareGround`, if that has been done. The caller rebuilds the square's meshes.
    */
-  async open(id: MapId, onProgress = silent, fillHeights?: () => void): Promise<RealMap | null> {
-    const { world, terrain, surroundings, plants, rocks, stones, getParams } = this.sys;
-    const map = hasLand(id) ? await loadRealMap(id) : null;
-    if (fillHeights) fillHeights();
-    else if (map) this.lay(map);
-    else world.initCalaKarstPreset();
-    world.mapId = id;
-    world.land = map && landOf(map);
-    // Before the threads get their own copy of the map: beds are worn smooth, and there is no scrub in the water.
-    world.wetBeds();
-    world.follow();
+  async open(id: MapId, onProgress = silent, fillHeights?: () => void, prepared?: Promise<RealMap | null>): Promise<RealMap | null> {
+    const { world, terrain, surroundings, plants, rocks, stones, getParams, onRock } = this.sys;
+    const map = await (prepared ?? prepareGround(world, id, fillHeights));
     terrain.setMap(map);
     if (map) await terrain.loadTurf();
     terrain.setLayeredRock(map !== null);
     rocks.setLayeredRock(map !== null);
     stones.setWorld(map && world);
+    onRock();
     // After the heights: its cliffs overlap the edge of the square.
-    if (map) await surroundings.show(map, terrain.getLayeredMaterials(), terrain.canopy(), world, getParams(), onProgress);
+    if (map) await surroundings.show(map, terrain.getLayeredMaterials(), terrain.canopy(), (t) => terrain.tileAround(world, map, t, getParams()), onProgress);
     else surroundings.hide();
     if (map) await plants.loadScrub();
     plants.setRealGround(world.land, surroundings.plantable);
     return map;
-  }
-
-  /** The ground of a map as it comes, with all there is on it. */
-  private lay(map: RealMap): void {
-    this.sys.world.initRealMap(realMapHeights(map));
-    dressMap(this.sys.world, map.extras);
   }
 
   /** A low and level island, to start from nothing, in the place of the open map. The caller brings the meshes up to date. */
@@ -89,7 +98,7 @@ export class MapLoader {
   async restoreGround(): Promise<void> {
     const { world } = this.sys;
     const { mapId, land } = world;
-    if (hasLand(mapId)) this.lay(await loadRealMap(mapId));
+    if (hasLand(mapId)) lay(world, await loadRealMap(mapId));
     else world.initCalaKarstPreset();
     world.mapId = mapId;
     world.land = land;

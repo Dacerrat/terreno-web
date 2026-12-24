@@ -1,21 +1,22 @@
+import { shared } from '../core/shared.js';
 import { Color, Vector3 } from 'three';
-import { cameraPosition, clamp, cos, dot, exp, exp2, float, floor, Fn, fract, If, length, log2, max, mix, normalize, sin, smoothstep, step, uniform, vec2, vec3 } from 'three/tsl';
+import { cameraPosition, clamp, cos, dot, exp, exp2, float, floor, Fn, fract, If, length, log2, max, mix, normalize, sin, smoothstep, step, vec2, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { hash21, valueNoise2D } from '../terrain/cliffGeology.js';
 import { onlyWhere } from '../terrain/onlyWhere.js';
 
 /** How hard it rains, 0-1. */
-export const uRain = uniform(0);
+export const uRain = shared(0);
 /** Light that falling rain takes away on average, per metre: some two kilometres of view, and one in the worst downpour. */
 export const rainThickness = (): Node<'float'> => uRain.mul(uRain.pow(4.0).mul(0.0012).add(uRain.mul(0.001)).add(0.0007));
 /** How soaked everything under the open sky is, and how full the hollows are, 0-1. They lag behind the rain. */
-export const uWet = uniform(0);
-export const uPools = uniform(0);
+export const uWet = shared(0);
+export const uPools = shared(0);
 /** Seconds on the clock of the scene. */
-export const uRainTime = uniform(0);
+export const uRainTime = shared(0);
 /** Light of the lightning at this moment (colour times strength, 0 between flashes) and where in the sky it is. */
-export const uFlash = uniform(new Color(0, 0, 0));
-export const uFlashDir = uniform(new Vector3(0, 0.4, -1).normalize());
+export const uFlash = shared(new Color(0, 0, 0));
+export const uFlashDir = shared(new Vector3(0, 0.4, -1).normalize());
 
 let begun = false;
 

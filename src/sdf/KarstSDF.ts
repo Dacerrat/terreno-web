@@ -1741,17 +1741,6 @@ export class KarstSDFWorld {
     return null;
   }
 
-  public undoModifier(kind?: 'arch' | 'fin'): DirtyBoundsXZ | null {
-    this.revision++;
-    for (let i = this.modifiers.length - 1; i >= 0; i--) {
-      if (!kind || this.modifiers[i].kind === kind) {
-        const [removed] = this.modifiers.splice(i, 1);
-        return { minX: removed.minX, maxX: removed.maxX, minZ: removed.minZ, maxZ: removed.maxZ };
-      }
-    }
-    return null;
-  }
-
   public clearArchesOnly(): boolean {
     this.revision++;
     const before = this.modifiers.length;

@@ -1,5 +1,6 @@
+import { shared } from '../core/shared.js';
 import { Color, Vector3 } from 'three';
-import { uniform } from 'three/tsl';
+
 import type { AtmosphereState } from '../core/state.js';
 import { sunDirectionFromAngles } from '../core/state.js';
 import { darknessFor, uDark } from './night.js';
@@ -19,18 +20,18 @@ export const ATMO_CONSTANTS = {
 export function createAtmosphereUniforms(initialState: AtmosphereState) {
   const sunDir = sunDirectionFromAngles(initialState.sunElevation, initialState.sunAzimuth);
   return {
-    uSunDir: uniform(sunDir),
-    uSunElevationRad: uniform((initialState.sunElevation * Math.PI) / 180),
-    uHaze: uniform(initialState.haze),
-    uSeaMist: uniform(initialState.seaMist),
-    uSeaMistHeight: uniform(initialState.seaMistHeight),
-    uOzone: uniform(initialState.ozone),
-    uCloudCoverage: uniform(initialState.cloudCoverage),
-    uCloudWindSpeed: uniform(initialState.cloudWindSpeed),
-    uCirrusCoverage: uniform(initialState.cirrusCoverage),
-    uCirrusDensity: uniform(initialState.cirrusDensity),
-    uWindSpeed: uniform(initialState.windSpeed),
-    uTime: uniform(0),
+    uSunDir: shared(sunDir),
+    uSunElevationRad: shared((initialState.sunElevation * Math.PI) / 180),
+    uHaze: shared(initialState.haze),
+    uSeaMist: shared(initialState.seaMist),
+    uSeaMistHeight: shared(initialState.seaMistHeight),
+    uOzone: shared(initialState.ozone),
+    uCloudCoverage: shared(initialState.cloudCoverage),
+    uCloudWindSpeed: shared(initialState.cloudWindSpeed),
+    uCirrusCoverage: shared(initialState.cirrusCoverage),
+    uCirrusDensity: shared(initialState.cirrusDensity),
+    uWindSpeed: shared(initialState.windSpeed),
+    uTime: shared(0),
   };
 }
 

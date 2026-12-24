@@ -80,6 +80,11 @@ export class BeachStones {
     void this.build(assets, look);
   }
 
+  /** See `FallenBlocks.plain`. The rest have no place in the mirror. */
+  public plain(on: boolean): void {
+    this.blocks.plain(on);
+  }
+
   /** `world` when it stands in a real place, null on the island (whose beaches are sand). */
   public setWorld(world: KarstSDFWorld | null): void {
     this.world = world;

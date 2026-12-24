@@ -1,5 +1,4 @@
 import { BufferAttribute, BufferGeometry, type Material, Mesh, type Vector3 } from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   cameraPosition,
   dFdx,
@@ -21,14 +20,13 @@ import {
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshStandardNodeMaterial } from 'three/webgpu';
 import { ROCK_DETAIL_LAYER } from '../rocks/CliffRocksGPU.js';
-import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import type { RockMaterials } from '../sdf/KarstTerrainMesh.js';
-import { type KarstSDFParams, SDF_HALF_XZ } from '../sdf/karstTypes.js';
-import { groundMask, hasRelief, type RealLand, type RealMap, RING_CHUNKS } from '../sdf/realMap.js';
-import { bedCoords } from '../sdf/rockBeds.js';
-import { buildSurfaceNetsChunk, CHUNK_COUNT_XZ } from '../sdf/SurfaceNetsMesher.js';
+import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
+import { type RealMap, RING_CHUNKS } from '../sdf/realMap.js';
+import { RING_TILES, type RingTile } from '../sdf/ringTile.js';
+import { CHUNK_COUNT_XZ } from '../sdf/SurfaceNetsMesher.js';
 import { valueNoise2D } from '../terrain/cliffGeology.js';
-import { fieldColour, fieldNode, meadowColour, PLANTED_BELT, scrubColour, wildCoverNode } from '../terrain/landCover.js';
+import { fieldColour, fieldNode, meadowColour, scrubColour, wildCoverNode } from '../terrain/landCover.js';
 import { canopyAt, type CanopyView } from '../terrain/layeredRock.js';
 import { PlantedMaterial } from '../terrain/PlantedMaterial.js';
 import { StillGroup } from '../core/StillGroup.js';
@@ -36,8 +34,6 @@ import { uWet } from '../atmosphere/storm.js';
 import { buildBeyond, buildSurf, coarser, createSurfMaterial, uFarSwell } from './farLand.js';
 
 const CHUNK = (SDF_HALF_XZ * 2) / CHUNK_COUNT_XZ; // 48 m
-const TILE = 4; // chunks per side of one mesh
-const CELLS = 10; // grid cells per side of a plain chunk (4.8 m each)
 const RING_HALF = SDF_HALF_XZ + RING_CHUNKS * CHUNK;
 const FAR_TILE = 48; // cells per side of one far mesh
 /** The terrain material's close-up detail has faded out by 135 m. */
@@ -63,13 +59,12 @@ export class SurroundingTerrain {
     this.group.name = 'SurroundingTerrain';
   }
 
-  /** `world` must already be set to the map: its cliffs are meshed here too. */
+  /** `tileOf` makes the pieces of the land around, one after another (see `buildRingTile`). */
   public async show(
     map: RealMap,
     rock: RockMaterials,
     canopy: Pick<CanopyView, 'cover' | 'sunDir'>,
-    world: KarstSDFWorld,
-    params: KarstSDFParams,
+    tileOf: (t: number) => Promise<RingTile | null>,
     onProgress: (fraction: number) => Promise<void>,
   ): Promise<void> {
     if (this.shown === map) return;
@@ -86,7 +81,7 @@ export class SurroundingTerrain {
       mesh.renderOrder = 3;
       mesh.layers.set(ROCK_DETAIL_LAYER);
     }
-    await this.buildRing(map, world, params, onProgress);
+    await this.buildRing(map, tileOf, onProgress);
   }
 
   public hide(): void {
@@ -122,47 +117,27 @@ export class SurroundingTerrain {
     return mesh;
   }
 
-  private async buildRing(
-    map: RealMap,
-    world: KarstSDFWorld,
-    params: KarstSDFParams,
-    onProgress: (fraction: number) => Promise<void>,
-  ): Promise<void> {
-    const first = -RING_CHUNKS;
-    const tiles = (CHUNK_COUNT_XZ + RING_CHUNKS * 2) / TILE;
-    const inSquare = (c: number): boolean => c >= 0 && c < CHUNK_COUNT_XZ;
+  private async buildRing(map: RealMap, tileOf: (t: number) => Promise<RingTile | null>, onProgress: (fraction: number) => Promise<void>): Promise<void> {
+    const tiles = Array.from({ length: RING_TILES }, (_, t) => tileOf(t));
     let pausedAt = performance.now();
-    for (let t = 0; t < tiles * tiles; t++) {
-      const parts: BufferGeometry[] = [];
-      let rocky = false;
-      for (let k = 0; k < TILE * TILE; k++) {
-        const cx = first + (t % tiles) * TILE + (k % TILE);
-        const cz = first + Math.floor(t / tiles) * TILE + Math.floor(k / TILE);
-        if (inSquare(cx) && inSquare(cz)) continue;
-        const cliffs = hasRelief(map, cx, cz);
-        const part = cliffs ? buildSurfaceNetsChunk(world, cx, cz, params) : plainChunk(world.land!, cx, cz);
-        if (part) {
-          parts.push(part);
-          const belt = PLANTED_BELT / CHUNK;
-          if (Math.min(cx, cz) >= -belt && Math.max(cx, cz) < CHUNK_COUNT_XZ + belt) {
-            const m = new Mesh(part);
-            m.name = `Around_${cx}_${cz}`;
-            this.plantable.push(m);
-          }
-        }
-        rocky ||= cliffs;
-        if (performance.now() - pausedAt > 100) {
-          await onProgress((t + k / (TILE * TILE)) / (tiles * tiles));
-          pausedAt = performance.now();
-        }
-        if (this.shown !== map) return; // another map was opened meanwhile
+    for (const [t, asked] of tiles.entries()) {
+      const tile = await asked;
+      if (this.shown !== map) return; // another map was opened meanwhile
+      if (performance.now() - pausedAt > 100) {
+        await onProgress(t / RING_TILES);
+        pausedAt = performance.now();
       }
-      if (parts.length === 0) continue;
-      const mesh = this.add(`Surround_${t}`, mergeGeometries(parts), this.rock!.far);
+      if (!tile) continue;
+      for (const { name, geometry } of tile.near) {
+        const m = new Mesh(geometry);
+        m.name = name;
+        this.plantable.push(m);
+      }
+      const mesh = this.add(`Surround_${t}`, tile.whole, this.rock!.far);
       mesh.receiveShadow = true;
-      mesh.castShadow = rocky;
+      mesh.castShadow = tile.rocky;
       // The water's mirror shows the cliffs; the hills behind them hide there.
-      if (!rocky) mesh.layers.set(ROCK_DETAIL_LAYER);
+      if (!tile.rocky) mesh.layers.set(ROCK_DETAIL_LAYER);
       this.ring.push(mesh);
     }
   }
@@ -217,52 +192,6 @@ export class SurroundingTerrain {
       }
     }
   }
-}
-
-/** Ground without cliffs: a grid with the vertex data the terrain's rock material reads. Null in open sea. */
-function plainChunk(land: RealLand, cx: number, cz: number): BufferGeometry | null {
-  const side = CELLS + 1;
-  const count = side * side;
-  const pos = new Float32Array(count * 3);
-  const nor = new Float32Array(count * 3);
-  const strata = new Float32Array(count * 4);
-  const curv = new Float32Array(count);
-  const bed = { q: 0, u: 0, v: 0 };
-  const r = 3.0;
-  let top = -99;
-  for (let k = 0; k < count; k++) {
-    const x = -SDF_HALF_XZ + (cx + (k % side) / CELLS) * CHUNK;
-    const z = -SDF_HALF_XZ + (cz + Math.floor(k / side) / CELLS) * CHUNK;
-    const h = land.height(x, z);
-    const e = land.height(x + r, z);
-    const w = land.height(x - r, z);
-    const s = land.height(x, z + r);
-    const n = land.height(x, z - r);
-    const gx = (e - w) / (2 * r);
-    const gz = (s - n) / (2 * r);
-    const len = 1 / Math.sqrt(1 + gx * gx + gz * gz);
-    top = Math.max(top, h);
-    pos.set([x, h, z], k * 3);
-    nor.set([-gx * len, len, -gz * len], k * 3);
-    curv[k] = Math.max(-0.5, Math.min(0.5, (h - (e + w + s + n) / 4) * 0.35));
-    bedCoords(x, h, z, bed);
-    strata.set([bed.q, bed.u, bed.v, groundMask(land, x, h, z)], k * 4);
-  }
-  if (top < -4) return null;
-  const idx = new Uint32Array(CELLS * CELLS * 6);
-  for (let c = 0; c < CELLS * CELLS; c++) {
-    const a = Math.floor(c / CELLS) * side + (c % CELLS);
-    idx.set([a, a + side, a + 1, a + 1, a + side, a + side + 1], c * 6);
-  }
-  const geo = new BufferGeometry();
-  geo.setAttribute('aStrata', new BufferAttribute(strata, 4));
-  geo.setAttribute('position', new BufferAttribute(pos, 3));
-  geo.setAttribute('normal', new BufferAttribute(nor, 3));
-  geo.setAttribute('aCavityAO', new BufferAttribute(new Float32Array(count).fill(1), 1));
-  geo.setAttribute('aCurvature', new BufferAttribute(curv, 1));
-  geo.setAttribute('aPaint', new BufferAttribute(new Uint8Array(count * 4), 4, true));
-  geo.setIndex(new BufferAttribute(idx, 1));
-  return geo;
 }
 
 /**

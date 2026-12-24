@@ -1,3 +1,4 @@
+import { shared } from '../core/shared.js';
 import { Box3, BufferAttribute, Mesh, PlaneGeometry, Vector3 } from 'three';
 import {
   abs,
@@ -19,7 +20,6 @@ import {
   smoothstep,
   texture,
   transformNormalToView,
-  uniform,
   varying,
   vec2,
   vec3,
@@ -74,9 +74,9 @@ const evalCliffStrataDisp = Fn(
 
 export class TerrainMesh {
   public readonly mesh: Mesh;
-  public readonly uShowCursor = uniform(1.0);
-  public readonly uCursorPressed = uniform(0.0);
-  public readonly uStrataAngleRad = uniform((68 * Math.PI) / 180);
+  public readonly uShowCursor = shared(1.0);
+  public readonly uCursorPressed = shared(0.0);
+  public readonly uStrataAngleRad = shared((68 * Math.PI) / 180);
 
   constructor(terrainGPU: TerrainGPU, textures: TerrainTextures) {
     const segments = TERRAIN_GRID - 1;

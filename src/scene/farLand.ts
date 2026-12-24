@@ -1,5 +1,6 @@
+import { shared } from '../core/shared.js';
 import { BufferAttribute, BufferGeometry } from 'three';
-import { attribute, cameraPosition, float, length, max, mix, positionGeometry, positionWorld, sin, smoothstep, uniform, varying, vec2, vec3 } from 'three/tsl';
+import { attribute, cameraPosition, float, length, max, mix, positionGeometry, positionWorld, sin, smoothstep, varying, vec2, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshStandardNodeMaterial } from 'three/webgpu';
 import type { HeightGrid } from '../sdf/realMap.js';
@@ -202,7 +203,7 @@ export function coarser(g: HeightGrid, by: number): HeightGrid {
 }
 
 /** Height of the waves on that shore. */
-export const uFarSwell = uniform(1);
+export const uFarSwell = shared(1);
 
 /** White water that comes in, breaks up and runs back, seen from a kilometre and more. */
 export function createSurfMaterial(uTime: Node<'float'>): MeshStandardNodeMaterial {
