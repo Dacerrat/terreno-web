@@ -85,7 +85,7 @@ export const stormLight = (storm: number): number => Math.min(1, Math.max(0, sto
 /** How far the lens opens for the light there is, as eyes and cameras do: 1 in mid-afternoon sunshine. */
 export function lensFor(sunDirY: number, coverage: number, storm = 0): number {
   const missing = 0.47 - Math.max(sunDirY, -0.07);
-  return 1.0 + (missing > 0 ? 0.65 : 0.13) * missing + 0.17 * overcastFor(coverage) + 0.42 * gloomFor(coverage) * stormLight(storm);
+  return 1.0 + (missing > 0 ? 0.65 : 0.13) * missing + 0.17 * overcastFor(coverage) + 0.62 * gloomFor(coverage) * stormLight(storm);
 }
 
 /**

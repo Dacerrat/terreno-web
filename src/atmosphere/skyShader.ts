@@ -5,6 +5,7 @@ import {
   abs,
   asin,
   cameraPosition,
+  cameraViewMatrix,
   clamp,
   degrees,
   dot,
@@ -21,14 +22,16 @@ import {
   pow,
   smoothstep,
   sqrt,
+  step,
   vec3,
   vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import type { WebGPURenderer } from 'three/webgpu';
+import { BANK_HEIGHT, BANK_MEAN, uAirOn, uAirReach, uAirSky, uAirSun, uBanks } from './air.js';
 import type { AtmosphereUniforms } from './atmosphereParams.js';
 import { CloudMap } from './CloudMap.js';
-import { uFlash, uFlashDir, uRain, uRainTime } from './storm.js';
+import { rainThickness, uFlash, uFlashDir, uRain, uRainTime } from './storm.js';
 import { valueNoise2D } from '../terrain/cliffGeology.js';
 import {
   CLOUD_EARTH_RADIUS_KM,
@@ -57,6 +60,8 @@ export interface SkyShaderNodes {
     camPos: Node<'vec3'>,
   ) => Node<'vec3'>;
   createAerialFogNode: () => Node<'vec4'>;
+  /** What a direction of view gets from the whole sky through what floats in the air: fog, and falling rain. */
+  airLight: (viewDir: Node<'vec3'>) => { fog: Node<'vec3'>; rain: Node<'vec3'> };
   /** Blends the low sea fog into a sky colour seen along `viewDir` from the camera. */
   applySeaMistToSky: (skyColor: Node<'vec3'>, viewDir: Node<'vec3'>) => Node<'vec3'>;
 }
@@ -354,25 +359,53 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
    *   and dark intertidal rock keep 100% crisp deep blacks (ZERO milky fog wash!).
    * - Beyond ~220 m, wavelength-dependent Rayleigh + sea-level coastal Mie separates distant headlands & horizon.
    */
+  /** Light that has bounced about in the fog has lost most of its colour. */
+  const pale = (colour: Node<'vec3'>, most: number): Node<'vec3'> => mix(colour, vec3(dot(colour, vec3(0.2126, 0.7152, 0.0722))).mul(vec3(0.985, 1.0, 1.025)), most);
+
+  const horizonAlong = (dir: Node<'vec3'>): Node<'vec3'> => computeFastHorizonColor(normalize(vec3(dir.x, max(dir.y, 0.02), dir.z)));
+
+  /** Light of the whole sky, and of a flash, in the middle of a bank of fog: nearly the same from everywhere. */
+  const skyInFog = (dir: Node<'vec3'>): Node<'vec3'> =>
+    pale(mix(horizonAlong(dir), uAirSky, 0.62), 0.6).mul(0.95).add(uFlash.mul(exp(dot(dir, uFlashDir).sub(1.0).mul(4.0)).mul(0.4).add(0.1)));
+
+  /** A thick bank as seen from outside, with the light of the sun that `AirVolume` finds in it on average. */
+  const bankLight = (dir: Node<'vec3'>): Node<'vec3'> => {
+    const c = dot(dir, uSunDir);
+    return skyInFog(dir)
+      .mul(0.8)
+      .add(uAirSun.mul(henyeyGreenstein(c, float(0.76)).mul(0.2).add(henyeyGreenstein(c, float(0.42)).mul(0.3)).add(henyeyGreenstein(c, float(0.12)).mul(0.36))));
+  };
+
+  /** Metres along a ray to where the volume of air ends, 0 when there is none: nor does the mirror of the sea have one. */
+  const airEnd = (dir: Node<'vec3'>, camPos: Node<'vec3'>): Node<'float'> => {
+    const ahead = max(cameraViewMatrix.mul(vec4(dir, 0.0)).z.negate(), 0.2);
+    return uAirReach.div(ahead).mul(uAirOn).mul(step(0.01, camPos.y));
+  };
+
   /**
    * Low sea fog ("bruma marina"): exponential height fog, density rho0 * exp(-h / H) with H a few tens
    * of metres, integrated analytically along the ray from the camera. Returns (fog colour, transmittance).
-   * The first ~25 m stay clear so close-up rock keeps its contrast.
+   * The first ~25 m stay clear so close-up rock keeps its contrast. Where the air is drawn as a volume (`AirVolume`) this is
+   * only what lies beyond it: `from` metres. The same goes for banks of fog, of which only their mean is left here.
    */
   const computeSeaMist = Fn(
-    ([dir, rayLen, camY]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
+    ([dir, rayLen, camY, from]: [Node<'vec3'>, Node<'float'>, Node<'float'>, Node<'float'>]) => {
       const H = max(uSeaMistHeight, 1.0);
       // Balanced maritime mist for soft natural horizon transition without washing out deep navy sea
-      // Up to 0.65 a mist that veils the far shore; from there on it closes into real fog: a few hundred metres of view.
-      const rho0 = uSeaMist.mul(0.0021).add(pow(smoothstep(0.65, 1.0, uSeaMist), 2.0).mul(0.006));
-      const L = max(rayLen.sub(25.0), 0.0);
+      const rho0 = uSeaMist.mul(0.0021);
+      const L = max(rayLen.sub(max(from, 25.0)), 0.0);
       const dy = dir.y;
-      const k = L.mul(dy).div(H);
       // ∫0^L exp(-(h0 + t dy)/H) dt  (limit L when the ray is horizontal)
-      const pathIntegral = abs(k)
-        .lessThan(1e-3)
-        .select(L, H.mul(float(1.0).sub(exp(k.negate()))).div(dy));
-      const tau = rho0.mul(exp(max(camY, 0.0).negate().div(H))).mul(pathIntegral);
+      const along = (h: Node<'float'>): Node<'float'> => {
+        const k = L.mul(dy).div(h);
+        return abs(k)
+          .lessThan(1e-3)
+          .select(L, h.mul(float(1.0).sub(exp(k.negate()))).div(dy));
+      };
+      const height = max(camY.add(from.mul(dy)), 0.0);
+      const thin = rho0.mul(exp(height.negate().div(H))).mul(along(H));
+      const banks = uBanks.mul(BANK_MEAN).mul(exp(height.negate().div(BANK_HEIGHT))).mul(along(float(BANK_HEIGHT)));
+      const tau = thin.add(banks);
       const transmittance = exp(tau.negate());
 
       // Mist colour: the horizon sky it scatters, brightened toward the sun (forward Mie).
@@ -380,7 +413,7 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       const sunTrans = computeLightTransmittance(float(0.05), uSunDir.y);
       const forward = henyeyGreenstein(dot(dir, uSunDir), float(0.6)).mul(0.9);
       const mistColor = horizon.mul(0.92).add(sunTrans.mul(forward).mul(0.35));
-      return vec4(mistColor, transmittance);
+      return vec4(mix(mistColor, bankLight(dir), banks.div(max(tau, 0.000001))), transmittance);
     },
   );
 
@@ -430,9 +463,10 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       .mul(baseInScatterColor.add(sunInScatterBoost));
 
     // Sea mist sits between the camera and the aerial-perspective haze.
-    const mist = computeSeaMist(dir, dist, cPos.y);
-    // And the rain in front of it all: a kilometre and a half of view in a downpour.
-    const rainT = exp(uRain.mul(max(dist.sub(18.0), 0.0)).mul(-0.00135));
+    const from = airEnd(dir, cPos);
+    const mist = computeSeaMist(dir, dist, cPos.y, from);
+    // And the rain in front of it all: less than a kilometre of view in a downpour.
+    const rainT = exp(rainThickness().mul(max(dist.sub(max(from, 18.0)), 0.0)).negate());
     const mistT = mist.w.mul(rainT);
     const transmittanceWithMist = transmittance.mul(mistT);
     const inScatter = aerialInScatter
@@ -471,7 +505,8 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
   };
 
   const applySeaMistToSky = (skyColor: Node<'vec3'>, viewDir: Node<'vec3'>): Node<'vec3'> => {
-    const mist = computeSeaMist(viewDir, float(12000.0), cameraPosition.y);
+    const from = airEnd(viewDir, cameraPosition);
+    const mist = computeSeaMist(viewDir, float(12000.0), cameraPosition.y, from);
     const seen = mix(mist.xyz, skyColor, mist.w);
     // It falls from some nine hundred metres up, and thicker here than there: curtains, leaning with the wind.
     const up = max(viewDir.y, 0.0);
@@ -480,13 +515,14 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     const broad = valueNoise2D(vec2(lean.mul(0.5).add(3.7), uRainTime.mul(0.01)));
     const strands = valueNoise2D(vec2(lean.mul(5.0), up.mul(1.7).sub(uRainTime.mul(0.05))));
     const curtains = broad.mul(1.9).add(strands.mul(0.7)).mul(smoothstep(0.42, 0.06, up)).add(0.3);
-    const path = min(float(900.0).div(up.add(0.045)), 9000.0);
+    const path = max(min(float(900.0).div(up.add(0.045)), 9000.0).sub(from), 0.0);
     const rainT = exp(uRain.mul(path).mul(curtains).mul(-0.00036));
     const horizon = computeFastHorizonColor(normalize(vec3(viewDir.x, max(viewDir.y, 0.01), viewDir.z)));
     return seen.mul(rainT).add(rainLight(viewDir, horizon).mul(rainT.oneMinus()));
   };
 
   return {
+    airLight: (viewDir) => ({ fog: skyInFog(viewDir), rain: rainLight(viewDir, horizonAlong(viewDir)) }),
     applySeaMistToSky,
     clouds,
     cloudMap,

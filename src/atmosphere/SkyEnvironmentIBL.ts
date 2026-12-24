@@ -1,7 +1,9 @@
 import { BackSide, Mesh, Scene, SphereGeometry } from 'three';
-import { clamp, mix, normalize, positionLocal, smoothstep } from 'three/tsl';
+import { clamp, float, mix, normalize, pmremTexture, positionLocal, smoothstep, uniform, varying, vec3 } from 'three/tsl';
+import type Node from 'three/src/nodes/core/Node.js';
 import { MeshBasicNodeMaterial, PMREMGenerator, type WebGPURenderer } from 'three/webgpu';
 import type { SkyShaderNodes } from './skyShader.js';
+import { uBanks } from './air.js';
 import { uRain } from './storm.js';
 
 /**
@@ -14,6 +16,7 @@ export class SkyEnvironmentIBL {
   private readonly envScene: Scene;
   private readonly envMesh: Mesh;
   private currentTarget: ReturnType<PMREMGenerator['fromScene']> | null = null;
+  private readonly uStrength = uniform(1);
   private rebakePending = false;
   private rebakeDueMs = 0;
 
@@ -29,8 +32,8 @@ export class SkyEnvironmentIBL {
     });
     const dir = normalize(positionLocal);
     const sky = skyShader.computeSkyRadianceForIBL(dir);
-    // When it rains the horizon is lost in it, for whatever mirrors it as well.
-    mat.colorNode = mix(sky, mix(sky, skyShader.applySeaMistToSky(sky, dir), smoothstep(-0.03, 0.02, dir.y)), clamp(uRain.mul(8.0), 0.0, 1.0));
+    // When it rains, or in the fog, the horizon is lost in it, for whatever mirrors it as well.
+    mat.colorNode = mix(sky, mix(sky, skyShader.applySeaMistToSky(sky, dir), smoothstep(-0.03, 0.02, dir.y)), clamp(uRain.mul(8.0).add(uBanks.mul(4.0)), 0.0, 1.0));
 
     this.envMesh = new Mesh(geo, mat);
     this.envMesh.name = 'SkyEnvIBLDome';
@@ -48,12 +51,22 @@ export class SkyEnvironmentIBL {
     this.rebakePending = false;
   }
 
+  /**
+   * What something white gives back of the light of the whole sky, for what is not lit by `scene.environment` on its own.
+   * Read at the corners of each triangle: it is the same all over the map.
+   */
+  public skyLight(): Node<'vec3'> {
+    const sky = pmremTexture(this.currentTarget!.texture, vec3(0.0, 1.0, 0.0), float(1.0)) as unknown as Node<'vec3'>;
+    return varying(sky).mul(this.uStrength);
+  }
+
   public requestRebake(nowMs: number, delayMs = 180): void {
     this.rebakePending = true;
     this.rebakeDueMs = nowMs + delayMs;
   }
 
   public updateIfDue(targetScene: Scene, nowMs: number): boolean {
+    this.uStrength.value = targetScene.environmentIntensity;
     if (!this.rebakePending || nowMs < this.rebakeDueMs) {
       return false;
     }

@@ -62,6 +62,8 @@ export interface TerrainActions {
   /** Distance from a point to the ground, below zero inside it. */
   distanceToGround: (x: number, y: number, z: number) => number;
   /** Saves the scene and loads the page again. */
+  /** The scene stands still, or goes on; the camera and the tools always work. */
+  onPauseChange: (paused: boolean) => void;
   onReload: () => void;
 }
 
@@ -556,6 +558,24 @@ export function createSceneControls(
   soundButton?.addEventListener('click', () => {
     soundButton.blur();
     setSound(!terrainActions.sound.on);
+  });
+
+  const pauseButton = document.getElementById('pause-btn') as HTMLButtonElement | null;
+  let paused = false;
+  const syncPauseButton = (): void => {
+    if (!pauseButton) return;
+    pauseButton.classList.toggle('active', paused);
+    pauseButton.setAttribute('aria-pressed', String(paused));
+    pauseButton.title = paused ? L('Go on (P)', 'Reanudar (P)') : L('Pause (P)', 'Pausar (P)');
+  };
+  const setPaused = (on: boolean): void => {
+    paused = on;
+    terrainActions.onPauseChange(on);
+    syncPauseButton();
+  };
+  pauseButton?.addEventListener('click', () => {
+    pauseButton.blur();
+    setPaused(!paused);
   });
 
   /** Arrows, bar and value of something that goes from least to most. */
@@ -1928,11 +1948,13 @@ export function createSceneControls(
   const unsubLang = onLangChange(() => {
     syncStaticLabels();
     syncSoundButton();
+    syncPauseButton();
     renderActiveTab();
   });
 
   syncStaticLabels();
   syncSoundButton();
+  syncPauseButton();
   syncToolHotbar();
   renderActiveTab();
 
@@ -1975,6 +1997,10 @@ export function createSceneControls(
 
     if (e.code === 'KeyM' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
       setSound(!terrainActions.sound.on);
+      return;
+    }
+    if (e.code === 'KeyP' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      setPaused(!paused);
       return;
     }
 

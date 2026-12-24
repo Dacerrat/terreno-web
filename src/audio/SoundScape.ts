@@ -176,6 +176,8 @@ export class SoundScape {
   private nextCrickets = 0;
   private nextGull = 6;
   private nextDrip = 0;
+  private held = false;
+  private stopping = 0;
   private bird: { x: number; y: number; z: number; vx: number; vz: number; since: number } | null = null;
 
   constructor(private readonly from: SoundSources, private settings: SoundSettings) {
@@ -196,7 +198,7 @@ export class SoundScape {
       this.ctx = new AudioContext({ latencyHint: 'playback' });
       this.build(this.ctx);
     }
-    if (this.ctx.state === 'suspended' && !document.hidden) void this.ctx.resume();
+    if (this.ctx.state === 'suspended' && this.audible) void this.ctx.resume();
   }
 
   public setSettings(settings: SoundSettings): void {
@@ -206,10 +208,23 @@ export class SoundScape {
     this.applyVolumes();
   }
 
+  /** The scene has been paused: not a sound until it goes on. */
+  public hold(still: boolean): void {
+    this.held = still;
+    this.pause(still);
+  }
+
   private pause(still: boolean): void {
     if (!this.ctx) return;
-    if (still) void this.ctx.suspend();
-    else if (this.settings.on) void this.ctx.resume();
+    clearTimeout(this.stopping);
+    // Faded out first, or it would click.
+    if (still) this.stopping = window.setTimeout(() => void this.ctx?.suspend(), 160);
+    else if (this.audible) void this.ctx.resume();
+    this.applyVolumes();
+  }
+
+  private get audible(): boolean {
+    return this.settings.on && !this.held && !document.hidden;
   }
 
   private build(ctx: AudioContext): void {
@@ -239,7 +254,7 @@ export class SoundScape {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     const { volume, sea, wind, animals, storm } = this.settings;
-    this.master.gain.setTargetAtTime(volume * volume * 2.4, now, 0.08);
+    this.master.gain.setTargetAtTime(this.audible ? volume * volume * 2.4 : 0, now, this.audible ? 0.08 : 0.03);
     this.sea.gain.setTargetAtTime(sea * sea, now, 0.08);
     this.wind.gain.setTargetAtTime(wind * wind, now, 0.08);
     this.animals.gain.setTargetAtTime(animals * animals, now, 0.08);

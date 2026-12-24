@@ -1,7 +1,7 @@
 import {
   type Camera,
+  type DepthTexture,
   LinearSRGBColorSpace,
-  MaterialBlending,
   NoToneMapping,
   type Scene,
   SRGBColorSpace,
@@ -19,7 +19,10 @@ import {
   Fn,
   fract,
   getViewPosition,
+  If,
+  length,
   max,
+  min,
   mix,
   mrt,
   normalView,
@@ -31,6 +34,7 @@ import {
   sample,
   screenSize,
   screenUV,
+  select,
   smoothstep,
   sqrt,
   uniform,
@@ -40,8 +44,12 @@ import {
   vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
-import { BlendMode, RenderPipeline, type Node as WebGPUNode, type WebGPURenderer } from 'three/webgpu';
+import { RenderPipeline, type Node as WebGPUNode, type WebGPURenderer } from 'three/webgpu';
+import { uAirOn, uAirReach } from '../atmosphere/air.js';
+import type { AirVolume } from '../atmosphere/AirVolume.js';
+import { uRain } from '../atmosphere/storm.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
+import type { Rain } from '../scene/Rain.js';
 import { rainVeil } from './rainVeil.js';
 
 export interface PostFXSettings {
@@ -102,9 +110,6 @@ export const DEFAULT_POSTFX: PostFXSettings = {
 
 const _camFwd = new Vector3();
 
-/** For the `mrtNode` of a see-through material, while the picture of normals is being taken (`ao`): writes nothing in it. */
-export const KEEP_NORMALS = mrt({ normal: vec4(0.0, 0.0, 0.0, 0.0) });
-
 /**
  * Screen-space post-processing & physical camera optics:
  * 1) GTAO contact shadows (masked above sea level)
@@ -147,6 +152,8 @@ export class PostFX {
     private readonly renderer: WebGPURenderer,
     private readonly scene: Scene,
     private readonly camera: Camera,
+    private readonly air: AirVolume,
+    private readonly rain: Rain,
   ) {
     this.uProjInv = uniform(camera.projectionMatrixInverse);
     this.uCamWorld = uniform(camera.matrixWorld);
@@ -206,10 +213,7 @@ export class PostFX {
     // Single-sampled: the water's depth/colour copies can't read an MSAA target.
     const scenePass = (this.scenePass = pass(this.scene, this.camera, { samples: 0 }));
     if (s.ao) {
-      const pictures = mrt({ output, normal: packNormalToRGB(normalView) });
-      // Things that are see-through may leave the normals behind them alone (`KEEP_NORMALS`).
-      pictures.setBlendMode('normal', new BlendMode(MaterialBlending));
-      scenePass.setMRT(pictures);
+      scenePass.setMRT(mrt({ output, normal: packNormalToRGB(normalView) }));
     }
     const color = scenePass.getTextureNode('output');
     const depth = scenePass.getTextureNode('depth');
@@ -244,8 +248,20 @@ export class PostFX {
       rgb = rgb.mul(aoMix);
     }
 
-    // Rain in the air in front of everything (nothing while it is dry).
-    rgb = rainVeil(rgb, getViewPosition(screenUV, depth.r, this.uProjInv), this.uCamWorld as unknown as Node<'mat4'>);
+    // What floats in the air in front of everything: fog, and rain (nothing on a clear day).
+    const view = getViewPosition(screenUV, depth.r, this.uProjInv);
+    const deep = this.depthAhead(view, depth.r).toVar();
+    const bare = rgb;
+    rgb = Fn(() => {
+      const out = bare.toVar();
+      If(uAirOn.greaterThan(0.5), () => {
+        out.assign(this.air.over(out, screenUV, min(deep, uAirReach)));
+      });
+      return out;
+    })() as unknown as Node<'vec3'>;
+    const away = deep.mul(length(view)).div(max(view.z.negate(), 0.0001));
+    rgb = rainVeil(rgb, view, away, this.uCamWorld as unknown as Node<'mat4'>);
+    rgb = this.behindDrops(rgb, scenePass.renderTarget.depthTexture as DepthTexture);
 
     // 2. Eye Auto-Exposure (HDR linear)
     if (s.autoExposure) {
@@ -380,6 +396,41 @@ export class PostFX {
     return pipeline;
   }
 
+  /** Metres straight ahead to what each pixel shows. The sea leaves no depth: it is where the ray meets its level. */
+  private depthAhead(view: Node<'vec3'>, depth: Node<'float'>): Node<'float'> {
+    const camWorld = this.uCamWorld as unknown as Node<'mat4'>;
+    const ahead = max(view.z.negate(), 0.0001);
+    const falls = camWorld.mul(vec4(view, 0.0)).y.div(ahead);
+    const eye = camWorld.mul(vec4(0.0, 0.0, 0.0, 1.0)).y;
+    const land = select(depth.greaterThan(0.999999), float(1e5), ahead);
+    return min(land, select(falls.lessThan(-0.0001), max(eye.sub(0.2), 0.5).div(max(falls.negate(), 0.0001)), float(1e5)));
+  }
+
+  /** The drops close by go over the air, not behind it: they have a picture of their own (`Rain`). */
+  private behindDrops(colour: Node<'vec3'>, depth: DepthTexture): Node<'vec3'> {
+    const drops = pass(this.rain.scene, this.camera, { samples: 0 });
+    this.rain.hideBehind(depth);
+    const draw = drops.updateBefore.bind(drops);
+    drops.updateBefore = (frame) => {
+      // Nothing to draw while it is dry.
+      if (!this.rain.visible) return undefined;
+      const alpha = this.renderer.getClearAlpha();
+      this.renderer.setClearAlpha(0);
+      draw(frame);
+      this.renderer.setClearAlpha(alpha);
+      return undefined;
+    };
+    const seen = drops.getTextureNode('output');
+    return Fn(() => {
+      const out = colour.toVar();
+      If(uRain.greaterThan(0.004), () => {
+        const near = seen.sample(screenUV).toVar();
+        out.assign(out.mul(near.a.oneMinus()).add(near.rgb));
+      });
+      return out;
+    })() as unknown as Node<'vec3'>;
+  }
+
   /** The chain of effects for these settings, made anew when one of them was switched. */
   private prepare(s: PostFXSettings): RenderPipeline {
     const key = [
@@ -427,6 +478,13 @@ export class PostFX {
   ): void {
     if (!s.enabled) {
       this.renderer.render(this.scene, this.camera);
+      if (this.rain.visible) {
+        this.rain.hideBehind(null);
+        this.renderer.autoClear = false;
+        this.renderer.render(this.rain.scene, this.camera);
+        this.renderer.autoClear = true;
+        this.builtKey = '';
+      }
       return;
     }
     const pipeline = this.prepare(s);

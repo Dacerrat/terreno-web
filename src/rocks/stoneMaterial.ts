@@ -108,7 +108,7 @@ export function stoneMaterial(
   });
   m.colorNode = soaked.albedo;
   // Worn stone stays dull even when wet: a mirror would give the shape away.
-  m.roughnessNode = clamp(soaked.rough, 0.29, 0.95);
+  m.roughnessNode = clamp(soaked.rough, 0.21, 0.95);
   m.metalnessNode = float(0.0);
   m.aoNode = tidal.ao;
   m.normalNode = normalMap(texture(normals, uv()), vec2(0.9, 0.9));

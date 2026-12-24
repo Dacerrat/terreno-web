@@ -281,10 +281,28 @@ body {
 }
 
 #sound-btn,
+#pause-btn,
 #full-btn {
   min-width: 34px;
   padding: 5px 9px;
   font-size: 14px;
+}
+#pause-btn {
+  align-self: stretch;
+}
+#pause-btn svg {
+  display: block;
+  width: 12px;
+  height: 12px;
+  margin: auto;
+  fill: currentColor;
+}
+#pause-btn .play,
+#pause-btn.active .bars {
+  display: none;
+}
+#pause-btn.active .play {
+  display: inline;
 }
 #sound-btn:not(.active) {
   color: var(--lcd-muted);

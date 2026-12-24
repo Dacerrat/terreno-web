@@ -43,7 +43,7 @@ import {
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshStandardNodeMaterial, type WebGPURenderer } from 'three/webgpu';
 import type { AtmosphereUniforms } from '../atmosphere/atmosphereParams.js';
-import { rainRings, uRain } from '../atmosphere/storm.js';
+import { rainRings, rainSplashes, uRain } from '../atmosphere/storm.js';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import type { WaterSettingsState } from '../core/state.js';
 import { TERRAIN_HALF_WORLD, TerrainGPU } from '../terrain/TerrainGPU.js';
@@ -177,6 +177,8 @@ export class HorizonWater {
 
   public readonly foamTex;
   private readonly planarReflection: ReturnType<typeof reflector>;
+  /** See `SkyEnvironmentIBL.skyLight`. To be set before the first picture. */
+  public skyLight: (() => Node<'vec3'>) | null = null;
 
   constructor(skyShader: SkyShaderNodes, uniforms: AtmosphereUniforms, terrainGPU: TerrainGPU) {
     const geometry = createNestedOceanGeometry(400);
@@ -654,7 +656,20 @@ export class HorizonWater {
     );
 
     const foam3 = computeFoam(positionWorld, effectiveOpticalDepth, surfaceFold, swellFoam, shoreOutDir).toVar();
-    const foamMask = foam3.x;
+    // A downpour whips up the skin of the sea: pale and dull, and full of white points where the drops burst.
+    const whipped = Fn(() => {
+      const white = float(0.0).toVar();
+      If(uRain.greaterThan(0.02), () => {
+        const away = length(positionWorld.sub(cameraPosition));
+        const patches = valueNoise2D(positionWorld.xz.mul(0.045).add(uniforms.uTime.mul(0.11))).mul(0.7).add(0.65);
+        white.assign(uRain.mul(uRain).mul(0.27).mul(patches).add(rainSplashes(positionWorld, away, uRain).mul(0.75)));
+      });
+      return white;
+    })();
+    const whippedToo = whipped.mul(foam3.x.oneMinus()).toVar();
+    const foamMask = clamp(foam3.x.add(whippedToo), 0.0, 0.97).toVar();
+    // It has none of the lace of foam.
+    const foamShade = mix(foam3.y, float(0.9), whippedToo.div(max(foamMask, 0.0001)));
 
     // Cloud Shadows gliding over the ocean (1 cheap 2D lookup shared with terrain!)
     const cloudShadowWater = skyShader.computeCloudShadow(positionWorld);
@@ -808,12 +823,17 @@ export class HorizonWater {
     // material would add scene.environment on top and mirror the sky twice (envMapIntensity doesn't affect it).
     material.envNode = vec3(0.0);
     // Lit by the scene lights like any surface, so the water body follows sun, clouds, shadows and night.
-    material.colorNode = mix(bodyAlbedo.mul(float(1.0).sub(fresnel)), mix(vec3(0.98, 0.86, 0.72), vec3(0.9, 0.88, 0.84), seaSunVis).mul(foam3.y), foamMask);
+    material.colorNode = mix(bodyAlbedo.mul(float(1.0).sub(fresnel)), mix(vec3(0.98, 0.86, 0.72), vec3(0.9, 0.88, 0.84), seaSunVis).mul(foamShade), foamMask);
     material.roughnessNode = waterRoughness;
     material.normalNode = transformNormalToView(waterNormal);
     // Water in shade still glows a little: light enters farther out and scatters sideways below the surface.
     material.aoNode = mix(float(0.4), float(1.0), sqrt(clamp(seaSkyVis, 0.0, 1.0)));
-    material.emissiveNode = waterEmissiveFn(positionWorld, viewDirW, waterNormal, vWaveCrest, foamMask);
+    // Under a closed sky foam is lit by all of it, like whatever is white on land; by the sun it hardly shows.
+    const greyLight = Fn(() => {
+      const sky = this.skyLight ? this.skyLight() : vec3(0.0);
+      return sky.mul(skyShader.clouds.overcast).mul(clamp(seaSkyVis, 0.0, 1.0)).mul(foamMask).mul(foamShade).mul(0.85);
+    })() as unknown as Node<'vec3'>;
+    material.emissiveNode = waterEmissiveFn(positionWorld, viewDirW, waterNormal, vWaveCrest, foamMask).add(greyLight);
     material.opacityNode = waterOpacityFn(effectiveOpticalDepth, foamMask);
     const waterCloudShadowFn = Fn(([shadow]: [Node<'vec3'>]) => shadow.mul(cloudShadowWater));
     material.receivedShadowNode = waterCloudShadowFn as unknown as typeof material.receivedShadowNode;

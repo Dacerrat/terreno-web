@@ -3,6 +3,7 @@ import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import { LIGHT } from '../core/device.js';
 import type { AtmosphereState } from '../core/state.js';
 import { sunDirectionFromAngles } from '../core/state.js';
+import { banksFor } from './air.js';
 import { computeSkyAmbientCPU, computeSunTransmittanceCPU, gloomFor, overcastFor, stormLight } from './atmosphereParams.js';
 
 export class SunLighting {
@@ -25,6 +26,7 @@ export class SunLighting {
   private lastHaze = Number.NaN;
   private lastOzone = Number.NaN;
   private lastCloudCoverage = Number.NaN;
+  private lastMist = Number.NaN;
   private lastStorm = Number.NaN;
 
   /** Cascaded shadow maps: sharp near the camera, still covering the far cliffs. */
@@ -74,6 +76,8 @@ export class SunLighting {
     scene.add(this.hemiLight);
   }
 
+  /** Share of the sun that gets through the banks of fog, on average. */
+  public throughFog = 1;
   private flashing = false;
   private readonly sunPosition = new Vector3();
   private readonly sunOwn = { colour: new Color(), intensity: 0 };
@@ -158,6 +162,7 @@ export class SunLighting {
       state.haze !== this.lastHaze ||
       state.ozone !== this.lastOzone ||
       state.cloudCoverage !== this.lastCloudCoverage ||
+      state.seaMist !== this.lastMist ||
       state.storm !== this.lastStorm;
 
     // It moves on once the flash is over.
@@ -170,6 +175,7 @@ export class SunLighting {
     this.lastHaze = state.haze;
     this.lastOzone = state.ozone;
     this.lastCloudCoverage = state.cloudCoverage;
+    this.lastMist = state.seaMist;
     this.lastStorm = state.storm;
 
     if (sunMoved) {
@@ -191,8 +197,12 @@ export class SunLighting {
     // Under a storm none at all: a glint of the sun on wet rock would give it away. The light is grey and comes from everywhere.
     const storm = stormLight(state.storm);
     const dims = (dry: number, wet: number): number => 1.0 - gloom * (dry + (wet - dry) * storm);
+    // Fog hands much of the sun's light over to the whole of the air, white and from everywhere.
+    const fog = banksFor(state.seaMist) * (1.0 - overcast);
     // One opens the lens as the sun goes down, so it dims less than it really does.
     this.sunLight.intensity = 7.9 * Math.sqrt(Math.max(0.0, luma)) * (1.0 - 0.9 * overcast) * dims(0.4, 0.94);
+    this.throughFog = 1.0 - 0.52 * fog;
+    this.sunLight.intensity *= this.throughFog;
 
     const { skyIntensity } = computeSkyAmbientCPU(
       this.sunDir.y,
@@ -205,19 +215,19 @@ export class SunLighting {
     const low = Math.max(0.0, Math.min(1.0, (this.sunDir.y + 0.06) / 0.08)) * Math.max(0.0, 1.0 - this.sunDir.y / 0.4);
     // Crisp cool sky-blue shadow fill (matching real Cantabrian midday skylight!). At sunset half of the sky is warm:
     // what is white, like foam, looks lilac in the shade rather than blue.
-    this.skyAmbient.lerp(this.coolShadowSky, 0.52).lerp(this.lowSunSky, 0.6 * low * low).lerp(this.greySky, overcast);
+    this.skyAmbient.lerp(this.coolShadowSky, 0.52).lerp(this.lowSunSky, 0.6 * low * low).lerp(this.greySky, Math.max(overcast, 0.75 * fog));
     this.groundAmbient.setRGB(0.42, 0.43, 0.4).multiplyScalar(0.72);
     this.hemiLight.color.copy(this.skyAmbient);
     this.hemiLight.groundColor.copy(this.groundAmbient);
     // At sunset itself the glow of the whole sky is all the light there is, and eyes and cameras open up to it.
     const glow = Math.max(0.0, 1.0 - Math.abs(this.sunDir.y) / 0.13);
-    this.hemiLight.intensity = skyIntensity * 0.46 * (1.0 + 2.6 * low + 2.4 * overcast) * dims(0.4, 0.22) + 0.62 * glow;
+    this.hemiLight.intensity = skyIntensity * 0.46 * (1.0 + 2.6 * low + 2.4 * overcast) * (1.0 + 0.9 * fog) * dims(0.4, 0.22) + 0.62 * glow;
 
     // Atmospheric sky-bounce fill light from opposite azimuth so shadowed cliff faces reveal full limestone strata
     this.skyFillLight.position.set(-this.sunDir.x * 260, 165, -this.sunDir.z * 260);
     this.skyFillLight.color.copy(this.skyAmbient).lerp(this.fillTint, 0.55);
     // It has a direction, so wet rock would mirror it as a blue sun: not in the rain.
-    this.skyFillLight.intensity = (0.14 + 0.24 * dayFactor) * (1.0 - (0.7 + 0.3 * storm) * overcast);
+    this.skyFillLight.intensity = (0.14 + 0.24 * dayFactor) * (1.0 - (0.7 + 0.3 * storm) * overcast) * (1.0 - fog);
 
     if (scene) {
       // Luminous daytime PMREM IBL (~0.62 at midday -> natural photographic shadow fill!)

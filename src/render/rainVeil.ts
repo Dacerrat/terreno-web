@@ -2,11 +2,14 @@ import { Color, DataTexture, LinearFilter, LinearMipmapLinearFilter, Matrix3, Re
 import { atan, clamp, float, Fn, If, length, log2, max, mix, normalize, smoothstep, texture, uniform, vec2, vec4 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { uFlash, uRain } from '../atmosphere/storm.js';
+import { LIGHT } from '../core/device.js';
 
-const W = 256;
-const H = 512;
+const W = 512;
+const H = 1024;
+/** Metres to a texel: streaks are as long and as thin as those of the drops close by (`Rain`). */
+const TEXEL = 0.005;
 
-/** Falling drops as a picture that can be laid side by side: red, many and thin; green, few and bright; blue, their gusts. */
+/** Falling drops as a picture that can be laid side by side: red, one by one; blue, their gusts. */
 function paint(): DataTexture {
   const px = new Float32Array(W * H * 3);
   let s = 90210;
@@ -14,27 +17,26 @@ function paint(): DataTexture {
     s = (Math.imul(s, 1664525) + 1013904223) | 0;
     return (s >>> 0) / 4294967296;
   };
-  const streaks = (channel: number, count: number, short: number, long: number, bright: number): void => {
-    for (let k = 0; k < count; k++) {
-      const x = random() * W;
-      const y = random() * H;
-      const len = short + (long - short) * random();
-      const own = bright * (0.35 + 0.65 * random());
-      for (let j = 0; j < len; j++) {
-        const t = j / len;
-        const v = own * Math.min(1, t * 5) * Math.min(1, (1 - t) * 3);
-        const x0 = Math.floor(x);
-        const f = x - x0;
-        const row = (((Math.floor(y) + j) % H) + H) % H;
-        for (const [dx, w] of [[0, 1 - f], [1, f]] as const) {
-          const i = (row * W + ((x0 + dx) % W)) * 3 + channel;
-          px[i] = Math.min(1, px[i] + v * w);
-        }
+  for (let k = 0; k < 7000; k++) {
+    const x = random() * W;
+    const y = random() * H;
+    const len = 22 + 13 * random();
+    // Hundreds of faint ones to each bright one, and none quite in line with the next.
+    const own = 0.09 + 0.9 * Math.pow(random(), 7);
+    const lean = (random() - 0.5) * 0.09;
+    for (let j = 0; j < len; j++) {
+      const t = j / len;
+      const v = own * Math.min(1, t * 3.4) * Math.min(1, (1 - t) * 2.6);
+      const at = x + lean * j + W;
+      const x0 = Math.floor(at);
+      const f = at - x0;
+      const row = (Math.floor(y) + j) % H;
+      for (const [dx, w] of [[0, 1 - f], [1, f]] as const) {
+        const i = (row * W + ((x0 + dx) % W)) * 3;
+        px[i] = Math.min(1, px[i] + v * w);
       }
     }
-  };
-  streaks(0, 1500, 14, 34, 0.75);
-  streaks(1, 260, 26, 46, 1);
+  }
   // Soft patches, for sheets of rain thicker here than there.
   const grid = 8;
   const knots = Array.from({ length: grid * grid * 2 }, random);
@@ -63,12 +65,13 @@ function paint(): DataTexture {
   return t;
 }
 
-/** Metres to each sheet of rain, how many pictures go round it, how high one is, and how strong it looks. */
+/** Metres to each sheet of rain, and how strong it looks. The further, the more drops there are and the less each one shows. */
 const SHEETS = [
-  { far: 10, round: 26, high: 5, strength: 0.34, bright: true },
-  { far: 27, round: 34, high: 10, strength: 0.3, bright: false },
-  { far: 75, round: 40, high: 24, strength: 0.26, bright: false },
-] as const;
+  { far: 5, strength: 0.24 },
+  { far: 10, strength: 0.26 },
+  { far: 20, strength: 0.32 },
+  { far: 40, strength: 0.4 },
+].slice(LIGHT ? 1 : 0);
 
 const uAxes = uniform(new Matrix3());
 const uFallen = uniform(0);
@@ -94,17 +97,16 @@ export function moveRainVeil(relative: Vector3, dt: number, pixel: number, cover
 }
 
 /**
- * Rain between some ten and a hundred metres away, where a drop is thinner than a pixel and only their going by shows:
- * three sheets of it around the camera, each hidden by whatever stands nearer. `view`: what each pixel shows, in the space
- * of the camera.
+ * Rain too thin to be drawn drop by drop: a few sheets of it around the camera, each hidden by whatever stands nearer. Every
+ * streak is its real size, so from some twenty metres on they melt into a shimmer, and into plain haze (`AirVolume`) after
+ * that. `view`: what each pixel shows, in the space of the camera, and `away`, how far it is.
  */
-export function rainVeil(colour: Node<'vec3'>, view: Node<'vec3'>, camToWorld: Node<'mat4'>): Node<'vec3'> {
+export function rainVeil(colour: Node<'vec3'>, view: Node<'vec3'>, away: Node<'float'>, camToWorld: Node<'mat4'>): Node<'vec3'> {
   const picture = paint();
   return Fn(() => {
     const out = colour.toVar();
     If(uRain.greaterThan(0.004), () => {
-      const away = length(view);
-      const dir = normalize(camToWorld.mul(vec4(view.div(max(away, 0.001)), 0.0)).xyz);
+      const dir = normalize(camToWorld.mul(vec4(normalize(view), 0.0)).xyz);
       const axes = uAxes as unknown as Node<'mat3'>;
       const p = axes.mul(dir).toVar();
       const wide = max(length(p.xy), 0.02).toVar();
@@ -113,19 +115,19 @@ export function rainVeil(colour: Node<'vec3'>, view: Node<'vec3'>, camToWorld: N
       const poles = smoothstep(0.1, 0.42, wide);
       const veil = float(0.0).toVar();
       SHEETS.forEach((sheet, i) => {
-        const along = p.z.div(wide).mul(sheet.far).sub(uFallen.mul(1 - 0.06 * i));
-        const at = vec2(round.mul(sheet.round).add(i * 0.37), along.div(sheet.high));
-        const texel = (2 * Math.PI * sheet.far) / sheet.round / W;
-        const level = max(log2(uPixel.mul(2 * sheet.far).div(texel)), 0.0);
-        const drops = texture(picture, at).level(level);
-        const gust = texture(picture, vec2(round.mul(2.0).add(uFallen.mul(0.004 + 0.002 * i)), along.div(sheet.high * 7))).level(float(1.0)).b;
-        const there = smoothstep(0.7, 1.05, away.mul(wide).div(sheet.far));
-        const seen = sheet.bright ? drops.r.mul(0.7).add(drops.g.mul(0.8)) : drops.r;
-        const roof = sheet.far < 40 ? uCovered.mul(1.6).oneMinus() : float(1.0);
-        veil.addAssign(seen.mul(there).mul(clamp(roof, 0.0, 1.0)).mul(gust.mul(1.1).add(0.35)).mul(sheet.strength));
+        const round_ = Math.round((2 * Math.PI * sheet.far) / (W * TEXEL));
+        const along = p.z.div(wide).mul(sheet.far).sub(uFallen.mul(1 - 0.05 * i));
+        const at = vec2(round.mul(round_).add(i * 0.37), along.div(H * TEXEL));
+        const level = max(log2(uPixel.mul(2 * sheet.far).div(TEXEL)), 0.0);
+        const drops = texture(picture, at).level(level).r;
+        // It never falls evenly: thicker and thinner stretches go by with the wind.
+        const gust = texture(picture, vec2(round.mul(2.0).add(uFallen.mul(0.004 + 0.002 * i)), along.div(sheet.far * 2.4))).level(float(1.0)).b;
+        const there = smoothstep(0.65, 1.1, away.mul(wide).div(sheet.far));
+        const roof = sheet.far < 30 ? uCovered.mul(1.6).oneMinus() : float(1.0);
+        veil.addAssign(drops.mul(there).mul(clamp(roof, 0.0, 1.0)).mul(gust.mul(1.3).add(0.3)).mul(sheet.strength));
       });
-      const strength = clamp(veil.mul(poles).mul(uRain.mul(0.85).add(0.15)), 0.0, 0.75);
-      out.assign(mix(out, uLight.mul(1.2).add(uFlash.mul(0.3)), strength));
+      const strength = clamp(veil.mul(poles).mul(uRain.mul(0.85).add(0.15)), 0.0, 0.5);
+      out.assign(mix(out, uLight.mul(1.12).add(uFlash.mul(0.3)), strength));
     });
     return out;
   })() as unknown as Node<'vec3'>;

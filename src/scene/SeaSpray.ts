@@ -127,6 +127,8 @@ export class SeaSpray {
     private readonly uniforms: AtmosphereUniforms,
     private readonly windDir: HorizonWater['uWindDir'],
     private readonly getNotchDepth: () => number,
+    /** See `SkyEnvironmentIBL.skyLight`. */
+    skyLight: Node<'vec3'>,
   ) {
     this.siteAttr = new InstancedBufferAttribute(new Float32Array(MAX_PARTICLES * 4), 4);
     this.paramAttr = new InstancedBufferAttribute(new Float32Array(MAX_PARTICLES * 4), 4);
@@ -238,14 +240,14 @@ export class SeaSpray {
     material.scaleNode = vec2(drawSize.mul(pick(1.05, 0.95, 0.75, 1.3)), drawSize.mul(pick(1.0, 1.15, 1.5, 1.0))).mul(shown);
     const alpha = water.mul(presence).mul(soft);
 
-    // Lit like foam (CPU-computed sun+sky irradiance) plus forward scattering when looking toward the sun.
+    // As light as anything white beside it, under the sun and the whole sky, and more when looking towards the sun.
     const viewDir = normalize(pos.sub(cameraPosition));
     const forward = pow(max(dot(viewDir, uniforms.uSunDir), 0.0), 6.0).mul(0.7);
     // Sun part shadowed by the terrain (sea-level sun map), sky part by the sky visibility: spray in a
     // cliff's shade or inside a cave stays dim instead of glowing.
     const sunVis = seaSunVisibilityAt(pos);
     const skyVis = skyVisibilityAt(pos);
-    const lit = varying(this.uSunLight.rgb.mul(sunVis).mul(float(1.0).add(forward)).add(this.uSkyLight.rgb.mul(skyVis)).mul(vec3(1.04, 1.0, 0.95)));
+    const lit = varying(this.uSunLight.rgb.mul(sunVis).mul(float(1.0).add(forward)).add(this.uSkyLight.rgb.add(skyLight.mul(1.14)).mul(skyVis)).mul(vec3(1.04, 1.0, 0.95)));
     // White where light gets in from above, grey in the thick of it and at the foot.
     const depth = varying(any(seed, 4.7).mul(0.34).add(0.5).add(smoothstep(0.0, height.mul(0.6), rise).mul(0.22)));
     material.colorNode = lit.mul(mix(float(0.45), float(1.0), look.z)).mul(depth);
@@ -275,9 +277,9 @@ export class SeaSpray {
   /** Call every frame: keeps the site scan going and updates lighting. */
   update(sun: DirectionalLight, hemi: HemisphereLight, waveHeight: number, now: number, coast: CoastField | null): void {
     if (coast && coast.version !== this.coastVersion) this.takeCoast(coast);
-    // Lighting: albedo ~0.85, sun term + sky term (same lights the foam sees).
-    this.uSunLight.value.copy(sun.color).multiplyScalar(sun.intensity * 0.22);
-    this.uSkyLight.value.copy(hemi.color).multiplyScalar(hemi.intensity * 2.2);
+    // Albedo 0.88 over pi, and a third more because of what its own thickness takes away (`depth`).
+    this.uSunLight.value.copy(sun.color).multiplyScalar(sun.intensity * 0.26);
+    this.uSkyLight.value.copy(hemi.color).multiplyScalar((hemi.intensity * 1.14) / Math.PI);
     this.uStrength.value = Math.max(0.2, Math.min(2.4, waveHeight));
 
     // Rescan after terrain edits settle (1.2 s), a slice per frame.

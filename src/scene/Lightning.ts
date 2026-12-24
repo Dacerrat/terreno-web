@@ -1,4 +1,4 @@
-import { AdditiveBlending, BufferAttribute, BufferGeometry, Color, DoubleSide, DynamicDrawUsage, Group, Mesh, type PerspectiveCamera, Vector3 } from 'three';
+import { BufferAttribute, BufferGeometry, Color, CustomBlending, DoubleSide, DynamicDrawUsage, Group, Mesh, OneFactor, type PerspectiveCamera, Vector3, ZeroFactor } from 'three';
 import { abs, attribute, cameraPosition, clamp, cross, exp, float, length, max, mix, normalize, pow, smoothstep, step, uniform, varying, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshBasicNodeMaterial } from 'three/webgpu';
@@ -77,6 +77,8 @@ export class Lightning {
     private readonly light: FlashLight,
     /** Called when a bolt strikes, or a cloud flashes, at that place. */
     private readonly onStrike: (x: number, y: number, z: number, power: number) => void,
+    /** 0-1: whether a point of it is in front of the land. It is drawn with the drops, over the air: so bright a thing shows through. */
+    private readonly inFront: () => Node<'float'>,
   ) {
     const g = this.geometry;
     g.setAttribute('position', this.a);
@@ -91,7 +93,11 @@ export class Lightning {
 
   /** The channel itself, or the glow that the rain around it gives back. */
   private makeRibbon(halo: boolean): Mesh {
-    const m = new MeshBasicNodeMaterial({ transparent: true, depthWrite: false, fog: false, side: DoubleSide, blending: AdditiveBlending });
+    const m = new MeshBasicNodeMaterial({ transparent: true, depthWrite: false, fog: false, side: DoubleSide });
+    // Light and nothing else: it hides none of what lies behind.
+    m.blending = CustomBlending;
+    m.blendSrc = m.blendDst = m.blendDstAlpha = OneFactor;
+    m.blendSrcAlpha = ZeroFactor;
     const p = attribute('position', 'vec3') as unknown as Node<'vec3'>;
     const about = attribute('aAbout', 'vec4') as unknown as Node<'vec4'>;
     const toEye = cameraPosition.sub(p);
@@ -108,10 +114,11 @@ export class Lightning {
     // It comes out of the cloud, and shows less the more rain there is before it.
     const seen = varying(smoothstep(CLOUDS + 60, CLOUDS - 170, p.y).mul(exp(d.mul(uRain).mul(-0.00042))));
     const off = abs(across);
+    const shown = seen.mul(this.inFront());
     if (halo) {
-      m.colorNode = vec3(0.42, 0.5, 1.0).mul(pow(clamp(off.oneMinus(), 0.0, 1.0), 2.6)).mul(bright).mul(seen).mul(0.42);
+      m.colorNode = vec3(0.42, 0.5, 1.0).mul(pow(clamp(off.oneMinus(), 0.0, 1.0), 2.6)).mul(bright).mul(shown).mul(0.42);
     } else {
-      m.colorNode = mix(vec3(0.62, 0.68, 1.0), vec3(1.0, 0.97, 1.0), smoothstep(0.8, 0.2, off)).mul(smoothstep(1.0, 0.45, off)).mul(bright).mul(seen).mul(46.0);
+      m.colorNode = mix(vec3(0.62, 0.68, 1.0), vec3(1.0, 0.97, 1.0), smoothstep(0.8, 0.2, off)).mul(smoothstep(1.0, 0.45, off)).mul(bright).mul(shown).mul(46.0);
     }
     m.opacityNode = float(1.0);
     const mesh = new Mesh(this.geometry, m);
