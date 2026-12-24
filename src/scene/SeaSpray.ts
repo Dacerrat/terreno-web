@@ -119,7 +119,7 @@ export class SeaSpray {
   /** Where it can happen now. */
   public sites: readonly SpraySite[] = [];
   private facing: number[] = [];
-  private readonly pictures = new TextureLoader().load(`${import.meta.env.BASE_URL}textures/spray.webp`);
+  public readonly pictures = new TextureLoader().load(`${import.meta.env.BASE_URL}textures/spray.webp`);
   private coastVersion = -1;
 
   constructor(

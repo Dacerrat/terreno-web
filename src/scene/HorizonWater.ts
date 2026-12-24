@@ -72,7 +72,8 @@ const valueNoise2D = Fn(([p]: [Node<'vec2'>]) => {
 /**
  * Seamless nested-density ocean mesh (180x180 -> 64.8k triangles, 0 T-junctions):
  * - Dense coastal core (|u| <= 0.72 -> ±460 m at ~3.5 m vertex spacing) for crisp trochoidal swells
- * - Cubic outer horizon skirt expanding smoothly from 460 m out to 13,000 m (26 km horizon diameter)
+ * - Cubic outer horizon skirt expanding smoothly from 460 m out to 27 km, where the haze has swallowed all of it: from
+ *   high up its edge would show otherwise
  */
 function createNestedOceanGeometry(segments = 180): BufferGeometry {
   const vertsPerSide = segments + 1;
@@ -86,7 +87,7 @@ function createNestedOceanGeometry(segments = 180): BufferGeometry {
     const a = Math.abs(u);
     const coreBreak = 0.72;
     const coreHalfM = 460.0;
-    const farHalfM = 13000.0;
+    const farHalfM = 27000.0;
     if (a <= coreBreak) {
       return s * (a / coreBreak) * coreHalfM;
     }
@@ -146,6 +147,9 @@ function createNestedOceanGeometry(segments = 180): BufferGeometry {
   return geom;
 }
 
+/** Size of the mirrored picture beside the one on screen. */
+const MIRROR = 0.35;
+
 /**
  * AAA Cantabrian / Atlantic Ocean Surface (v19):
  * - Paso 1 (always active):
@@ -186,7 +190,7 @@ export class HorizonWater {
     this.foamTex = createCellularFoamTexture(512);
 
     const planarReflection = reflector({
-      resolutionScale: 0.35,
+      resolutionScale: MIRROR,
       bounces: false,
       generateMipmaps: true,
     });
@@ -846,6 +850,11 @@ export class HorizonWater {
     this.mesh.castShadow = false;
     this.mesh.renderOrder = 2;
     this.mesh.frustumCulled = false;
+  }
+
+  /** Pixels the scene is drawn with for each one on screen, side by side. */
+  public setShare(share: number): void {
+    this.planarReflection.reflector.resolutionScale = MIRROR * share;
   }
 
   /** Objects on this camera layer are left out of the water's planar reflection (small rocks, etc.). */

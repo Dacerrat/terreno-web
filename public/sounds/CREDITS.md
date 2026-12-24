@@ -14,10 +14,8 @@ through [FSD50K](https://zenodo.org/records/4060432) (Fonseca et al., 2022). Tha
 - [wind_howling_04](https://freesound.org/s/113176/) by Fasolt
 - [CricketFallEveningNov2011](https://freesound.org/s/134772/) by kvgarlic
 - [wave](https://freesound.org/s/154881/) by pawsound
-- [rain](https://freesound.org/s/160999/) by Mafon2
 - [stormy weather 120612](https://freesound.org/s/161000/) by Mafon2
 - [rolling stones](https://freesound.org/s/164764/) by rucisko
-- [Light Rain](https://freesound.org/s/167034/) by soundrecorder7
 - [110713_01 seagulls (3)](https://freesound.org/s/174885/) by toiletrolltube
 - [110713_01 seagulls (8)](https://freesound.org/s/174888/) by toiletrolltube
 - [110717_02 (4) seagull](https://freesound.org/s/174899/) by toiletrolltube
@@ -40,9 +38,11 @@ through [FSD50K](https://zenodo.org/records/4060432) (Fonseca et al., 2022). Tha
 - [Dripping Water](https://freesound.org/s/249806/) by spookymodem
 - [Thunder 1](https://freesound.org/s/253953/) by Yoyodaman234
 - [cricket](https://freesound.org/s/263865/) by ceich93
+- [Rain-Atmo](https://freesound.org/s/265627/) by director89
 - [Cricket](https://freesound.org/s/268866/) by cydon
 - [sea waves beach Poland Sopot](https://freesound.org/s/276535/) by blukotek
 - [Sea waves in a cave](https://freesound.org/s/279047/) by Eelke
+- [tropical rain 2](https://freesound.org/s/319403/) by Tito Lahaye
 - [Heavy rain](https://freesound.org/s/320063/) by macdaddyno1
 - [Waves Medium Strength, St. Ives 03](https://freesound.org/s/321737/) by Skjor1
 - [rainfall](https://freesound.org/s/323427/) by Sevin7
@@ -70,6 +70,7 @@ through [FSD50K](https://zenodo.org/records/4060432) (Fonseca et al., 2022). Tha
 - [Ocean Crete](https://freesound.org/s/404684/) by johnderekbishop
 - [Wind crossing reeds 2](https://freesound.org/s/411846/) by SamuelGremaud
 - [Distant Thunder isolated](https://freesound.org/s/414064/) by dr19
+- [2016-12-23 Colombia rainstorm](https://freesound.org/s/418165/) by toiledejouy84
 - [Sea Fonte da Telha](https://freesound.org/s/424736/) by Joaofmms
 - [sea 03](https://freesound.org/s/425072/) by hmilleo
 - [sea 02](https://freesound.org/s/425073/) by hmilleo

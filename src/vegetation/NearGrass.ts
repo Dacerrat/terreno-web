@@ -1,5 +1,19 @@
 import { Box3, type BufferGeometry, Color, type DirectionalLight, Frustum, Matrix4, Mesh, type PerspectiveCamera, Vector3 } from 'three';
-import { atomicAdd, atomicStore, bool, float, Fn, If, instanceIndex, length, storage, uint, uniform, vec4 } from 'three/tsl';
+import {
+  atomicAdd,
+  atomicStore,
+  bool,
+  float,
+  Fn,
+  If,
+  instanceIndex,
+  length,
+  normalize,
+  storage,
+  uint,
+  uniform,
+  vec4,
+} from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { type ComputeNode, IndirectStorageBufferAttribute, StorageBufferAttribute, type WebGPURenderer } from 'three/webgpu';
 import { ROCK_DETAIL_LAYER } from '../rocks/CliffRocksGPU.js';
@@ -13,7 +27,6 @@ import {
   clumpShape,
   type GrassBuffers,
   type GrassLook,
-  gustNode,
   KEPT,
   MIDDLE,
   packClump,
@@ -22,6 +35,8 @@ import {
   STALKS,
   stalkShape,
 } from './grassBlades.js';
+import { leanNode } from './wind.js';
+import type { Paint } from '../sculpt/paint.js';
 import { CELL, type Ground, growPage, PAGE, PAGES, readSoil, type Soil, sortTriangles, type Suitability } from './grassCells.js';
 import { StillGroup } from '../core/StillGroup.js';
 
@@ -62,6 +77,8 @@ interface Cell {
  * through the clumps, keeps those in view, fewer and wider with distance, and draws them with one of three shapes.
  */
 export class NearGrass {
+  /** What was planted by hand. */
+  public paint: Paint | null = null;
   public readonly group = new StillGroup();
   /** Metres to where the blades end now: less than REACH while cells are still being planted. */
   public readonly uReach = uBladeReach;
@@ -152,7 +169,7 @@ export class NearGrass {
         const edge = clip.w.add(1.4);
         const seen = clip.w.greaterThan(-0.6).and(clip.x.abs().lessThan(edge)).and(clip.y.abs().lessThan(edge));
         If(at.w.lessThan(shareNode(d, grassLook)).and(seen), () => {
-          const packed = packClump(id, gustNode(at.xz, grassLook), float(page.y.shiftRight(uint(16))).div(255.0)).toVar() as Node<'uint'>;
+          const packed = packClump(id, leanNode(at.xz, normalize(grassLook.uWindDir), at.w), float(page.y.shiftRight(uint(16))).div(255.0)).toVar() as Node<'uint'>;
           const list = (k: number): void => {
             const n = atomicAdd(counts.element(uint(k * 5 + 1)), uint(1)) as unknown as Node<'uint'>;
             drawn[k].element(n).assign(packed);
@@ -330,7 +347,7 @@ export class NearGrass {
       cell.soil = null;
       return true;
     }
-    cell.soil = readSoil(ground, this.land!, this.suitability, cell.x, cell.z);
+    cell.soil = readSoil(ground, this.land!, this.paint, this.suitability, cell.x, cell.z);
     cell.ready = 0;
     if (cell.soil.count === 0) this.release(cell);
     return true;

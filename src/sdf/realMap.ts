@@ -1,7 +1,8 @@
+import type { MapExtras } from './dressMap.js';
 import { SDF_HALF_XZ, SDF_HMAP_RES, SDF_WORLD_XZ } from './karstTypes.js';
 
 /**
- * Maps built from measured relief (scripts/build-real-map.mjs).
+ * Maps that come in a file: measured relief (scripts/build-real-map.mjs), or drawn by hand (scripts/build-island.mjs).
  * File: gzip( 'TRM1' | u32 jsonBytes | json | i16 near[] | i16 far[] | u8 beach[] ). Heights are delta-coded
  * along their rows; `beach` shares the layout of `near`.
  */
@@ -20,6 +21,8 @@ export interface RealMap {
   near: HeightGrid;
   /** 0-1 on the `near` grid: bays that collect loose stones (1) or shores swept to bare rock (0). */
   beach: HeightGrid;
+  /** The same as it was measured, before anything was sculpted. */
+  measuredBeach: Float32Array;
   /** 0-1 every 2 m: where those stones really lie, as far up as the slope lets them. */
   loose: HeightGrid;
   /** 25 m grid of the whole region, for the horizon. */
@@ -35,7 +38,9 @@ export interface RealMap {
   shoreLevel: HeightGrid;
   /** Chunks with cliffs or reefs, meshed with the relief of their beds: see `reliefAt`. */
   relief: Uint8Array;
+  /** Who measured it; empty if nobody did. */
   credit: string;
+  extras: MapExtras;
 }
 
 const CHUNK = 48; // metres, the chunks of SurfaceNetsMesher
@@ -60,8 +65,9 @@ async function fetchMap(file: string): Promise<RealMap> {
   const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, jsonBytes))) as {
     near: PackedGrid;
     far: PackedGrid;
-    source: string;
-    license: string;
+    source?: string;
+    license?: string;
+    extras?: MapExtras;
   };
   let offset = 8 + jsonBytes;
   const unpack = ({ scale, ...g }: PackedGrid): HeightGrid => {
@@ -89,48 +95,74 @@ async function fetchMap(file: string): Promise<RealMap> {
   const shoreGap: HeightGrid = { ...ground, w: 647, h: 647, cell: 3, x0: -969, z0: -969, data: new Float32Array(647 * 647) };
   const shoreLevel: HeightGrid = { ...shoreGap, data: new Float32Array(shoreGap.data.length) };
   const relief = new Uint8Array(RELIEF_N * RELIEF_N);
-  const map: RealMap = { near, far, beach, loose, ground, pasture, shelter, shoreGap, shoreLevel, relief, credit: `${head.source} (${head.license})` };
+  const map: RealMap = { near, far, beach, measuredBeach: beach.data.slice(), loose, ground, pasture, shelter, shoreGap, shoreLevel, relief, credit: head.source ? `${head.source} (${head.license})` : '', extras: head.extras ?? {} };
   findRelief(map);
-  findPastures(map);
-  findShelter(map);
-  findLoose(map);
-  findShore(map);
+  const measured: Height = (x, z) => regionHeight(map, x, z);
+  findPastures(map, measured, EVERYWHERE);
+  findShelter(map, measured, EVERYWHERE);
+  findLoose(map, measured, EVERYWHERE);
+  findShore(map, (x, z) => measuredHeight(near, far, x, z), EVERYWHERE);
   return map;
 }
 
-function findLoose(map: RealMap): void {
-  const g = map.loose;
-  const ramp = (a: number, b: number, x: number): number => Math.min(1, Math.max(0, (x - a) / (b - a)));
-  for (let k = 0; k < g.data.length; k++) {
-    const x = g.x0 + (k % g.w) * g.cell;
-    const z = g.z0 + Math.floor(k / g.w) * g.cell;
-    const y = regionHeight(map, x, z);
-    if (y > 8) continue;
-    const slope = Math.hypot(regionHeight(map, x + 1.5, z) - regionHeight(map, x - 1.5, z), regionHeight(map, x, z + 1.5) - regionHeight(map, x, z - 1.5)) / 3;
-    g.data[k] = sampleMask(map.beach, x, z) * ramp(0.72, 0.52, slope) * ramp(8, 6, y);
+type Height = (x: number, z: number) => number;
+interface Area {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+const EVERYWHERE: Area = { minX: -1e9, maxX: 1e9, minZ: -1e9, maxZ: 1e9 };
+
+/** Calls `f` for every point of a grid inside an area and up to `pad` metres around it. */
+function each(g: HeightGrid, a: Area, pad: number, f: (k: number, x: number, z: number) => void): void {
+  const first = (v: number, start: number): number => Math.max(0, Math.ceil((v - pad - start) / g.cell));
+  const last = (v: number, start: number, n: number): number => Math.min(n - 1, Math.floor((v + pad - start) / g.cell));
+  for (let j = first(a.minZ, g.z0); j <= last(a.maxZ, g.z0, g.h); j++) {
+    for (let i = first(a.minX, g.x0); i <= last(a.maxX, g.x0, g.w); i++) f(j * g.w + i, g.x0 + i * g.cell, g.z0 + j * g.cell);
   }
 }
 
+const straight = (a: number, b: number, x: number): number => Math.min(1, Math.max(0, (x - a) / (b - a)));
+
+function findLoose(map: RealMap, height: Height, area: Area): void {
+  const g = map.loose;
+  each(g, area, 4, (k, x, z) => {
+    const y = height(x, z);
+    if (y > 8) {
+      g.data[k] = 0;
+      return;
+    }
+    const slope = Math.hypot(height(x + 1.5, z) - height(x - 1.5, z), height(x, z + 1.5) - height(x, z - 1.5)) / 3;
+    g.data[k] = sampleMask(map.beach, x, z) * straight(0.72, 0.52, slope) * straight(8, 6, y);
+  });
+}
+
 /** Two sweeps over the grid carry the distance to the nearest shore, and its level, to every cell. */
-function findShore({ near, far, loose, shoreGap: gap, shoreLevel: level }: RealMap): void {
+function findShore(map: RealMap, height: Height, area: Area): void {
+  const { loose, shoreGap: gap, shoreLevel: level } = map;
   const { w, h, cell } = gap;
-  for (let k = 0; k < gap.data.length; k++) {
-    const x = gap.x0 + (k % w) * cell;
-    const z = gap.z0 + Math.floor(k / w) * cell;
-    const y = measuredHeight(near, far, x, z);
+  // Nobody asks about anything further from the shore than this.
+  const pad = 30;
+  each(gap, area, pad, (k, x, z) => {
+    const y = height(x, z);
     const isShore = y < 1 || sampleMask(loose, x, z) > 0.5;
     gap.data[k] = isShore ? 0 : 1e4;
     level.data[k] = Math.max(0, y);
-  }
+  });
   const take = (k: number, from: number, step: number): void => {
     if (gap.data[from] + step >= gap.data[k]) return;
     gap.data[k] = gap.data[from] + step;
     level.data[k] = level.data[from];
   };
   const slant = cell * Math.SQRT2;
+  const cells: number[] | null = area === EVERYWHERE ? null : [];
+  if (cells) each(gap, area, pad, (k) => cells.push(k));
+  const count = cells ? cells.length : w * h;
   for (const way of [1, -1]) {
-    for (let n = 0; n < w * h; n++) {
-      const k = way > 0 ? n : w * h - 1 - n;
+    for (let n = 0; n < count; n++) {
+      const at = way > 0 ? n : count - 1 - n;
+      const k = cells ? cells[at] : at;
       const i = k % w;
       const j = Math.floor(k / w);
       const row = j - way >= 0 && j - way < h;
@@ -144,41 +176,60 @@ function findShore({ near, far, loose, shoreGap: gap, shoreLevel: level }: RealM
 }
 
 /** Level, high and at least 30 m from any drop. */
-function findPastures(map: RealMap): void {
+function findPastures(map: RealMap, height: Height, area: Area): void {
   const g = map.pasture;
-  const fall = (a: number, b: number, x: number): number => Math.min(1, Math.max(0, (x - a) / (b - a)));
-  for (let k = 0; k < g.data.length; k++) {
-    const x = g.x0 + (k % g.w) * g.cell;
-    const z = g.z0 + Math.floor(k / g.w) * g.cell;
-    const h = regionHeight(map, x, z);
-    if (h < 28) continue;
+  each(g, area, 33, (k, x, z) => {
+    const h = height(x, z);
+    g.data[k] = 0;
+    if (h < 28 || map.extras.wild) return;
     let drop = 0;
     let steep = 0;
     for (let d = 0; d < 8; d++) {
       const cx = Math.cos((d * Math.PI) / 4);
       const cz = Math.sin((d * Math.PI) / 4);
-      steep = Math.max(steep, Math.abs(regionHeight(map, x + cx * 9, z + cz * 9) - h) / 9);
-      drop = Math.max(drop, h - regionHeight(map, x + cx * 30, z + cz * 30));
+      steep = Math.max(steep, Math.abs(height(x + cx * 9, z + cz * 9) - h) / 9);
+      drop = Math.max(drop, h - height(x + cx * 30, z + cz * 30));
     }
-    g.data[k] = fall(0.24, 0.15, steep) * fall(9, 5.5, drop) * fall(28, 40, h);
-  }
+    g.data[k] = straight(0.24, 0.15, steep) * straight(9, 5.5, drop) * straight(28, 40, h);
+  });
 }
 
 /** The wind comes from the north-west: rising ground on that side stops it, and hollows lie below it. */
-function findShelter(map: RealMap): void {
+function findShelter(map: RealMap, height: Height, area: Area): void {
   const g = map.shelter;
-  const ramp = (a: number, b: number, x: number): number => Math.min(1, Math.max(0, (x - a) / (b - a)));
-  for (let k = 0; k < g.data.length; k++) {
-    const x = g.x0 + (k % g.w) * g.cell;
-    const z = g.z0 + Math.floor(k / g.w) * g.cell;
-    const h = regionHeight(map, x, z);
-    if (h < 3) continue;
+  each(g, area, 90, (k, x, z) => {
+    const h = height(x, z);
+    g.data[k] = 0;
+    if (h < 3) return;
     let rise = -1;
-    for (const d of [12, 26, 50, 90]) rise = Math.max(rise, (regionHeight(map, x - d * 0.707, z - d * 0.707) - h) / d);
+    for (const d of [12, 26, 50, 90]) rise = Math.max(rise, (height(x - d * 0.707, z - d * 0.707) - h) / d);
     let around = 0;
-    for (let d = 0; d < 8; d++) around += regionHeight(map, x + Math.cos((d * Math.PI) / 4) * 22, z + Math.sin((d * Math.PI) / 4) * 22) / 8;
-    g.data[k] = 0.55 * ramp(-0.34, 0.14, rise) + 0.45 * ramp(-2.6, 3.4, around - h);
-  }
+    for (let d = 0; d < 8; d++) around += height(x + Math.cos((d * Math.PI) / 4) * 22, z + Math.sin((d * Math.PI) / 4) * 22) / 8;
+    g.data[k] = 0.55 * straight(-0.34, 0.14, rise) + 0.45 * straight(-2.6, 3.4, around - h);
+  });
+}
+
+/**
+ * Beaches, meadows, shelter and spray follow the ground once it has been sculpted. `height`: the ground as it is now.
+ * Where it is not what was measured, gentle shores collect sand and stones.
+ */
+export function followGround(map: RealMap, height: Height, area: Area): void {
+  const b = map.beach;
+  const own = map.measuredBeach;
+  each(b, area, 6, (k, x, z) => {
+    const y = height(x, z);
+    b.data[k] = own[k];
+    if (y > 7 || y < -9 || Math.max(Math.abs(x), Math.abs(z)) > SDF_HALF_XZ) return;
+    const changed = straight(0.6, 2.4, Math.abs(y - regionHeight(map, x, z)));
+    if (changed <= 0) return;
+    const e = 7;
+    const slope = Math.hypot(height(x + e, z) - height(x - e, z), height(x, z + e) - height(x, z - e)) / (2 * e);
+    b.data[k] = own[k] + (straight(0.42, 0.24, slope) - own[k]) * changed;
+  });
+  findPastures(map, height, area);
+  findShelter(map, height, area);
+  findLoose(map, height, area);
+  findShore(map, height, area);
 }
 
 /** Steep chunks and rocky shores; the editable square always counts. */
@@ -328,6 +379,8 @@ export interface RealLand {
   bay(x: number, z: number): number;
   /** Height of the nearest beach, or of the sea where there is none. */
   shoreLevel(x: number, z: number): number;
+  /** Brings all of these up to date with the ground of the world, `height`, in an area. */
+  follow(height: (x: number, z: number) => number, area: { minX: number; maxX: number; minZ: number; maxZ: number }): void;
   /** 0-1: rock the sea reaches. 1 at the foot of a cliff, level with the beach or the sea there; 0 from 14 m above it. */
   spray(x: number, y: number, z: number): number;
 }
@@ -340,6 +393,7 @@ export const landOf = (map: RealMap): RealLand => ({
   shelter: (x, z) => sampleMask(map.shelter, x, z),
   bay: (x, z) => sampleMask(map.beach, x, z),
   shoreLevel: (x, z) => sampleMask(map.shoreLevel, x, z),
+  follow: (height, area) => followGround(map, height, area),
   spray: (x, y, z) => {
     if (y > 22) return 0;
     const gap = sampleMask(map.shoreGap, x, z);

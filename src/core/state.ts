@@ -1,7 +1,9 @@
 import { LIGHT } from './device.js';
 import { Vector3 } from 'three';
 import { DEFAULT_POSTFX, type PostFXSettings } from '../render/PostFX.js';
-import { DEFAULT_TIME_OF_DAY, NIGHT_FLOOR_DEG, solarAnglesForHour } from '../atmosphere/solarPosition.js';
+import type { ShapingBrush } from '../sculpt/brushes.js';
+import type { LandformKind } from '../sculpt/landforms.js';
+import { DARKEST_DEG, DEFAULT_TIME_OF_DAY, NIGHT_FLOOR_DEG, solarAnglesForHour } from '../atmosphere/solarPosition.js';
 
 /** Kinds of weather. The hour goes apart: any of them can be had at any time of day. */
 export type WeatherName = 'clear' | 'fair' | 'overcast' | 'fog' | 'gale' | 'storm';
@@ -36,8 +38,14 @@ export type BrushTool =
   | 'arch'
   | 'spire'
   | 'overhang'
-  | 'formation';
+  | 'formation'
+  | 'shape'
+  | 'landform'
+  | 'water'
+  | 'plants';
 export type FormationKind = 'arch' | 'spire' | 'blowhole' | 'islet' | 'grotto';
+/** What is painted over what grows by itself. `natural` takes the paint off. */
+export type PlantKind = 'meadow' | 'flowers' | 'heath' | 'fern' | 'bare' | 'natural';
 export type TerrainMode = 'sdf' | 'heightmap';
 export type OverhangMode = 'push' | 'carve';
 export type CameraControlMode = 'wasd' | 'orbit';
@@ -104,7 +112,31 @@ export interface TerrainBrushState {
   overhangMode: OverhangMode;
   overhangVerticalScale: number;
   overhangDepth: number;
+  /** The brush does its other thing, as while Shift is held. */
+  brushInvert: boolean;
+  shapingBrush: ShapingBrush;
+  /** Metres from one terrace to the next. */
+  terraceStep: number;
+  landform: LandformKind;
+  /** Metres from the middle to the foot of a landform, and how high it is. */
+  formSize: number;
+  formHeight: number;
+  /** 0-1: from soft hills to bare crags. */
+  formRough: number;
+  /** Metres that a stream is wide where it reaches the sea. */
+  streamWidth: number;
+  plant: PlantKind;
 }
+
+/** Sizes that suit each landform: they are set when it is picked. */
+export const LANDFORM_SIZES: Record<LandformKind, { size: number; height: number; rough: number }> = {
+  range: { size: 115, height: 95, rough: 0.55 },
+  mountain: { size: 170, height: 110, rough: 0.45 },
+  headland: { size: 70, height: 45, rough: 0.5 },
+  island: { size: 105, height: 40, rough: 0.5 },
+  cove: { size: 55, height: 40, rough: 0.5 },
+  valley: { size: 80, height: 34, rough: 0.35 },
+};
 
 export interface PerformanceState {
   maxPixelRatio: number;
@@ -281,6 +313,15 @@ export function createInitialState(): AtmosphereState {
       overhangMode: 'push',
       overhangVerticalScale: 0.52,
       overhangDepth: 1.0,
+      brushInvert: false,
+      shapingBrush: 'erosion',
+      terraceStep: 5,
+      landform: 'range',
+      formSize: LANDFORM_SIZES.range.size,
+      formHeight: LANDFORM_SIZES.range.height,
+      formRough: LANDFORM_SIZES.range.rough,
+      streamWidth: 4,
+      plant: 'flowers',
     },
     water: {
       fftEnabled: true,
@@ -324,7 +365,7 @@ export function seaSettings({ water, swell, whitecaps }: AtmosphereState): Water
 /** Puts the sun where it is at `state.dayCycle.timeOfDay`. */
 export function applyTimeOfDay(state: AtmosphereState): void {
   const { elevation, azimuth } = solarAnglesForHour(state.dayCycle.timeOfDay);
-  state.sunElevation = Math.max(NIGHT_FLOOR_DEG, elevation);
+  state.sunElevation = Math.max(DARKEST_DEG, elevation);
   state.sunAzimuth = azimuth;
 }
 
@@ -356,12 +397,16 @@ export function applyWeather(state: AtmosphereState, weather: WeatherName): void
   applyStorm(state, storm);
 }
 
-/** Wind and sea, from a breeze (0) to a violent gale (1). The sky stays as it is. */
+/** The gale there is when the sea lies like a lake. */
+export const CALMEST = -0.25;
+
+/** Wind and sea, from a breeze (0) to a violent gale (1), or down to a dead calm (`CALMEST`). The sky stays as it is. */
 export function applyGale(state: AtmosphereState, gale: number): void {
   state.gale = gale;
-  state.windSpeed = 0.5 + 1.667 * gale;
+  const still = Math.max(0, gale / CALMEST);
+  state.windSpeed = gale > 0 ? 0.5 + 1.667 * gale : 0.5 - 0.34 * still;
   const rough = Math.max(0, (gale - 0.3) / 0.7);
-  state.swell = 1 + 1.3 * rough;
+  state.swell = 1 + 1.3 * rough - 0.7 * still;
   state.whitecaps = 1 + rough;
 }
 
@@ -386,14 +431,14 @@ export function rainFor(storm: number): number {
 
 /**
  * Converts elevation (degrees above horizon) and azimuth (degrees clockwise from -Z north)
- * into a normalized world-space direction vector pointing toward the sun.
+ * into a normalized world-space direction vector pointing toward the sun. It goes no lower than the sky model knows.
  */
 export function sunDirectionFromAngles(
   elevationDeg: number,
   azimuthDeg: number,
   target: Vector3 = new Vector3(),
 ): Vector3 {
-  const elevRad = (elevationDeg * Math.PI) / 180;
+  const elevRad = (Math.max(elevationDeg, NIGHT_FLOOR_DEG) * Math.PI) / 180;
   const azimRad = (azimuthDeg * Math.PI) / 180;
   const cosElev = Math.cos(elevRad);
 

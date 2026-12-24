@@ -3,6 +3,7 @@ import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import { LIGHT } from '../core/device.js';
 import type { AtmosphereState } from '../core/state.js';
 import { sunDirectionFromAngles } from '../core/state.js';
+import { darknessFor } from './night.js';
 import { banksFor } from './air.js';
 import { computeSkyAmbientCPU, computeSunTransmittanceCPU, gloomFor, overcastFor, stormLight } from './atmosphereParams.js';
 
@@ -220,18 +221,25 @@ export class SunLighting {
     this.hemiLight.color.copy(this.skyAmbient);
     this.hemiLight.groundColor.copy(this.groundAmbient);
     // At sunset itself the glow of the whole sky is all the light there is, and eyes and cameras open up to it.
-    const glow = Math.max(0.0, 1.0 - Math.abs(this.sunDir.y) / 0.13);
-    this.hemiLight.intensity = skyIntensity * 0.46 * (1.0 + 2.6 * low + 2.4 * overcast) * (1.0 + 0.9 * fog) * dims(0.4, 0.22) + 0.62 * glow;
+    // Not so behind clouds: there the light goes down with the day, or what is white, like foam, would shine on its own.
+    const open = 1.0 - overcast;
+    const deck = Math.min(1.0, Math.max(0.0, (this.sunDir.y + 0.08) / 0.36));
+    const grey = overcast * deck * deck * (3.0 - 2.0 * deck);
+    const glow = Math.max(0.0, 1.0 - Math.abs(this.sunDir.y) / 0.13) * open;
+    // In the dead of night there is next to nothing.
+    const awake = 1.0 - 0.9 * darknessFor(state.sunElevation);
+    const whole = skyIntensity + (0.12 + 0.88 * deck * deck * (3.0 - 2.0 * deck) - skyIntensity) * overcast;
+    this.hemiLight.intensity = (whole * 0.46 * (1.0 + 2.6 * low * open + 2.4 * grey) * (1.0 + 0.9 * fog) * dims(0.4, 0.22) + 0.62 * glow) * awake;
 
     // Atmospheric sky-bounce fill light from opposite azimuth so shadowed cliff faces reveal full limestone strata
     this.skyFillLight.position.set(-this.sunDir.x * 260, 165, -this.sunDir.z * 260);
     this.skyFillLight.color.copy(this.skyAmbient).lerp(this.fillTint, 0.55);
     // It has a direction, so wet rock would mirror it as a blue sun: not in the rain.
-    this.skyFillLight.intensity = (0.14 + 0.24 * dayFactor) * (1.0 - (0.7 + 0.3 * storm) * overcast) * (1.0 - fog);
+    this.skyFillLight.intensity = (0.14 + 0.24 * dayFactor) * (1.0 - (0.7 + 0.3 * storm) * overcast) * (1.0 - fog) * awake;
 
     if (scene) {
       // Luminous daytime PMREM IBL (~0.62 at midday -> natural photographic shadow fill!)
-      scene.environmentIntensity = (0.28 + 0.34 * dayFactor) * (1.0 + 1.1 * low + 1.1 * overcast) * dims(0.4, 0.05) + 0.3 * glow;
+      scene.environmentIntensity = (0.28 + 0.34 * dayFactor) * (1.0 + 1.1 * low * open + 1.1 * overcast) * dims(0.4, 0.05) + 0.3 * glow;
     }
 
     return true;

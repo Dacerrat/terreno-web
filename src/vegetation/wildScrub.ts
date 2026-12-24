@@ -182,11 +182,14 @@ export function flowerPlant(
   place: 'hedge' | 'meadow' | 'wild',
   cover: WildCover,
   shelter: number,
+  /** Planted by hand: every kind, in drifts of each. */
+  planted = false,
 ): ScrubPlant {
   seedAt(x + 3.7, z);
   const pick = next();
-  const foxglove = place === 'hedge' ? 0.6 : place === 'meadow' ? 0 : 0.25 + 0.5 * cover.bracken * shelter;
-  const asphodel = place === 'hedge' ? 0 : place === 'meadow' ? 0.3 : 0.85 - foxglove;
+  const drift = valueNoiseAt(x * 0.16 + 3.3, z * 0.16 + 21.7);
+  const foxglove = planted ? 0.12 + 0.75 * smooth(0.5, 0.66, drift) : place === 'hedge' ? 0.6 : place === 'meadow' ? 0 : 0.25 + 0.5 * cover.bracken * shelter;
+  const asphodel = planted ? (1 - foxglove) * (0.2 + 0.7 * smooth(0.5, 0.34, drift)) : place === 'hedge' ? 0 : place === 'meadow' ? 0.3 : 0.85 - foxglove;
   const species = pick < foxglove ? FLOWER.foxglove : pick < foxglove + asphodel ? FLOWER.asphodel : FLOWER.carrot;
   const height = (species === FLOWER.foxglove ? 1.25 : species === FLOWER.asphodel ? 1.0 : 1.05) * (0.62 + 0.75 * next()) * (0.7 + 0.35 * shelter);
   plant.upright = true;

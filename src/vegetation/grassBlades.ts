@@ -32,6 +32,7 @@ import {
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import type { MeshStandardNodeMaterial } from 'three/webgpu';
+import { tremble, veer } from './wind.js';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import { uWet } from '../atmosphere/storm.js';
 import { random } from '../rocks/stoneMaterial.js';
@@ -85,22 +86,14 @@ export const shareAt = (d: number, wider: number, density: number): number =>
 export const shareNode = (d: Node<'float'>, look: Pick<GrassLook, 'uReach' | 'uWider' | 'uDensity'>): Node<'float'> =>
   min(float(FULL).div(max(d.sub(WIDEN), 0.0).mul(look.uWider).add(FINE)).mul(look.uDensity), 1.0).mul(smoothstep(look.uReach, look.uReach.mul(0.78), d));
 
-/** The rolling gusts that also bend the tufts and bushes (`evalWindWave` in ProceduralGrass.ts), 0-1. */
-export const gustNode = (xz: Node<'vec2'>, look: GrassLook): Node<'float'> => {
-  const dir = normalize(look.uWindDir);
-  const speed = look.uWindSpeed.mul(1.85).add(2.2);
-  const warp = valueNoise2D(xz.mul(0.018).sub(dir.mul(look.uTime.mul(0.08)))).mul(4.2);
-  const swell = sin(dot(xz, dir).mul(0.22).sub(look.uTime.mul(speed)).add(warp)).mul(0.5).add(0.5);
-  return pow(clamp(swell, 0.0, 1.0), 2.15);
-};
-
-/** What goes in the list of a clump to draw: its number, how much it has grown back and the gust it is in. */
+/** What goes in the list of a clump to draw: its number, how much it has grown back and how far the wind bends it. */
 export const CLUMP_BITS = 20;
-const SMALL = 63;
-export const packClump = (id: Node<'uint'>, gust: Node<'float'>, grown: Node<'float'>): Node<'uint'> =>
+const LEANS = 255;
+const GROWN = 15;
+export const packClump = (id: Node<'uint'>, lean: Node<'float'>, grown: Node<'float'>): Node<'uint'> =>
   id
-    .bitOr(uint(clamp(gust, 0.0, 1.0).mul(SMALL).add(0.5)).shiftLeft(uint(CLUMP_BITS)))
-    .bitOr(uint(clamp(grown, 0.0, 1.0).mul(SMALL).add(0.5)).shiftLeft(uint(CLUMP_BITS + 6))) as Node<'uint'>;
+    .bitOr(uint(clamp(lean.add(0.15).div(1.6), 0.0, 1.0).mul(LEANS).add(0.5)).shiftLeft(uint(CLUMP_BITS)))
+    .bitOr(uint(clamp(grown, 0.0, 1.0).mul(GROWN).add(0.5)).shiftLeft(uint(CLUMP_BITS + 8))) as Node<'uint'>;
 
 const byteOf = (v: Node<'uint'>, i: number): Node<'float'> => float(v.shiftRight(uint(i * 8)).bitAnd(uint(255))).div(255.0);
 
@@ -180,8 +173,8 @@ export function bladeMaterial(look: GrassLook, buffers: GrassBuffers, kind: 'bla
   m.positionNode = Fn(() => {
     const packed = buffers.drawn.element(instanceIndex as unknown as Node<'uint'>).toVar();
     const clump = packed.bitAnd(uint((1 << CLUMP_BITS) - 1)) as Node<'uint'>;
-    const gust = float(packed.shiftRight(uint(CLUMP_BITS)).bitAnd(uint(SMALL))).div(SMALL).toVar();
-    const grown = float(packed.shiftRight(uint(CLUMP_BITS + 6))).div(SMALL);
+    const gust = float(packed.shiftRight(uint(CLUMP_BITS)).bitAnd(uint(LEANS))).div(LEANS).mul(1.6).sub(0.15).toVar();
+    const grown = float(packed.shiftRight(uint(CLUMP_BITS + 8))).div(GROWN);
     const place = buffers.place.element(clump).toVar();
     const bits = buffers.look.element(clump).toVar();
 
@@ -229,10 +222,14 @@ export function bladeMaterial(look: GrassLook, buffers: GrassBuffers, kind: 'bla
     // Long ones hang over: past the bend the tip comes down again.
     const rise = t.mul(float(1.0).sub(bow.mul(bow).mul(t).mul(0.3))).sub(pow(t, 3.0).mul(bow).mul(r3).mul(0.34)).toVar();
 
-    // --- wind: gusts roll over it, and in them every blade shivers on its own
-    const flutter = sin(look.uTime.mul(5.1).add(r1.mul(17.0)).add(dot(place.xz, vec2(3.1, 4.7)))).mul(gust.mul(0.09).add(0.035));
-    const push = gust.mul(0.92).add(0.04).add(flutter).mul(look.uWindStrength).mul(look.uWindSpeed.mul(0.55).add(0.5)).mul(t).mul(t).mul(stalks ? 0.42 : 0.5);
-    const blow = normalize(look.uWindDir).mul(min(push, 1.1));
+    // --- wind: each clump gives way to the gusts, and in it every blade trembles and swings on its own
+    const wind = normalize(look.uWindDir).toVar();
+    const swing = tremble(look.uTime, r3, r1.mul(40.0).add(dot(place.xz, vec2(3.1, 4.7))).sub(t.mul(1.3)), stalks ? 0.6 : 1.0);
+    const alive = max(gust, 0.0).mul(0.1).add(0.028);
+    const loose = r4.mul(0.5).add(0.75);
+    const push = gust.mul(look.uWindSpeed.mul(0.42).add(0.52)).add(look.uWindSpeed.mul(0.13)).add(0.03).mul(loose).add(swing.mul(alive)).mul(look.uWindStrength).mul(t).mul(t.mul(0.75).add(0.25)).mul(stalks ? 0.42 : 0.5).toVar();
+    const aside = veer(place.xz, look.uTime).mul(0.3).add(r2.sub(0.5).mul(0.5)).mul(push).add(swing.mul(alive).mul(0.35).mul(t).mul(t));
+    const blow = wind.mul(min(push, 1.1)).add(vec2(wind.y.negate(), wind.x).mul(aside)).toVar();
 
     const turned = byteOf(bits.z, 2).mul(Math.PI * 2);
     const rootAt = vec2(own.x.mul(cos(turned)).sub(own.y.mul(sin(turned))), own.x.mul(sin(turned)).add(own.y.mul(cos(turned)))).mul(spread);

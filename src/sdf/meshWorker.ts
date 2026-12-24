@@ -21,7 +21,7 @@ export interface MeshReply {
   error?: string;
   /** Null when no surface crosses the chunk. */
   mesh?: {
-    attributes: { name: string; array: Float32Array; itemSize: number }[];
+    attributes: { name: string; array: Float32Array | Uint8Array; itemSize: number; normalized: boolean }[];
     index: Uint32Array;
     box: [min: number[], max: number[]];
     sphere: [center: number[], radius: number];
@@ -49,8 +49,9 @@ self.onmessage = ({ data }: MessageEvent<MeshRequest>): void => {
     }
     const attributes = Object.entries(g.attributes).map(([name, a]) => ({
       name,
-      array: a.array as Float32Array,
+      array: a.array as Float32Array | Uint8Array,
       itemSize: a.itemSize,
+      normalized: a.normalized,
     }));
     const index = (g.getIndex() as BufferAttribute).array as Uint32Array;
     const box = g.boundingBox!;

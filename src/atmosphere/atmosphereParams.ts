@@ -2,6 +2,7 @@ import { Color, Vector3 } from 'three';
 import { uniform } from 'three/tsl';
 import type { AtmosphereState } from '../core/state.js';
 import { sunDirectionFromAngles } from '../core/state.js';
+import { darknessFor, uDark } from './night.js';
 
 export const ATMO_CONSTANTS = {
   earthRadius: 6360000,
@@ -49,6 +50,7 @@ export function syncAtmosphereUniforms(
   sunDirectionFromAngles(state.sunElevation, state.sunAzimuth, _tmpSunDir);
   uniforms.uSunDir.value.copy(_tmpSunDir);
   uniforms.uSunElevationRad.value = (state.sunElevation * Math.PI) / 180;
+  uDark.value = darknessFor(state.sunElevation);
   uniforms.uHaze.value = state.haze;
   uniforms.uSeaMist.value = state.seaMist;
   uniforms.uSeaMistHeight.value = state.seaMistHeight;

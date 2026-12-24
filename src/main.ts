@@ -5,6 +5,7 @@ import {
   PerspectiveCamera,
   Scene,
   SRGBColorSpace,
+  Vector2,
   Vector3,
 } from 'three';
 import type Node from 'three/src/nodes/core/Node.js';
@@ -22,8 +23,9 @@ import { SkyDome } from './atmosphere/SkyDome.js';
 import { uRain, updateStorm } from './atmosphere/storm.js';
 import { SkyEnvironmentIBL } from './atmosphere/SkyEnvironmentIBL.js';
 import { SunLighting } from './atmosphere/SunLighting.js';
-import { applyGrassBenchmarkCamera, resolveInitialCamera, WORLD_VIEWS } from './core/cameraViews.js';
-import { createSceneControls, type SceneControls, type WorldViewId } from './core/controls.js';
+import { applyGrassBenchmarkCamera, resolveInitialCamera } from './core/cameraViews.js';
+import { CameraRoom } from './core/CameraRoom.js';
+import { createSceneControls, type SceneControls } from './core/controls.js';
 import { isHandheld, LIGHT } from './core/device.js';
 import { Hud, hideOverlaysForBenchmark, setGpuStatus, showError } from './core/hud.js';
 import { L } from './core/i18n.js';
@@ -31,7 +33,7 @@ import { createAssetLoadingManager, hideLoading, loadingSteps, nextPaint, setLoa
 import { loadSoundSettings, saveSoundSettings } from './audio/soundSettings.js';
 import { SoundScape } from './audio/SoundScape.js';
 import { MapLoader } from './core/MapLoader.js';
-import { isRealMap, lastMap, type MapId, REAL_MAPS, rememberMap } from './core/maps.js';
+import { hasLand, lastMap, type MapId, mapWith, nameOf, placesOf, rememberMap } from './core/maps.js';
 import { SculptInteraction } from './core/SculptInteraction.js';
 import { hideToast, importIntoWorld, loadAutosave, ScenePersistence, showToast } from './core/ScenePersistence.js';
 import type { LoadedScene } from './core/sceneIO.js';
@@ -46,19 +48,26 @@ import { StoneArchManager } from './rocks/StoneArchManager.js';
 import { HorizonWater } from './scene/HorizonWater.js';
 import { Lightning } from './scene/Lightning.js';
 import { KarstSDFWorld } from './sdf/KarstSDF.js';
-import { type KarstWorldSnapshot, SDF_HALF_XZ } from './sdf/karstTypes.js';
+import { CHUNK_COUNT_XZ } from './sdf/SurfaceNetsMesher.js';
+import { type DirtyBoundsXZ, SDF_HALF_XZ, SDF_WORLD_XZ } from './sdf/karstTypes.js';
 import { KarstTerrainMesh } from './sdf/KarstTerrainMesh.js';
 import { TerrainGPU } from './terrain/TerrainGPU.js';
 import { TerrainMesh } from './terrain/TerrainMesh.js';
 import { loadTerrainTextures } from './terrain/terrainTextures.js';
+import { blowWind, windAfter } from './vegetation/wind.js';
 import { ProceduralGrass } from './vegetation/ProceduralGrass.js';
 import { PostFX } from './render/PostFX.js';
 import { DynamicResolution } from './render/DynamicResolution.js';
 import { Rain } from './scene/Rain.js';
 import { SeaSpray } from './scene/SeaSpray.js';
+import { StreamWater } from './scene/StreamWater.js';
 import { SurroundingTerrain } from './scene/SurroundingTerrain.js';
 
 import { SkyVisibilityBaker } from './lighting/skyVisibility.js';
+import { History } from './sculpt/History.js';
+import { Landscaper } from './sculpt/Landscaper.js';
+import { PathGhost } from './sculpt/PathGhost.js';
+import { Waterways } from './sculpt/Waterways.js';
 async function bootstrap(): Promise<void> {
   const container = document.getElementById('app');
   if (!container) {
@@ -108,11 +117,11 @@ async function bootstrap(): Promise<void> {
   }
 
   // Restore the last session (settings now, terrain once the SDF world exists). Never in benchmark mode.
-  // ?map=playa-silencio opens a real place and ?map=karst the island, as they were left. ?view= is about the island.
+  // ?map=isla-brava, playa-silencio or karst opens a map as it was left; ?view= goes to one of its places.
   const mapParam = urlParams.get('map');
   const viewParam = urlParams.get('view');
   const elsewhere = mapParam !== null || viewParam !== null || isBenchmarkMode;
-  const startMap: MapId = isRealMap(mapParam) ? mapParam : elsewhere ? 'karst' : lastMap();
+  const startMap: MapId = hasLand(mapParam) || mapParam === 'karst' ? mapParam : isBenchmarkMode ? 'karst' : ((viewParam && mapWith(viewParam)) || lastMap());
   const savedScene = isBenchmarkMode ? null : await loadAutosave(startMap);
   if (savedScene) {
     applySettings(state, savedScene.header.settings);
@@ -145,12 +154,23 @@ async function bootstrap(): Promise<void> {
   renderer.shadowMap.enabled = state.performance.shadowsEnabled;
   // Render resolution: device pixel ratio (capped) times a fixed or automatic scale. Captures always
   // render at full scale so they stay comparable.
-  const dynamicResolution = LIGHT ? new DynamicResolution(40, 0.5) : new DynamicResolution(60, 0.6);
+  const dynamicResolution = LIGHT ? new DynamicResolution(40, 0.45, 0.6) : new DynamicResolution(60, 0.5, 0.8);
+  /** What has to know how many pixels the scene is drawn with, for each one on screen. */
+  const drawnWith: ((share: number) => void)[] = [];
+  let filledIn = false;
   const applyPixelRatio = (): void => {
     const setting = state.performance.renderScale;
     const scale = isBenchmarkMode ? 1 : setting === 'auto' ? dynamicResolution.scale : setting;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, state.performance.maxPixelRatio) * scale);
-    renderer.setSize(window.innerWidth, window.innerHeight);
+    // The temporal antialiasing fills in what is not drawn; without it the whole picture gets smaller, and is stretched.
+    const fills = PostFX.fillsIn(state.postfx);
+    const ratio = Math.min(window.devicePixelRatio, state.performance.maxPixelRatio) * (fills ? 1 : scale);
+    const size = renderer.getSize(new Vector2());
+    if (ratio !== renderer.getPixelRatio() || size.x !== window.innerWidth || size.y !== window.innerHeight) {
+      renderer.setPixelRatio(ratio);
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+    for (const f of drawnWith) f(fills ? scale : 1);
+    filledIn = fills;
   };
   applyPixelRatio();
 
@@ -186,14 +206,10 @@ async function bootstrap(): Promise<void> {
   const scene = new Scene();
   const camera = new PerspectiveCamera(state.fov, window.innerWidth / window.innerHeight, 0.2, 28000);
 
-  // ?view=diablo|silencio|gulpiyuri|bufones|pradera opens at one of the postcard viewpoints
-  const startView = resolveInitialCamera(benchmarkParam ?? viewParam);
+  const startView = resolveInitialCamera(startMap, benchmarkParam ?? viewParam);
   if (savedScene?.header.camera && !viewParam) {
     startView.pos.fromArray(savedScene.header.camera.pos);
     startView.target.fromArray(savedScene.header.camera.target);
-  } else if (isRealMap(startMap)) {
-    startView.pos.copy(REAL_MAPS[startMap].view.pos);
-    startView.target.copy(REAL_MAPS[startMap].view.target);
   }
   // ?cam=x,y,z,tx,ty,tz: exact camera (position, look-at), handy for checks and shareable shots.
   const camParam = (urlParams.get('cam') ?? '').split(',').map(Number);
@@ -234,7 +250,7 @@ async function bootstrap(): Promise<void> {
     skyShader,
     horizonWater.foamTex,
   );
-  const surroundings = new SurroundingTerrain();
+  const surroundings = new SurroundingTerrain(uniforms.uTime);
   const cliffRocks = new CliffRocksGPU(rockAssets, textures);
   const beachStones = new BeachStones(rockAssets, {
     uTime: uniforms.uTime,
@@ -252,6 +268,7 @@ async function bootstrap(): Promise<void> {
     skyShader,
   );
   proceduralGrass.surfaceNear = (x, y, z) => karstWorld.surfaceNear(x, y, z);
+  proceduralGrass.setPaint(karstWorld.paint);
   const maps = new MapLoader({
     world: karstWorld,
     terrain: karstTerrain,
@@ -266,7 +283,7 @@ async function bootstrap(): Promise<void> {
 
   // Initial sync + bake real PMREM IBL from physical sky + 3D volumetric clouds ONCE at startup!
   syncAtmosphereUniforms(uniforms, state, isBenchmarkMode ? 4.2 : 0.0);
-  skyShader.updateClouds(renderer, uniforms.uTime.value, weatherKey(state));
+  skyShader.updateClouds(renderer, uniforms.uTime.value, weatherKey(state), null);
   sunLighting.update(state, scene);
   skyIBL.bakeNow(scene);
   horizonWater.skyLight = () => skyIBL.skyLight();
@@ -285,12 +302,12 @@ async function bootstrap(): Promise<void> {
     coastalWaves: horizonWater.coastalWaves,
   });
   /** The licence of the relief asks for its source to be named. */
-  const creditOf = (map: { credit: string }): string => L(`Terrain data: ${map.credit}`, `Datos del relieve: ${map.credit}`);
+  const creditOf = ({ credit }: { credit: string }): string => credit && L(`Terrain data: ${credit}`, `Datos del relieve: ${credit}`);
   let startCredit = '';
   const meshingLabel = L('Meshing cliffs, rocks & grass…', 'Mallando acantilados, rocas y hierba…');
   setLoading(meshingLabel, 0.82);
   await nextPaint();
-  if (isRealMap(startMap)) {
+  if (hasLand(startMap)) {
     const aroundDone = loadingSteps(meshingLabel, 0.82, 0.86);
     try {
       // The heights of a saved scene are in place already: the map only adds its rock and the land around.
@@ -301,6 +318,8 @@ async function bootstrap(): Promise<void> {
     }
     await sync.rebuildKarstInSteps(loadingSteps(meshingLabel, 0.86, 0.92));
   } else {
+    karstWorld.wetBeds();
+    if (karstWorld.paint.data.some((v) => v !== 0)) await proceduralGrass.loadScrub();
     sync.rebuildKarstAndSyncWater();
   }
   sync.syncTerrainModeVisibility();
@@ -336,6 +355,16 @@ async function bootstrap(): Promise<void> {
   scene.add(seaSpray.sprite);
 
   // ---- Interaction ----
+  const streamWater = new StreamWater({ uniforms, windDir: horizonWater.uWindDir, skyShader, foam: horizonWater.foamTex, spray: seaSpray.pictures, skyLight: skyIBL.skyLight() });
+  streamWater.setLights([sunLighting.sunLight, sunLighting.hemiLight]);
+  scene.add(streamWater.group);
+  const waterways = new Waterways(karstWorld, sync, streamWater, (stones) => beachStones.setStreamStones(stones), () => state.terrain.sdfNotchDepth);
+  waterways.retrace();
+  const history = new History(karstWorld);
+  history.alongWith = (area) => waterways.reopen(area);
+  const landscaper = new Landscaper(karstWorld, sync, history);
+  const ghost = new PathGhost();
+  scene.add(ghost.mesh);
   let controls!: SceneControls;
   const interaction = new SculptInteraction({
     state,
@@ -349,6 +378,11 @@ async function bootstrap(): Promise<void> {
     stoneArches,
     sunLighting,
     sync,
+    history,
+    landscaper,
+    ghost,
+    waterways,
+    say: (text) => showToast(text, undefined, 4500),
   });
 
   const syncCameraAndExposure = (): void => {
@@ -363,15 +397,15 @@ async function bootstrap(): Promise<void> {
   const syncBrushVisuals = (): void => {
     const t = state.terrain;
     const isArchTool = t.tool === 'arch';
-    const cursorR = isArchTool ? 2.6 : t.tool === 'spire' ? t.spireWidth * 0.7 : t.radius;
+    const small = isArchTool || t.tool === 'water' || (t.tool === 'formation' && t.formationKind === 'arch');
+    const cursorR = small ? 2.6 : t.tool === 'spire' || (t.tool === 'formation' && t.formationKind === 'spire') ? t.spireWidth * 0.7 : t.tool === 'landform' ? t.formSize * 0.85 : t.radius;
     terrainGPU.uCursorRadius.value = cursorR;
     karstTerrain.uCursorRadius.value = cursorR;
-    terrainMesh.uShowCursor.value = t.showCursor ? 1.0 : 0.0;
-    karstTerrain.uShowCursor.value = t.showCursor ? 1.0 : 0.0;
+    terrainMesh.uShowCursor.value = karstTerrain.uShowCursor.value = t.showCursor && !interaction.asleep ? 1.0 : 0.0;
     const strataRad = (t.strataAngleDeg * Math.PI) / 180;
     terrainMesh.uStrataAngleRad.value = strataRad;
     karstTerrain.uStrataAngleRad.value = strataRad;
-    if (!isArchTool) {
+    if (!small) {
       interaction.cancelArchPlacement();
     }
   };
@@ -392,6 +426,10 @@ async function bootstrap(): Promise<void> {
   const focusX = (): number => controls.orbit.target.x;
   const focusZ = (): number => controls.orbit.target.z;
 
+  // Whoever sculpted on it finds it in the menu.
+  let hasFirstIsland = startMap === 'karst';
+  if (!isBenchmarkMode) void loadAutosave('karst').then((s) => (hasFirstIsland ||= s !== null));
+  const room = new CameraRoom(karstWorld, () => karstTerrain.getChunkMeshes(), SDF_WORLD_XZ / CHUNK_COUNT_XZ);
   let openingMap = false;
   let paused = false;
 
@@ -425,7 +463,7 @@ async function bootstrap(): Promise<void> {
    */
   const openMap = async (id: MapId, scene_: LoadedScene | null): Promise<void> => {
     if (openingMap) return;
-    const real = isRealMap(id) ? REAL_MAPS[id] : null;
+    const land = hasLand(id);
     const changed = karstWorld.mapId !== id;
     const fill = scene_ ? () => importIntoWorld(karstWorld, scene_) : undefined;
     let credit = '';
@@ -433,26 +471,30 @@ async function bootstrap(): Promise<void> {
     hideToast();
     try {
       state.terrain.terrainMode = 'sdf';
-      if (real) {
-        const label = L(`Building ${real.name}…`, `Construyendo ${real.name}…`);
+      if (land) {
+        const label = L(`Building ${nameOf(id)}…`, `Construyendo ${nameOf(id)}…`);
         showLoading(label);
         await nextPaint();
         const map = await maps.open(id, loadingSteps(label, 0.05, 0.35), fill);
+        waterways.retrace();
         await sync.rebuildKarstInSteps(loadingSteps(label, 0.35, 0.92));
         if (map) credit = creditOf(map);
       } else {
         await maps.open(id, undefined, fill);
+        waterways.retrace();
+        if (karstWorld.paint.data.some((v) => v !== 0)) await proceduralGrass.loadScrub();
         sync.rebuildKarstAndSyncWater();
       }
       sync.syncTerrainModeVisibility();
       const saved = scene_?.header.camera;
       if (saved || changed) {
-        const view = real?.view ?? WORLD_VIEWS.diablo;
+        const [{ view }] = placesOf(id);
         if (saved) camera.position.fromArray(saved.pos);
         else camera.position.copy(view.pos);
         controls.syncFromCamera(saved ? new Vector3().fromArray(saved.target) : view.target.clone());
       }
-      if (real) setLoading(L('Compiling shaders…', 'Compilando shaders…'), 0.95);
+      if (land) setLoading(L('Compiling shaders…', 'Compilando shaders…'), 0.95);
+      history.forget();
       rememberMap(id);
     } catch (err) {
       console.warn('[TerrenoWeb] No se pudo abrir el mapa:', err);
@@ -462,7 +504,7 @@ async function bootstrap(): Promise<void> {
     openingMap = false;
     controls.refreshGUI();
     interaction.rayPickDirty = true;
-    if (real) {
+    if (land) {
       await firstPictures();
       hideLoading();
       if (credit) showToast(credit, undefined, 9000);
@@ -496,35 +538,50 @@ async function bootstrap(): Promise<void> {
     await openMap(id, await loadAutosave(id));
   };
 
-  /** Gives the open map other ground, without a break: only what differs is meshed again. Returns the one it had. */
-  const replaceGround = async (fill: () => void | Promise<void>): Promise<KarstWorldSnapshot | null> => {
-    const before = karstWorld.copyGround();
-    await fill();
-    const eye = camera.position;
-    const changed = sync.syncReplacedGround(before, eye.x, eye.z);
-    // One may have been standing in a hole that is rock again.
-    if (karstWorld.evalMacroSDF(eye.x, eye.y, eye.z, 0) < 0.6) {
-      eye.y = Math.max(eye.y, karstWorld.sampleBaseHeight2D(eye.x, eye.z) + 2);
-    }
+  /** The ground is another one in an area, or all over the map. */
+  const groundChanged = (b: DirtyBoundsXZ): void => {
+    intertidalSkerries.syncFromFootprints(karstWorld.skerries);
+    const moved = waterways.retrace();
+    if (moved) sync.markRegionDirty(moved);
+    sync.markRegionDirty(b, Math.min(b.maxX, Math.max(b.minX, camera.position.x)), Math.min(b.maxZ, Math.max(b.minZ, camera.position.z)));
     interaction.rayPickDirty = true;
-    return changed > 0 ? before : null;
+  };
+  const busy = (): boolean => openingMap || interaction.isSculpting || landscaper.working;
+  const undo = (): void => {
+    const b = busy() ? null : history.undo();
+    if (b) groundChanged(b);
+  };
+  const redo = (): void => {
+    const b = busy() ? null : history.redo();
+    if (b) groundChanged(b);
   };
 
-  /** Same, with a way back for as long as the message is on show. */
+  /** Gives the open map other ground, without a break: only what differs is meshed again. Returns whether anything does. */
+  const replaceGround = async (fill: () => void | Promise<void>): Promise<boolean> => {
+    const before = karstWorld.copyGround();
+    await fill();
+    const moved = waterways.retrace();
+    if (moved) sync.markRegionDirty(moved);
+    const changed = sync.syncReplacedGround(before, camera.position.x, camera.position.z);
+    history.seal();
+    history.commit();
+    interaction.rayPickDirty = true;
+    return changed > 0;
+  };
+
+  /** Same, with a way back at hand. */
   const replaceGroundWithUndo = async (fill: () => void | Promise<void>, done: string): Promise<void> => {
-    if (openingMap || interaction.isSculpting) return;
-    const before = await replaceGround(fill);
-    if (!before) {
+    if (busy()) return;
+    if (!(await replaceGround(fill))) {
       showToast(L('The map already is as it came.', 'El mapa ya está como el original.'), undefined, 4000);
       return;
     }
     void persistence.flush();
-    const undo = async (): Promise<void> => {
-      await replaceGround(() => karstWorld.importSnapshot(before));
-      void persistence.flush();
+    const back = (): void => {
+      undo();
       showToast(L('Your changes are back.', 'Tus cambios han vuelto.'), undefined, 4000);
     };
-    showToast(done, { label: L('Undo', 'Deshacer'), run: () => void undo() }, 14000);
+    showToast(done, { label: L('Undo', 'Deshacer'), run: back }, 14000);
   };
 
   // ---- Sound ----
@@ -561,16 +618,8 @@ async function bootstrap(): Promise<void> {
       // Stream full island rebuild smoothly via dirty queue (zero UI freeze when sliding!)
       if (isSDF()) sync.queueFullRemesh(focusX(), focusZ());
     },
-    onPresetCala: () => {
-      if (isSDF()) {
-        void switchMap('karst');
-      } else {
-        terrainGPU.initCalaAsturiana(renderer);
-        sync.rebuildRocksAndShadows();
-      }
-      interaction.rayPickDirty = true;
-    },
-    onPresetReal: (id) => void switchMap(id),
+    onOpenMap: (id) => void switchMap(id),
+    hasFirstIsland: () => hasFirstIsland,
     onResetMap: () => {
       if (isSDF()) {
         void replaceGroundWithUndo(
@@ -600,9 +649,9 @@ async function bootstrap(): Promise<void> {
     onPresetFlat: () => {
       if (isSDF()) {
         // It takes the place of the island, which stays a click away.
-        void switchMap('karst').then(() =>
+        void switchMap('isla-brava').then(() =>
           replaceGroundWithUndo(
-            () => karstWorld.initFlatCoastPreset(),
+            () => maps.layFlat(),
             L('Flat ground, ready to sculpt.', 'Terreno plano, listo para esculpir.'),
           ),
         );
@@ -622,26 +671,24 @@ async function bootstrap(): Promise<void> {
       }
       interaction.rayPickDirty = true;
     },
-    onBrushSettingsChange: syncBrushVisuals,
+    onBrushSettingsChange: () => {
+      syncBrushVisuals();
+      // The island has no use for the pictures of tall flowers until someone plants them.
+      if (state.terrain.tool === 'plants') void proceduralGrass.loadScrub();
+    },
     onRocksSettingsChange: () => sync.rebuildRocksAndShadows(),
     onVegetationRebuild: () => sync.rebuildAllGrass(),
     onLiveArchChange: () => {
       if (!isSDF()) return;
       const t = state.terrain;
       const dirty = karstWorld.updateLastArch(t.archHeight, t.archThickness, t.archTunnelScale);
+      if (dirty) history.commit(dirty, 'arch');
       if (dirty) sync.markRegionDirty(dirty, (dirty.minX + dirty.maxX) * 0.5, (dirty.minZ + dirty.maxZ) * 0.5);
-    },
-    onUndoArch: () => {
-      if (isSDF()) {
-        const dirty = karstWorld.undoModifier('arch');
-        if (dirty) sync.markRegionDirty(dirty);
-      } else if (stoneArches.undoLast()) {
-        sunLighting.markShadowDirty();
-      }
     },
     onClearArches: () => {
       if (isSDF()) {
         if (karstWorld.clearArchesOnly()) sync.queueFullRemesh(focusX(), focusZ());
+        history.commit();
       } else if (stoneArches.getCount() > 0) {
         stoneArches.clearAll();
         sunLighting.markShadowDirty();
@@ -651,30 +698,44 @@ async function bootstrap(): Promise<void> {
       if (!isSDF()) return;
       const t = state.terrain;
       const dirty = karstWorld.updateLastSpire(t.spireHeight, t.spireWidth, t.spireTiltDeg);
+      if (dirty) history.commit(dirty, 'spire');
       if (dirty) sync.markRegionDirty(dirty, (dirty.minX + dirty.maxX) * 0.5, (dirty.minZ + dirty.maxZ) * 0.5);
-    },
-    onUndoSpire: () => {
-      if (!isSDF()) return;
-      const dirty = karstWorld.undoModifier('fin');
-      if (dirty) sync.markRegionDirty(dirty);
     },
     onClearOverhangs: () => {
       if (isSDF() && karstWorld.clearOverhangs()) sync.queueFullRemesh(focusX(), focusZ());
+      history.commit();
     },
-    onJumpView: (view: WorldViewId) => {
-      const v = WORLD_VIEWS[view];
-      camera.position.copy(v.pos);
-      controls.syncFromCamera(v.target);
+    onJumpView: ({ pos, target }) => {
+      postFX.forget();
+      camera.position.copy(pos);
+      controls.syncFromCamera(target.clone());
       interaction.rayPickDirty = true;
     },
     onPerformanceChange: syncPerformance,
-    distanceToGround: (x, y, z) => (isSDF() ? karstWorld.evalMacroSDF(x, y, z, 0) : 1e3),
+    history,
+    onUndo: undo,
+    onRedo: redo,
+    landform: {
+      inHand: () => landscaper.inHand !== null,
+      working: () => landscaper.working,
+      change: (values) => void landscaper.change(values),
+    },
+    placesThings: () => interaction.placesThings,
+    room,
     onPauseChange: (on) => {
       paused = on;
       sound.hold(on);
     },
+    onCinemaChange: (on) => {
+      interaction.cancelArchPlacement();
+      interaction.leave();
+      interaction.asleep = on;
+      syncBrushVisuals();
+    },
     onReload: () => void persistence.flush().finally(() => window.location.reload()),
   });
+
+  landscaper.onChange = () => history.onChange();
 
   // Frame the natural stone arch, leaning fin & cove cleanly on startup
   controls.orbit.mouseButtons.LEFT = null;
@@ -712,7 +773,7 @@ async function bootstrap(): Promise<void> {
     openMap,
     resetGround: () => replaceGround(() => maps.restoreGround()),
     resetOptions: () => applyOptions(createInitialState()),
-    isBusy: () => openingMap || interaction.isSculpting || karstTerrain.hasPendingChunks(),
+    isBusy: () => busy() || karstTerrain.hasPendingChunks(),
     onSettingsApplied: () => {
       controls.refreshGUI();
       syncCameraAndExposure();
@@ -728,12 +789,14 @@ async function bootstrap(): Promise<void> {
   const sortByDistance = (dtSec: number): void => {
     if (!isSDF()) return;
     karstTerrain.updateChunkMaterialLOD(camera.position);
-    surroundings.update(camera.position);
+    surroundings.update(camera.position, seaSettings(state).waveHeight);
     beachStones.update(camera.position, state.terrain.rocksEnabled && state.terrain.showTerrain);
     proceduralGrass.updateCameraAndSettings(camera, state.vegetation, renderer, sunLighting.sunLight, dtSec);
   };
 
   const postFX = new PostFX(renderer, scene, camera, airVolume, rain);
+  drawnWith.push((share) => postFX.setShare(share), (share) => horizonWater.setShare(share));
+  applyPixelRatio();
   setLoading(L('Compiling shaders…', 'Compilando shaders…'), 0.92);
   await nextPaint();
   try {
@@ -796,6 +859,14 @@ async function bootstrap(): Promise<void> {
       airVolume,
       oldTerrain: terrainMesh.mesh,
       sound,
+      history,
+      landscaper,
+      waterways,
+      room,
+      controls,
+      clouds: skyShader.cloudMap,
+      sync,
+      postFX,
     };
   }
 
@@ -806,7 +877,6 @@ async function bootstrap(): Promise<void> {
   let renderedFrames = 0;
   let pausedMs = 0;
   let onShow = isBenchmarkMode;
-  let sculptedAt = -Infinity;
   let skiesSeen = 0;
   let airSeen = 0;
 
@@ -828,6 +898,8 @@ async function bootstrap(): Promise<void> {
       hud.updateHardware();
     }
 
+    if (PostFX.fillsIn(state.postfx) !== filledIn) applyPixelRatio();
+
     // Seconds that go by in the scene, while the camera, the tools and the options stay as live as ever.
     const passes = paused ? 0 : dtSec;
     if (paused) pausedMs += dtMs;
@@ -837,8 +909,10 @@ async function bootstrap(): Promise<void> {
     if (!isBenchmarkMode || state.dayCycle.heading !== null) advanceDayCycle(state, isBenchmarkMode ? 24 : state.dayCycle.heading !== null ? dtSec : passes);
     syncAtmosphereUniforms(uniforms, state, elapsedSeconds);
     renderer.toneMappingExposure = state.exposure * lensFor(uniforms.uSunDir.value.y, state.cloudCoverage, state.storm);
+    if (isBenchmarkMode) windAfter(state.windSpeed, elapsedSeconds);
+    else blowWind(state.windSpeed, passes);
     updateStorm(rainFor(state.storm), elapsedSeconds, dtSec, isBenchmarkMode);
-    skyShader.updateClouds(renderer, elapsedSeconds, weatherKey(state));
+    skyShader.updateClouds(renderer, elapsedSeconds, weatherKey(state), camera);
     const sea = seaSettings(state);
     horizonWater.update(renderer, elapsedSeconds, state.windSpeed, sea, sunLighting.sunLight);
     const thinPx = Math.tan((camera.fov * Math.PI) / 360) / Math.max(1, renderer.domElement.height);
@@ -865,14 +939,9 @@ async function bootstrap(): Promise<void> {
       interaction.rayPickDirty = true;
     }
 
-    if (camera.position.y < 2.5) {
-      camera.position.y = 2.5;
-    }
-    if (interaction.isSculpting) sculptedAt = now;
-    if (isSDF() && now - sculptedAt < 1200) {
-      // Ground raised over the camera carries it along instead of swallowing it.
-      const p = camera.position;
-      for (let k = 0; k < 8 && karstWorld.evalMacroSDF(p.x, p.y - 1.2, p.z, 0) < 0; k++) p.y += 0.5;
+    // Ground raised over the camera carries it along instead of swallowing it.
+    if (isSDF() && renderedFrames % (interaction.isSculpting ? 2 : 10) === 0 && !isBenchmarkMode && room.letOut(camera.position)) {
+      interaction.rayPickDirty = true;
     }
     sortByDistance(dtSec);
 
@@ -881,6 +950,8 @@ async function bootstrap(): Promise<void> {
       interaction.resetSculptAccumulator();
     }
 
+    streamWater.update(sunLighting.sunLight, sunLighting.hemiLight);
+    waterways.update(!interaction.isSculpting && !karstTerrain.hasPendingChunks());
     rain.update(camera, passes, horizonWater.uWindDir.value, state.windSpeed, uniforms.uSunDir.value.y, state.cloudCoverage, renderer.domElement.height);
     seaSpray.sprite.visible = state.water.spray;
     seaSpray.update(sunLighting.sunLight, sunLighting.hemiLight, sea.waveHeight, now, horizonWater.coastalWaves.coast);

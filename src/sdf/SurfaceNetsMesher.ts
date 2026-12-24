@@ -654,6 +654,9 @@ export function buildSurfaceNetsChunk(
   geometry.setAttribute('normal', new BufferAttribute(baseNormals, 3));
   geometry.setAttribute('aCavityAO', new BufferAttribute(baseCavityAO, 1));
   geometry.setAttribute('aCurvature', new BufferAttribute(baseCurvatures, 1));
+  const paint = new Uint8Array(baseVertCount * 4);
+  if (world.paint.any) for (let i = 0; i < baseVertCount; i++) world.paint.weights(scratchPos[i * 3], scratchPos[i * 3 + 2], paint, i * 4);
+  geometry.setAttribute('aPaint', new BufferAttribute(paint, 4, true));
   geometry.setIndex(new BufferAttribute(scratchIdx.slice(0, idxCount), 1));
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();

@@ -68,7 +68,14 @@ export function importIntoWorld(world: KarstSDFWorld, scene: LoadedScene): void 
     deltaSDF: scene.deltaSDF,
     modifiers: scene.header.modifiers,
     skerries: scene.header.skerries,
+    streams: scene.header.streams,
   });
+  if (scene.header.paint) {
+    world.paint.unpack(scene.header.paint);
+    world.planted();
+  }
+  // The ground is meshed with the beds of its streams.
+  world.paint.setStreams(world.streams, world.hmap);
 }
 
 interface PersistenceDeps {

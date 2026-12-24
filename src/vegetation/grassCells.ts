@@ -1,5 +1,6 @@
 import type { BufferGeometry } from 'three';
 import { random } from '../rocks/stoneMaterial.js';
+import type { Paint } from '../sculpt/paint.js';
 import type { RealLand } from '../sdf/realMap.js';
 import { fieldAt, grassHeight, HAY, HEDGE, swardAt, valueNoiseAt, wildCover } from '../terrain/landCover.js';
 
@@ -68,7 +69,7 @@ export interface Soil {
 const tint = [0, 0, 0];
 
 /** Reads the triangles of cell (ix, iz), counted from the corner of the editable square. */
-export function readSoil(ground: Ground, land: RealLand, suitability: Suitability, ix: number, iz: number): Soil {
+export function readSoil(ground: Ground, land: RealLand, paint: Paint | null, suitability: Suitability, ix: number, iz: number): Soil {
   const g = ground.geometry;
   const pos = g.getAttribute('position').array;
   const nor = g.getAttribute('normal').array;
@@ -100,7 +101,8 @@ export function readSoil(ground: Ground, land: RealLand, suitability: Suitabilit
     const area = 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
     const f = kept * FACTS;
     let cover: number;
-    if (land.pasture(x, z) > 0.5) {
+    const byHand = paint?.any ? paint.at(x, z) : 0;
+    if (byHand === 0 && land.pasture(x, z) > 0.5) {
       const field = fieldAt(x, z);
       facts[f] = field.tone;
       facts[f + 1] = field.toHedge;
@@ -108,7 +110,7 @@ export function readSoil(ground: Ground, land: RealLand, suitability: Suitabilit
       facts[f + 2] = 1;
     } else {
       // Under closed scrub there is only litter with a few blades; its openings are full of grass.
-      const wild = wildCover(x, z);
+      const wild = byHand ? paint!.cover(x, z, wildCover(x, z)) : wildCover(x, z);
       const open = Math.min(1, wild.glade * 1.7);
       facts[f] = -1;
       facts[f + 1] = 99;

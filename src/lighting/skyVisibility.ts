@@ -9,7 +9,7 @@ import {
   UnsignedByteType,
   type Vector3,
 } from 'three';
-import { clamp, float, mix, texture, texture3D, uniform, varying, vec2, vec3 } from 'three/tsl';
+import { clamp, float, max, mix, smoothstep, texture, texture3D, uniform, varying, vec2, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
@@ -86,6 +86,9 @@ export const uBounceLight = uniform(new Color(0, 0, 0));
 /** 0 → 1 fade after the first bake, so the effect eases in instead of popping. */
 const uSkyVisBlend = uniform(0.0);
 
+/** 1 inside the map, 0 out of it: there nothing is known, and the last value of its edge would go on in stripes. */
+const known = (posW: Node<'vec3'>): Node<'float'> => smoothstep(HALF - 2.0, HALF - 46.0, max(posW.x.abs(), posW.z.abs()));
+
 /** Sky visibility 0-1 at a world point, read a little out along the normal (into the open air). */
 export function skyVisibilityAt(posW: Node<'vec3'>, normalW?: Node<'vec3'>): Node<'float'> {
   const p = normalW ? posW.add(normalW.mul(1.6)) : posW;
@@ -95,7 +98,7 @@ export function skyVisibilityAt(posW: Node<'vec3'>, normalW?: Node<'vec3'>): Nod
     p.z.add(HALF).div(NZ * CELL),
   );
   const v = texture3D(skyVolume, uvw, float(0)).r;
-  return mix(float(1.0), v, uSkyVisBlend);
+  return mix(float(1.0), v, uSkyVisBlend.mul(known(p)));
 }
 
 /**
@@ -115,7 +118,7 @@ export function seaSkyVisibilityAt(posW: Node<'vec3'>): Node<'float'> {
 /** Soft sun visibility (0 = in the shadow of a cliff / inside a cave) at sea level. */
 export function seaSunVisibilityAt(posW: Node<'vec3'>): Node<'float'> {
   const uv = vec2(posW.x.add(HALF).div(HALF * 2), posW.z.add(HALF).div(HALF * 2));
-  return mix(float(1.0), clamp(texture(seaSunTex, uv).r, 0.0, 1.0), uSkyVisBlend);
+  return mix(float(1.0), clamp(texture(seaSunTex, uv).r, 0.0, 1.0), uSkyVisBlend.mul(known(posW)));
 }
 
 type Phase = 'idle' | 'sdf' | 'sky' | 'finish';

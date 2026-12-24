@@ -371,6 +371,8 @@ export function plantedGround(o: {
   xz: Node<'vec2'>;
   /** 0-1: fields (1) or wild cover (0). */
   pasture: Node<'float'>;
+  /** What was planted by hand, as `Paint.weights` gives it. */
+  paint: Node<'vec4'>;
   /** Scan of turf, for the ground at one's feet. */
   scan: Node<'vec3'>;
   cover: Texture;
@@ -386,6 +388,7 @@ export function plantedGround(o: {
       cover: o.cover,
       sunDir: o.sunDir,
       pasture: o.pasture.toVar(),
+      paint: o.paint.toVar(),
       scan: o.scan.toVar(),
       camDist: o.camDist.toVar(),
     }),
@@ -397,9 +400,20 @@ export function plantedGround(o: {
 /** What looking towards the sun adds to grass on level ground, taken off its colour. */
 const LIT = 0.86;
 
-function paintPlants(o: CanopyView & { pasture: Node<'float'>; scan: Node<'vec3'> }): Three {
-  const { xz, pasture, camDist } = o;
-  const cover = wildCoverNode(xz);
+function paintPlants(o: CanopyView & { pasture: Node<'float'>; scan: Node<'vec3'>; paint: Node<'vec4'> }): Three {
+  const { xz, pasture, paint, camDist } = o;
+  const own = wildCoverNode(xz);
+  // Twin of `Paint.cover`.
+  const heath = paint.x.mul(paint.z);
+  const [grass, fern] = [paint.x.sub(heath), paint.z.sub(heath)];
+  const left = grass.add(heath).add(fern).oneMinus().clamp(0.0, 1.0);
+  const cover = {
+    glade: own.glade.mul(left).add(grass),
+    thick: own.thick.mul(left).add(heath.mul(0.25)),
+    bracken: own.bracken.mul(left).add(fern),
+    heather: own.heather.mul(left).add(heath.mul(0.75)),
+    bloom: own.bloom.mul(left).add(heath),
+  };
   const field = fieldNode(xz, 0.9);
   const { vary, wide } = grassPatches(xz);
   // Bushes push into the openings and fields beside them.

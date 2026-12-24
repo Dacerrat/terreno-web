@@ -52,6 +52,8 @@ export interface VolumetricCloudsNodes {
   textures: NubisCloudTextures;
   /** Km per second. */
   wind: Node<'vec2'>;
+  /** Km up to what one sees of them from below. */
+  height: Node<'float'>;
   /** 0-1: from scattered clouds to a closed grey sky. */
   overcast: Node<'float'>;
   computeClouds: CloudRay;
@@ -561,7 +563,7 @@ export function createVolumetricClouds(
       If(t.greaterThan(end).or(through.lessThan(0.01)), () => {
         Break();
       });
-      const stride = t.mul(0.0075).add(0.045).toVar();
+      const stride = t.mul(0.0078).add(0.047).toVar();
       const alt = heightAt(rd.y, t);
       const h = alt.sub(base).div(depth);
       const q = rd.xz.mul(t).add(drift);
@@ -580,13 +582,20 @@ export function createVolumetricClouds(
           const shade = float(0.0).toVar();
           const leg = float(0.045).toVar();
           const gone = float(0.0).toVar();
-          Loop({ start: 0, end: 6, type: 'int' }, ({ i }) => {
+          const step = (near: boolean): void => {
             gone.addAssign(leg.mul(0.5));
             const lq = q.add(uSkySun.xz.mul(gone));
             const lh = h.add(uSkySun.y.mul(gone).div(depth));
-            shade.addAssign(density(lq, lh, cloudAt(lq), float(i).lessThan(2.0).select(fine, float(0.0))).mul(leg));
+            // A hundred metres on, it is still the same cloud.
+            shade.addAssign(density(lq, lh, near ? cloud : cloudAt(lq), near ? fine : float(0.0)).mul(leg));
             gone.addAssign(leg.mul(0.5));
             leg.mulAssign(1.75);
+          };
+          step(true);
+          step(true);
+          Loop({ start: 0, end: 4, type: 'int' }, () => {
+            // Out of the top, or so deep that nothing gets through any more.
+            If(shade.lessThan(0.9).and(h.add(uSkySun.y.mul(gone).div(depth)).lessThan(1.0)), () => step(false));
           });
           const tau = shade.mul(THICKNESS);
 
@@ -696,5 +705,7 @@ export function createVolumetricClouds(
     uSkySun.value.copy(uSunDir.value);
   };
 
-  return { textures, wind, overcast, beginSky, computeClouds, computeFastCloudReflection, computeCloudShadow, updateShade };
+  const height = base.add(depth.mul(mix(float(0.28), float(0.1), overcast)));
+
+  return { textures, wind, height, overcast, beginSky, computeClouds, computeFastCloudReflection, computeCloudShadow, updateShade };
 }

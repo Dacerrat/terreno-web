@@ -5,6 +5,8 @@ import {
   NoToneMapping,
   type Scene,
   SRGBColorSpace,
+  type PerspectiveCamera,
+  Vector2,
   Vector3,
 } from 'three';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
@@ -31,6 +33,7 @@ import {
   pass,
   pow,
   renderOutput,
+  rtt,
   sample,
   screenSize,
   screenUV,
@@ -51,6 +54,7 @@ import { uRain } from '../atmosphere/storm.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import type { Rain } from '../scene/Rain.js';
 import { rainVeil } from './rainVeil.js';
+import { Temporal } from './Temporal.js';
 
 export interface PostFXSettings {
   enabled: boolean;
@@ -58,7 +62,8 @@ export interface PostFXSettings {
   aoIntensity: number;
   bloom: boolean;
   bloomStrength: number;
-  smaa: boolean;
+  /** How jagged edges are smoothed: out of several pictures in a row, within each one, or not at all. */
+  antialias: 'temporal' | 'smaa' | 'none';
   saturation: number;
   warmth: number;
   // Photographic Camera & Lens Optical FX (individually toggleable in GUI -> "Cámara & Óptica")
@@ -86,7 +91,7 @@ export const DEFAULT_POSTFX: PostFXSettings = {
   aoIntensity: 1.0,
   bloom: true,
   bloomStrength: 0.12,
-  smaa: true,
+  antialias: 'temporal',
   saturation: 0.92,
   warmth: 0.35,
   // Subtle, physically calibrated photographic defaults (1:1 pixel-sharp by default; lens warp opt-in!)
@@ -109,6 +114,7 @@ export const DEFAULT_POSTFX: PostFXSettings = {
 };
 
 const _camFwd = new Vector3();
+const _size = new Vector2();
 
 /**
  * Screen-space post-processing & physical camera optics:
@@ -116,7 +122,7 @@ const _camFwd = new Vector3();
  * 2) Asymmetric eye auto-exposure (adapts smoothly when entering dark sea caves vs bright coastline)
  * 3) Physical Bloom + Halation (per-mip spectral tint) + Sun-facing Veiling Glare (HDR linear)
  * 4) Physical cos^4(theta) lens vignetting (HDR linear, pre-tonemapping) + split-tone grade
- * 5) Tone Mapping + AgX Punchy micro-contrast curve -> SMAA -> FidelityFX RCAS sharpen
+ * 5) Tone Mapping + AgX Punchy micro-contrast curve -> FidelityFX RCAS sharpen
  * 6) Fused Brown-Conrady barrel distortion + edge-only r^2 lateral chromatic aberration
  * 7) sRGB output + luminance-weighted Photon Shot/Read sensor grain (24 Hz) & anti-banding dither
  */
@@ -124,6 +130,10 @@ export class PostFX {
   private pipeline: RenderPipeline | null = null;
   private scenePass: ReturnType<typeof pass> | null = null;
   private builtKey = '';
+  private temporal: Temporal | null = null;
+  /** Pixels drawn for each one on screen, side by side. Only with the temporal antialiasing, which fills in the rest. */
+  private share = 1;
+  private applyShare: () => void = () => {};
 
   private readonly uAoIntensity = uniform(DEFAULT_POSTFX.aoIntensity);
   private readonly uBloomStrength = uniform(DEFAULT_POSTFX.bloomStrength);
@@ -219,13 +229,13 @@ export class PostFX {
     const depth = scenePass.getTextureNode('depth');
 
     let rgb = color.rgb;
+    let aoPass: ReturnType<typeof ao> | null = null;
 
     // 1. GTAO contact shadows (masked above sea level)
     if (s.ao) {
       const normalTex = scenePass.getTextureNode('normal');
       const sceneNormal = sample((uv) => unpackRGBToNormal(normalTex.sample(uv)));
-      const aoPass = ao(depth, sceneNormal, this.camera);
-      aoPass.resolutionScale = 0.5;
+      aoPass = ao(depth, sceneNormal, this.camera);
       aoPass.radius.value = 4.2;
       aoPass.thickness.value = 3.2;
       aoPass.distanceFallOff.value = 0.85;
@@ -240,10 +250,12 @@ export class PostFX {
       const viewPos = getViewPosition(screenUV, depth.r, this.uProjInv);
       const worldY = this.uCamWorld.mul(vec4(viewPos, 1.0)).y;
       const aboveSea = smoothstep(-1.4, -0.1, worldY);
+      // Kilometres away the depth is too coarse to tell what shades what: it would draw stripes over the hills.
+      const within = smoothstep(1000.0, 450.0, viewPos.z.negate());
       const aoMix = mix(
         float(1.0),
         aoTerm,
-        this.uAoIntensity.mul(isGeometry.select(float(1.0), float(0.0))).mul(aboveSea),
+        this.uAoIntensity.mul(isGeometry.select(float(1.0), float(0.0))).mul(aboveSea).mul(within),
       );
       rgb = rgb.mul(aoMix);
     }
@@ -260,8 +272,27 @@ export class PostFX {
       return out;
     })() as unknown as Node<'vec3'>;
     const away = deep.mul(length(view)).div(max(view.z.negate(), 0.0001));
+
+    // Smooth edges, before anything that belongs to the lens. Rain falls too fast for it: it comes after.
+    this.temporal?.dispose();
+    this.temporal = null;
+    let small: ReturnType<typeof rtt> | null = null;
+    if (s.antialias === 'temporal') {
+      small = rtt(vec4(rgb, 1.0), null, null, { resolutionScale: this.share });
+      this.temporal = new Temporal(small as never, depth as never);
+      rgb = this.temporal.getTextureNode().rgb;
+    }
+    const drops = pass(this.rain.scene, this.camera, { samples: 0 });
     rgb = rainVeil(rgb, view, away, this.uCamWorld as unknown as Node<'mat4'>);
-    rgb = this.behindDrops(rgb, scenePass.renderTarget.depthTexture as DepthTexture);
+    rgb = this.behindDrops(rgb, drops, scenePass.renderTarget.depthTexture as DepthTexture);
+    this.applyShare = () => {
+      const share = this.temporal ? this.share : 1;
+      scenePass.setResolutionScale(share);
+      drops.setResolutionScale(share);
+      small?.setResolutionScale(share);
+      if (aoPass) aoPass.resolutionScale = 0.5 * share;
+    };
+    this.applyShare();
 
     // 2. Eye Auto-Exposure (HDR linear)
     if (s.autoExposure) {
@@ -331,7 +362,7 @@ export class PostFX {
     }
 
     // 7. SMAA Anti-Aliasing
-    let postAA: Node<'vec4'> | WebGPUNode = s.smaa ? smaa(toneMapped) : toneMapped;
+    let postAA: Node<'vec4'> | WebGPUNode = s.antialias === 'smaa' ? smaa(toneMapped) : toneMapped;
 
     // 8. FidelityFX RCAS subtle micro-contrast sharpen (restores rock/sand grain softened by SMAA)
     if (s.sharpen) {
@@ -407,8 +438,7 @@ export class PostFX {
   }
 
   /** The drops close by go over the air, not behind it: they have a picture of their own (`Rain`). */
-  private behindDrops(colour: Node<'vec3'>, depth: DepthTexture): Node<'vec3'> {
-    const drops = pass(this.rain.scene, this.camera, { samples: 0 });
+  private behindDrops(colour: Node<'vec3'>, drops: ReturnType<typeof pass>, depth: DepthTexture): Node<'vec3'> {
     this.rain.hideBehind(depth);
     const draw = drops.updateBefore.bind(drops);
     drops.updateBefore = (frame) => {
@@ -436,7 +466,7 @@ export class PostFX {
     const key = [
       s.ao,
       s.bloom,
-      s.smaa,
+      s.antialias,
       s.agxPunchy,
       s.autoExposure,
       s.halation,
@@ -514,6 +544,30 @@ export class PostFX {
       this.updateEyeAdaptation(s, sunDir, dtSec, karstWorld);
     }
 
-    pipeline.render();
+    if (this.temporal && this.scenePass) {
+      this.renderer.getDrawingBufferSize(_size);
+      const camera = this.camera as PerspectiveCamera;
+      this.temporal.begin(camera, Math.floor(_size.x * this.share), Math.floor(_size.y * this.share));
+      pipeline.render();
+      this.temporal.end(camera);
+    } else {
+      pipeline.render();
+    }
+  }
+
+  /** Whether the scene can be drawn with fewer pixels than there are on screen, and look the same. */
+  public static fillsIn(s: PostFXSettings): boolean {
+    return s.enabled && s.antialias === 'temporal';
+  }
+
+  public setShare(share: number): void {
+    if (share === this.share) return;
+    this.share = share;
+    this.applyShare();
+  }
+
+  /** The view has jumped: what was seen before is of no use. */
+  public forget(): void {
+    this.temporal?.forget();
   }
 }

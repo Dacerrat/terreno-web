@@ -1,13 +1,16 @@
 import { Euler, MOUSE, PerspectiveCamera, TOUCH, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { formatHour } from '../atmosphere/solarPosition.js';
-import type { AtmosphereState, BrushTool, FormationKind, WeatherName } from './state.js';
-import { applyGale, applyStorm, applyTimeOfDay, applyWeather, WEATHER_NAMES } from './state.js';
+import type { AtmosphereState, BrushTool, FormationKind } from './state.js';
 import { getQuality, isHandheld, type Quality, setQuality } from './device.js';
 import { getControlsHint, getLang, getTouchHint, L, onLangChange, setLang, type Lang } from './i18n.js';
-import { isRealMap, type MapId, REAL_MAPS, type RealMapId } from './maps.js';
+import { type CameraView, type LandId, LANDS, type MapId, nameOf, placesOf } from './maps.js';
 import { type Brush, TouchControls } from './touchControls.js';
 import type { SoundSettings } from '../audio/soundSettings.js';
+import type { History } from '../sculpt/History.js';
+import { makeRange, type RangeItem } from './rangeControl.js';
+import { SkyPanel } from './SkyPanel.js';
+import type { CameraRoom } from './CameraRoom.js';
+import { ToolStrip, type ToolStripDeps } from './ToolStrip.js';
 
 /** Minimal adapter compatible with ScenePersistence.ts (`gui.addFolder().add().name()`). */
 export interface GuiFolderAdapter {
@@ -31,14 +34,13 @@ export interface SceneControls {
   dispose: () => void;
 }
 
-export type WorldViewId = 'diablo' | 'silencio' | 'gulpiyuri' | 'bufones' | 'pradera';
-
 export interface TerrainActions {
   onTerrainModeChange: () => void;
   onSDFRebuild: () => void;
-  onPresetCala: () => void;
+  onOpenMap: (id: MapId) => void;
   onPresetFlat: () => void;
-  onPresetReal: (id: RealMapId) => void;
+  /** Something was sculpted once on the first island. */
+  hasFirstIsland: () => boolean;
   /** The open map without anything sculpted on it. */
   onResetMap: () => void;
   /** Every option as it comes; the ground stays. */
@@ -51,37 +53,29 @@ export interface TerrainActions {
   onBrushSettingsChange: () => void;
   onRocksSettingsChange: () => void;
   onVegetationRebuild: () => void;
+  history: History;
+  onUndo: () => void;
+  onRedo: () => void;
+  landform: ToolStripDeps['landform'];
+  /** The tool in hand places something with a click, instead of working for as long as it is held. */
+  placesThings: () => boolean;
   onLiveArchChange: () => void;
-  onUndoArch: () => void;
   onClearArches: () => void;
   onLiveSpireChange: () => void;
-  onUndoSpire: () => void;
   onClearOverhangs: () => void;
-  onJumpView: (view: WorldViewId) => void;
+  onJumpView: (view: CameraView) => void;
   onPerformanceChange: () => void;
-  /** Distance from a point to the ground, below zero inside it. */
-  distanceToGround: (x: number, y: number, z: number) => number;
-  /** Saves the scene and loads the page again. */
+  /** Keeps the camera out of the ground. */
+  room: CameraRoom;
   /** The scene stands still, or goes on; the camera and the tools always work. */
   onPauseChange: (paused: boolean) => void;
+  /** Nothing but the picture on screen, and no tool in hand. */
+  onCinemaChange: (on: boolean) => void;
+  /** Saves the scene and loads the page again. */
   onReload: () => void;
 }
 
-type TabId = 'terrain' | 'formations' | 'map' | 'atmo' | 'water' | 'sound' | 'optics' | 'system';
-
-interface RangeItem {
-  kind: 'range';
-  label: string;
-  get: () => number;
-  set: (v: number) => void;
-  min: number;
-  max: number;
-  step: number;
-  unit?: string;
-  decimals?: number;
-  format?: (v: number) => string;
-  onCommit?: () => void;
-}
+type TabId = 'terrain' | 'map' | 'atmo' | 'water' | 'sound' | 'optics' | 'system';
 
 type MenuItem =
   | { kind: 'section'; title: string }
@@ -122,23 +116,15 @@ type MenuItem =
       run: () => void;
     };
 
-const TOOL_ORDER: BrushTool[] = [
-  'strata',
-  'carve',
-  'smooth',
-  'flatten',
-  'overhang',
-  'formation',
-];
+const TOOL_ORDER: BrushTool[] = ['strata', 'carve', 'smooth', 'flatten', 'overhang', 'formation', 'shape', 'landform', 'water', 'plants'];
 
-const TAB_ORDER: TabId[] = ['terrain', 'formations', 'map', 'atmo', 'water', 'sound', 'optics', 'system'];
+const TAB_ORDER: TabId[] = ['terrain', 'map', 'atmo', 'water', 'sound', 'optics', 'system'];
 
 function getTabTitle(tab: TabId): string {
   switch (tab) {
-    case 'terrain': return L('Terrain & Brush', 'Terreno y Pincel');
-    case 'formations': return L('Formations & Caves', 'Formaciones y Cuevas');
+    case 'terrain': return L('Terrain & Plants', 'Terreno y Plantas');
     case 'map': return L('Map', 'Mapa');
-    case 'atmo': return L('Weather & Time of Day', 'Tiempo y Hora');
+    case 'atmo': return L('Sky & Light', 'Cielo y Luz');
     case 'water': return L('Sea Options', 'Opciones de Mar');
     case 'sound': return L('Sound', 'Sonido');
     case 'optics': return L('Camera & Optics', 'Cámara y Óptica');
@@ -148,37 +134,15 @@ function getTabTitle(tab: TabId): string {
 
 function getTabShortLabel(tab: TabId): string {
   switch (tab) {
-    case 'terrain': return L('BRSH', 'PINC');
-    case 'formations': return 'FORM';
+    case 'terrain': return L('LAND', 'SUELO');
     case 'map': return L('MAP', 'MAPA');
-    case 'atmo': return L('SKY', 'TIEMPO');
+    case 'atmo': return L('SKY', 'CIELO');
     case 'water': return L('SEA', 'MAR');
     case 'sound': return L('SOUND', 'SONIDO');
     case 'optics': return L('OPT', 'ÓPT');
     case 'system': return 'SYS';
   }
 }
-
-function getWeatherLabel(w: WeatherName): string {
-  switch (w) {
-    case 'clear': return L('Clear', 'Despejado');
-    case 'fair': return L('Fair', 'Nubes y claros');
-    case 'overcast': return L('Overcast', 'Nublado');
-    case 'fog': return L('Fog', 'Niebla');
-    case 'gale': return L('Gale', 'Temporal');
-    case 'storm': return L('Thunderstorm', 'Tormenta');
-  }
-}
-
-/** Solar hours worth jumping to (sunrise is at 4:48, sunset at 19:12). */
-const getMoments = (): Array<{ label: string; value: number }> => [
-  { label: L('Dawn', 'Amanecer'), value: 5.25 },
-  { label: L('Morning', 'Mañana'), value: 8.5 },
-  { label: L('Noon', 'Mediodía'), value: 12.5 },
-  { label: L('Afternoon', 'Tarde'), value: 16.5 },
-  { label: L('Sunset', 'Atardecer'), value: 18.5 },
-  { label: L('Dusk', 'Anochecer'), value: 19.25 },
-];
 
 export function createSceneControls(
   camera: PerspectiveCamera,
@@ -223,11 +187,34 @@ export function createSceneControls(
     if (orbit.enabled) {
       orbit.update();
     }
+    lastAt.copy(camera.position);
   };
 
   const syncOrbitTargetAhead = (): void => {
     camera.getWorldDirection(flyFwd);
     orbit.target.copy(camera.position).addScaledVector(flyFwd, 80.0);
+  };
+
+  /** Goes along the ground instead of through it. */
+  const flyBy = (step: Vector3): void => {
+    terrainActions.room.move(camera.position, step);
+    syncOrbitTargetAhead();
+  };
+
+  /** Nothing but the picture on screen: the camera glides, as if it had weight. */
+  let cinema = false;
+  const glide = new Vector3();
+  const owed = { right: 0, down: 0 };
+  /** Where the camera was after the last frame: an orbit goes round what it would run into. */
+  const lastAt = new Vector3();
+
+  const steer = (right: number, down: number): void => {
+    if (!cinema) {
+      turn(right, down);
+      return;
+    }
+    owed.right += right;
+    owed.down += down;
   };
 
   const turn = (right: number, down: number): void => {
@@ -257,7 +244,7 @@ export function createSceneControls(
     if (Math.abs(dx) + Math.abs(dy) > 0) {
       rightDragMoved = true;
     }
-    turn(dx * 0.0034, dy * 0.0034);
+    steer(dx * 0.0034, dy * 0.0034);
   };
 
   const onWindowPointerUp = (e: PointerEvent): void => {
@@ -270,10 +257,7 @@ export function createSceneControls(
     if (state.cameraMode !== 'wasd') return;
     e.preventDefault();
     camera.getWorldDirection(flyFwd);
-    const step = -Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY) * 0.14, 24.0);
-    camera.position.addScaledVector(flyFwd, step);
-    if (camera.position.y < 2.5) camera.position.y = 2.5;
-    syncOrbitTargetAhead();
+    flyBy(flyMove.copy(flyFwd).multiplyScalar(-Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY) * 0.14, 24.0)));
   };
 
   const onWindowBlur = (): void => {
@@ -288,45 +272,18 @@ export function createSceneControls(
   window.addEventListener('blur', onWindowBlur);
 
   // ---- Fingers ----
-  /** Room kept between the camera and the ground, metres. */
-  const ROOM = 1.6;
-  const away = new Vector3();
-  /** Goes along the ground instead of through it: the stick is steered by eye, and it is easy to go too low. */
-  const flyBy = (step: Vector3): void => {
-    const p = camera.position;
-    const gap = terrainActions.distanceToGround;
-    const was = gap(p.x, p.y, p.z);
-    p.add(step);
-    if (p.y < 2.5) p.y = 2.5;
-    const now = gap(p.x, p.y, p.z);
-    // One who is already inside the rock is let out, not held in.
-    if (now < ROOM && was > -0.5) {
-      const e = 0.6;
-      away.set(
-        gap(p.x + e, p.y, p.z) - gap(p.x - e, p.y, p.z),
-        gap(p.x, p.y + e, p.z) - gap(p.x, p.y - e, p.z),
-        gap(p.x, p.y, p.z + e) - gap(p.x, p.y, p.z - e),
-      );
-      if (away.lengthSq() > 1e-6) p.addScaledVector(away.normalize(), ROOM - now);
-      if (gap(p.x, p.y, p.z) < 0) p.sub(step).addScaledVector(away, ROOM - now);
-    }
-    syncOrbitTargetAhead();
-  };
-
   /** Fingers look around until a tool is taken. */
   let lookingAround = true;
   let turned = false;
-  /** Second thing that the tool in hand does. */
-  let other = false;
   const touch = new TouchControls({
     scene: domElement,
     flying: () => state.cameraMode === 'wasd',
-    holding: () => (lookingAround ? 'nothing' : ['formation', 'arch', 'spire'].includes(state.terrain.tool) ? 'stamp' : 'brush'),
-    other: () => other,
+    holding: () => (lookingAround || cinema ? 'nothing' : terrainActions.placesThings() ? 'stamp' : 'brush'),
+    other: () => false,
     turn: (dx, dy) => {
       // The same swipe turns as much on any screen.
       const k = 2.3 / Math.max(420, Math.min(window.innerWidth, 900));
-      turn(dx * k, dy * k);
+      steer(dx * k, dy * k);
       turned = true;
     },
     advance: (px) => {
@@ -337,8 +294,9 @@ export function createSceneControls(
   });
   const syncTouchMode = (): void => {
     const on = document.body.classList.contains('touch');
-    touch.padVisible = on && state.cameraMode === 'wasd';
-    orbit.touches = { ONE: lookingAround ? TOUCH.ROTATE : null, TWO: lookingAround ? TOUCH.DOLLY_PAN : TOUCH.DOLLY_ROTATE };
+    const free = lookingAround || cinema;
+    touch.padVisible = on && state.cameraMode === 'wasd' && !cinema;
+    orbit.touches = { ONE: free ? TOUCH.ROTATE : null, TWO: free ? TOUCH.DOLLY_PAN : TOUCH.DOLLY_ROTATE };
   };
   // Laptops with a touch screen change from one way to the other.
   window.addEventListener(
@@ -359,16 +317,30 @@ export function createSceneControls(
     sinceSync += dtSec;
     if (sinceSync > 0.2) {
       sinceSync = 0;
+      sky.sync();
       if (activeTab === 'atmo' && !menuEl?.classList.contains('hidden')) syncRows();
     }
     if (state.cameraMode === 'orbit') {
       orbit.enabled = true;
       orbit.update();
+      flyMove.subVectors(camera.position, lastAt);
+      if (flyMove.lengthSq() > 1e-8) {
+        camera.position.copy(lastAt);
+        terrainActions.room.move(camera.position, flyMove);
+        camera.lookAt(orbit.target);
+        lastAt.copy(camera.position);
+      }
       return false;
     }
     orbit.enabled = false;
-    const looked = turned;
+    const looked = turned || Math.abs(owed.right) + Math.abs(owed.down) > 1e-5;
     turned = false;
+    if (Math.abs(owed.right) + Math.abs(owed.down) > 1e-5) {
+      const share = 1 - Math.exp(-dtSec / 0.2);
+      turn(owed.right * share, owed.down * share);
+      owed.right -= owed.right * share;
+      owed.down -= owed.down * share;
+    }
     if (touch.moving) {
       camera.getWorldDirection(flyFwd);
       flyRight.crossVectors(flyFwd, camera.up).normalize();
@@ -380,7 +352,7 @@ export function createSceneControls(
       flyBy(flyMove);
       return true;
     }
-    if (pressedKeys.size === 0) {
+    if (pressedKeys.size === 0 && glide.lengthSq() < 0.01) {
       return looked || (rightDragMoved && isRightLooking);
     }
 
@@ -395,15 +367,13 @@ export function createSceneControls(
     if (pressedKeys.has('KeyE') || pressedKeys.has('Space')) flyMove.y += 1.0;
     if (pressedKeys.has('KeyQ') || pressedKeys.has('KeyC')) flyMove.y -= 1.0;
 
-    if (flyMove.lengthSq() > 1e-6) {
-      flyMove.normalize();
-      const boost = pressedKeys.has('ShiftLeft') || pressedKeys.has('ShiftRight') ? 2.1 : 1.0;
-      camera.position.addScaledVector(flyMove, state.moveSpeed * boost * dtSec);
-      if (camera.position.y < 2.5) camera.position.y = 2.5;
-      syncOrbitTargetAhead();
-      return true;
-    }
-    return false;
+    if (flyMove.lengthSq() > 1e-6) flyMove.normalize();
+    const boost = pressedKeys.has('ShiftLeft') || pressedKeys.has('ShiftRight') ? 2.1 : 1.0;
+    flyMove.multiplyScalar(state.moveSpeed * boost * (cinema ? 0.4 : 1));
+    if (cinema) flyMove.copy(glide.lerp(flyMove, 1 - Math.exp(-dtSec / 0.6)));
+    if (flyMove.lengthSq() < 1e-4) return looked;
+    flyBy(flyMove.multiplyScalar(dtSec));
+    return true;
   };
 
   syncFromCamera();
@@ -419,10 +389,6 @@ export function createSceneControls(
     terrainActions.onBrushSettingsChange();
     syncToolHotbar();
   });
-  const formationSubbar = document.getElementById('formation-subbar');
-  const formationButtons = Array.from(
-    document.querySelectorAll<HTMLButtonElement>('#formation-subbar .sub-btn'),
-  );
   const topRightControls = document.getElementById('top-right-controls');
   const langButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>('#lang-switch .lang-btn'),
@@ -483,16 +449,17 @@ export function createSceneControls(
     if (footLeft) footLeft.textContent = L('[ [ ] ] Radius · Shift: Invert', '[ [ ] ] Radio · Shift: Invertir');
     if (footRight) footRight.textContent = L('WASD: Fly', 'WASD: Volar');
 
-    const subbarLabel = document.getElementById('subbar-label');
-    if (subbarLabel) subbarLabel.textContent = L('Type:', 'Tipo:');
-
     const toolLabels: Partial<Record<BrushTool, [string, string]>> = {
       strata: [L('Raise', 'Alzar'), L('Add mass · Raise cliffs (Shift: Dig)', 'Dar masa · Levantar acantilados (Shift: Excavar)')],
       carve: [L('Dig', 'Excavar'), L('Remove mass · Carve coves & beaches (Shift: Raise)', 'Quitar masa · Tajar calas y playas (Shift: Alzar)')],
       smooth: [L('Smooth', 'Suavizar'), L('Fast multi-radius smoothing', 'Suavizado rápido multi-radio')],
       flatten: [L('Flatten', 'Aplanar'), L('Flatten plateaus or beaches (Shift: Beach level)', 'Aplanar mesetas o playas (Shift: Nivel playa)')],
       overhang: [L('Caves / 3D', 'Cuevas / 3D'), L('Sculpt 3D overhangs (Shift: Carve cave)', 'Esculpir voladizos 3D (Shift: Excavar cueva)')],
-      formation: [L('Formations ▸', 'Formaciones ▸'), L('Place geological formations', 'Colocar formaciones geológicas')],
+      formation: [L('Rocks ▸', 'Rocas ▸'), L('Arches, stacks, sea caves… (6)', 'Arcos, farallones, grutas… (6)')],
+      shape: [L('Shape ▸', 'Modelar ▸'), L('Erosion, terraces, crags and drag (7)', 'Erosión, bancales, riscos y arrastrar (7)')],
+      landform: [L('Landforms ▸', 'Relieves ▸'), L('Draw ranges, headlands, coves, islands and valleys (8)', 'Dibuja cordilleras, cabos, calas, islas y valles (8)')],
+      water: [L('Stream', 'Arroyo'), L('A spring whose water finds its way to the sea (9)', 'Un manantial cuya agua busca su camino al mar (9)')],
+      plants: [L('Plants ▸', 'Plantas ▸'), L('Paint flowers, meadows, heather and ferns (0)', 'Pinta flores, prados, brezo y helechos (0)')],
     };
     for (const btn of toolButtons) {
       const tool = btn.dataset.tool as BrushTool | undefined;
@@ -510,20 +477,6 @@ export function createSceneControls(
       const face = lookButton.querySelector('.tool-name');
       if (face) face.textContent = name;
       lookButton.setAttribute('aria-label', name);
-    }
-
-    const formationLabels: Record<FormationKind, string> = {
-      arch: onTouch() ? L('Arch', 'Arco') : L('Arch (2 clicks)', 'Arco (2 clics)'),
-      spire: L('Sea Stack', 'Farallón'),
-      blowhole: onTouch() ? L('Blowhole', 'Bufón') : L('Blowhole', 'Bufón / Sima'),
-      islet: L('Islet', 'Islote'),
-      grotto: L('Sea Cave', 'Gruta'),
-    };
-    for (const btn of formationButtons) {
-      const kind = btn.dataset.formation as FormationKind | undefined;
-      if (kind && formationLabels[kind]) {
-        btn.textContent = formationLabels[kind];
-      }
     }
 
     const hint = document.getElementById('controls-hint');
@@ -578,165 +531,116 @@ export function createSceneControls(
     setPaused(!paused);
   });
 
-  /** Arrows, bar and value of something that goes from least to most. */
-  const makeRange = (item: RangeItem): { el: HTMLElement; draw: () => void } => {
-    const wrap = document.createElement('div');
-    wrap.className = 'seg-wrap';
-
-    const btnPrev = document.createElement('button');
-    btnPrev.type = 'button';
-    btnPrev.className = 'seg-arrow';
-    btnPrev.textContent = '◀';
-
-    const bar = document.createElement('div');
-    bar.className = 'seg-bar';
-
-    const btnNext = document.createElement('button');
-    btnNext.type = 'button';
-    btnNext.className = 'seg-arrow';
-    btnNext.textContent = '▶';
-
-    const valSpan = document.createElement('span');
-    valSpan.className = 'seg-val';
-
-    const cells: HTMLSpanElement[] = [];
-    for (let i = 0; i < 8; i++) {
-      const c = document.createElement('span');
-      c.className = 'seg-cell';
-      bar.appendChild(c);
-      cells.push(c);
-    }
-
-    const draw = () => {
-      const cur = item.get();
-      const pct = Math.max(0, Math.min(1, (cur - item.min) / Math.max(item.max - item.min, 1e-6)));
-      const lit = Math.round(pct * 8);
-      for (let i = 0; i < 8; i++) cells[i].classList.toggle('on', i < lit);
-      const dec = item.decimals ?? 0;
-      valSpan.textContent = item.format?.(cur) ?? (dec > 0 ? cur.toFixed(dec) : String(Math.round(cur))) + (item.unit ?? '');
-    };
-    draw();
-
-    const snapVal = (raw: number): number => {
-      const clamped = Math.max(item.min, Math.min(item.max, raw));
-      return Math.round(clamped / item.step) * item.step;
-    };
-
-    btnPrev.addEventListener('click', (e) => {
-      e.stopPropagation();
-      item.set(snapVal(item.get() - item.step));
-      item.onCommit?.();
-      draw();
-      btnPrev.blur();
-    });
-    btnNext.addEventListener('click', (e) => {
-      e.stopPropagation();
-      item.set(snapVal(item.get() + item.step));
-      item.onCommit?.();
-      draw();
-      btnNext.blur();
-    });
-
-    const setFromPointer = (ev: PointerEvent) => {
-      const rect = bar.getBoundingClientRect();
-      const p = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-      item.set(snapVal(item.min + p * (item.max - item.min)));
-      draw();
-    };
-    bar.addEventListener('pointerdown', (ev) => {
-      ev.stopPropagation();
-      // A finger may be about to scroll the list: it counts once it goes sideways, or when it is lifted.
-      let sure = ev.pointerType !== 'touch';
-      const startX = ev.clientX;
-      if (sure) setFromPointer(ev);
-      const onMove = (m: PointerEvent) => {
-        if (m.pointerId !== ev.pointerId) return;
-        sure ||= Math.abs(m.clientX - startX) > 5;
-        if (sure) setFromPointer(m);
-      };
-      const done = (m: PointerEvent) => {
-        if (m.pointerId !== ev.pointerId) return;
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', done);
-        window.removeEventListener('pointercancel', done);
-        if (m.type === 'pointerup' && !sure) setFromPointer(m);
-        if (m.type === 'pointerup' || sure) item.onCommit?.();
-      };
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', done);
-      window.addEventListener('pointercancel', done);
-    });
-
-    wrap.appendChild(btnPrev);
-    wrap.appendChild(bar);
-    wrap.appendChild(btnNext);
-    wrap.appendChild(valSpan);
-    return { el: wrap, draw };
-  };
-
   const onTouch = (): boolean => document.body.classList.contains('touch');
 
-  // The size of the brush and what else it does, within reach of the thumb.
-  const brushBar = document.createElement('div');
-  brushBar.id = 'brush-bar';
-  brushBar.className = 'worn-chassis hidden';
-  const brushName = document.createElement('span');
-  brushName.className = 'subbar-label';
-  const brushRadius = makeRange({
-    kind: 'range',
-    label: '',
-    min: 6,
-    max: 140,
-    step: 2,
-    unit: ' m',
-    get: () => state.terrain.radius,
-    set: (v) => {
-      state.terrain.radius = v;
+  const sky = new SkyPanel(state);
+  document.getElementById('hud')?.after(sky.el);
+  const skyButton = document.getElementById('sky-btn') as HTMLButtonElement | null;
+  const syncSkyButton = (): void => {
+    if (!skyButton) return;
+    skyButton.classList.toggle('active', sky.open);
+    skyButton.setAttribute('aria-expanded', String(sky.open));
+    skyButton.title = L('Weather, hour and sea', 'Tiempo, hora y oleaje');
+  };
+  const showSky = (on: boolean): void => {
+    sky.open = on;
+    sky.sync();
+    syncSkyButton();
+  };
+  skyButton?.addEventListener('click', () => {
+    skyButton.blur();
+    // On a phone there is room for one of the two.
+    if (onTouch() && !sky.open) showMenu(false);
+    showSky(!sky.open);
+  });
+
+  const cineButton = document.getElementById('cine-btn') as HTMLButtonElement | null;
+  const cineNote = document.createElement('div');
+  cineNote.id = 'cine-note';
+  document.body.appendChild(cineNote);
+  let noteTimer = 0;
+  const syncCineButton = (): void => {
+    if (cineButton) cineButton.title = L('Cinema mode: only the picture (H)', 'Modo cine: solo la imagen (H)');
+  };
+  const sayWayOut = (): void => {
+    cineNote.textContent = onTouch() ? L('Tap to bring the controls back', 'Toca para volver a los controles') : L('H or Esc brings the controls back', 'H o Esc para volver a los controles');
+    cineNote.classList.add('visible');
+    window.clearTimeout(noteTimer);
+    noteTimer = window.setTimeout(() => cineNote.classList.remove('visible'), 2600);
+  };
+  const setCinema = (on: boolean): void => {
+    if (cinema === on) return;
+    cinema = on;
+    glide.set(0, 0, 0);
+    owed.right = owed.down = 0;
+    document.body.classList.toggle('cinema', on);
+    terrainActions.onCinemaChange(on);
+    if (on) sayWayOut();
+    else cineNote.classList.remove('visible');
+    syncToolHotbar();
+  };
+  cineButton?.addEventListener('click', () => {
+    cineButton.blur();
+    setCinema(true);
+  });
+  // A click has nothing to work on now: it tells how to go back. A finger that taps does go back.
+  let tap = { x: 0, y: 0, at: 0, fingers: 0 };
+  domElement.addEventListener('pointerdown', (e) => {
+    if (!cinema) return;
+    if (e.pointerType !== 'touch') {
+      if (e.button === 0) sayWayOut();
+      return;
+    }
+    tap = { x: e.clientX, y: e.clientY, at: performance.now(), fingers: e.isPrimary ? 1 : tap.fingers + 1 };
+  });
+  domElement.addEventListener('pointerup', (e) => {
+    if (cinema && e.pointerType === 'touch' && tap.fingers === 1 && performance.now() - tap.at < 260 && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 10) setCinema(false);
+  });
+
+  const strip = new ToolStrip({
+    state,
+    onBrushChange: () => {
       terrainActions.onBrushSettingsChange();
+      syncToolHotbar();
       if (activeTab === 'terrain') syncRows();
     },
+    onLiveArch: terrainActions.onLiveArchChange,
+    onLiveSpire: terrainActions.onLiveSpireChange,
+    landform: terrainActions.landform,
   });
-  const brushOther = document.createElement('button');
-  brushOther.type = 'button';
-  brushOther.className = 'cam-btn';
-  brushOther.addEventListener('click', () => {
-    brushOther.blur();
-    if (state.terrain.tool === 'overhang') state.terrain.overhangMode = state.terrain.overhangMode === 'carve' ? 'push' : 'carve';
-    else other = !other;
-    syncToolHotbar();
-    syncRows();
-  });
-  brushBar.append(brushName, brushRadius.el, brushOther);
-  document.getElementById('tool-hotbar')?.before(brushBar);
+  document.getElementById('tool-hotbar')?.before(strip.el);
 
+  const undoButton = document.getElementById('undo-btn') as HTMLButtonElement | null;
+  const redoButton = document.getElementById('redo-btn') as HTMLButtonElement | null;
+  const syncHistory = (): void => {
+    const { canUndo, canRedo } = terrainActions.history;
+    if (undoButton) undoButton.disabled = !canUndo;
+    if (redoButton) redoButton.disabled = !canRedo;
+    strip.sync();
+  };
+  undoButton?.addEventListener('click', () => {
+    undoButton.blur();
+    terrainActions.onUndo();
+  });
+  redoButton?.addEventListener('click', () => {
+    redoButton.blur();
+    terrainActions.onRedo();
+  });
+  terrainActions.history.onChange = syncHistory;
+
+  let shownTool = '';
   const syncToolHotbar = (): void => {
-    const fingers = onTouch();
-    const resting = fingers && lookingAround;
-    const { tool } = state.terrain;
+    const resting = onTouch() && lookingAround;
+    const { tool, formationKind, landform, shapingBrush } = state.terrain;
     lookButton?.classList.toggle('active', resting);
-    for (const btn of toolButtons) {
-      btn.classList.toggle('active', !resting && btn.dataset.tool === tool);
-    }
-    if (formationSubbar) {
-      formationSubbar.classList.toggle('hidden', resting || tool !== 'formation');
-    }
-    brushBar.classList.toggle('hidden', !fingers || resting || tool === 'formation');
-    brushName.textContent = toolButtons.find((b) => b.dataset.tool === tool)?.dataset.name ?? '';
-    brushRadius.draw();
-    brushOther.style.display = tool === 'overhang' || tool === 'flatten' ? '' : 'none';
-    if (tool === 'overhang') {
-      const carving = state.terrain.overhangMode === 'carve';
-      brushOther.textContent = carving ? L('Carving', 'Excavando') : L('Adding', 'Añadiendo');
-      brushOther.classList.toggle('active', carving);
-    } else {
-      brushOther.textContent = L('Beach level', 'Nivel de playa');
-      brushOther.classList.toggle('active', other);
-    }
+    for (const btn of toolButtons) btn.classList.toggle('active', !resting && btn.dataset.tool === tool);
+    strip.show(!resting && !isBenchMode && !cinema);
+    const shown = [tool, formationKind, landform, shapingBrush, getLang()].join();
+    if (shown === shownTool) strip.sync();
+    else strip.render();
+    shownTool = shown;
     syncTouchMode();
     syncTouchHint();
-    for (const btn of formationButtons) {
-      btn.classList.toggle('active', btn.dataset.formation === state.terrain.formationKind);
-    }
   };
 
   // Dynamic external system actions registered via `gui.addFolder()` (e.g. ScenePersistence Save/Load/Export!)
@@ -762,31 +666,6 @@ export function createSceneControls(
     switch (tab) {
       case 'terrain':
         return [
-          {
-            kind: 'range',
-            label: L('Brush radius', 'Radio pincel'),
-            min: 6,
-            max: 140,
-            step: 2,
-            unit: 'm',
-            get: () => state.terrain.radius,
-            set: (v) => {
-              state.terrain.radius = v;
-              terrainActions.onBrushSettingsChange();
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Strength', 'Fuerza'),
-            min: 0.1,
-            max: 2.0,
-            step: 0.05,
-            decimals: 2,
-            get: () => state.terrain.strength,
-            set: (v) => {
-              state.terrain.strength = v;
-            },
-          },
           {
             kind: 'range',
             label: L('Strata angle', 'Ángulo estratos'),
@@ -836,6 +715,43 @@ export function createSceneControls(
               state.terrain.showCursor = v;
               terrainActions.onBrushSettingsChange();
             },
+          },
+          { kind: 'section', title: L('Arches, caves & overhangs', 'Arcos, cuevas y salientes') },
+          {
+            kind: 'range',
+            label: L('Vertical height', 'Altura vertical'),
+            min: 0.25,
+            max: 1.15,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.terrain.overhangVerticalScale,
+            set: (v) => {
+              state.terrain.overhangVerticalScale = v;
+            },
+          },
+          {
+            kind: 'range',
+            label: L('Push reach', 'Alcance empuje'),
+            min: 0.4,
+            max: 2.2,
+            step: 0.05,
+            decimals: 2,
+            get: () => state.terrain.overhangDepth,
+            set: (v) => {
+              state.terrain.overhangDepth = v;
+            },
+          },
+          {
+            kind: 'action',
+            label: L('Stone arches', 'Arcos de piedra'),
+            btn: L('Clear', 'Limpiar'),
+            run: () => terrainActions.onClearArches(),
+          },
+          {
+            kind: 'action',
+            label: L('Caves & overhangs', 'Cuevas y salientes'),
+            btn: L('Clear', 'Limpiar'),
+            run: () => terrainActions.onClearOverhangs(),
           },
           { kind: 'section', title: L('Vegetation & Rocks', 'Vegetación y Rocas') },
           {
@@ -908,173 +824,9 @@ export function createSceneControls(
           },
         ];
 
-      case 'formations':
-        return [
-          {
-            kind: 'select',
-            label: L('Active formation', 'Formación activa'),
-            options: [
-              { label: L('Stone Arch (2 clicks)', 'Arco de piedra (2 clics)'), value: 'arch' },
-              { label: L('Procedural Sea Stack', 'Farallón procedural'), value: 'spire' },
-              { label: L('Blowhole / Sinkhole', 'Bufón / Sima'), value: 'blowhole' },
-              { label: L('Coastal Islet', 'Islote costero'), value: 'islet' },
-              { label: L('Sea Cave / Grotto', 'Gruta marina'), value: 'grotto' },
-            ],
-            get: () => state.terrain.formationKind,
-            set: (v) => {
-              state.terrain.formationKind = v as FormationKind;
-              state.terrain.tool = 'formation';
-              syncToolHotbar();
-              terrainActions.onBrushSettingsChange();
-            },
-          },
-          { kind: 'section', title: L('Stone Arches', 'Arcos de Piedra') },
-          {
-            kind: 'range',
-            label: L('Arch keystone height', 'Altura clave arco'),
-            min: 4,
-            max: 46,
-            step: 1,
-            unit: 'm',
-            get: () => state.terrain.archHeight,
-            set: (v) => {
-              state.terrain.archHeight = v;
-              terrainActions.onLiveArchChange();
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Arch thickness', 'Grosor arco'),
-            min: 0.55,
-            max: 2.1,
-            step: 0.05,
-            decimals: 2,
-            get: () => state.terrain.archThickness,
-            set: (v) => {
-              state.terrain.archThickness = v;
-              terrainActions.onLiveArchChange();
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Tunnel opening', 'Abertura túnel'),
-            min: 0.45,
-            max: 1.55,
-            step: 0.05,
-            decimals: 2,
-            get: () => state.terrain.archTunnelScale,
-            set: (v) => {
-              state.terrain.archTunnelScale = v;
-              terrainActions.onLiveArchChange();
-            },
-          },
-          {
-            kind: 'action',
-            label: L('Last arch', 'Último arco'),
-            btn: L('Undo', 'Deshacer'),
-            run: () => terrainActions.onUndoArch(),
-          },
-          {
-            kind: 'action',
-            label: L('All arches', 'Todos los arcos'),
-            btn: L('Clear', 'Borrar'),
-            run: () => terrainActions.onClearArches(),
-          },
-          { kind: 'section', title: L('Procedural Sea Stacks', 'Farallones Procedurales') },
-          {
-            kind: 'range',
-            label: L('Stack height', 'Altura farallón'),
-            min: 8,
-            max: 64,
-            step: 2,
-            unit: 'm',
-            get: () => state.terrain.spireHeight,
-            set: (v) => {
-              state.terrain.spireHeight = v;
-              terrainActions.onLiveSpireChange();
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Stack width', 'Ancho farallón'),
-            min: 4,
-            max: 24,
-            step: 0.5,
-            decimals: 1,
-            unit: 'm',
-            get: () => state.terrain.spireWidth,
-            set: (v) => {
-              state.terrain.spireWidth = v;
-              terrainActions.onLiveSpireChange();
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Tilt angle', 'Inclinación'),
-            min: -35,
-            max: 35,
-            step: 2,
-            unit: '°',
-            get: () => state.terrain.spireTiltDeg,
-            set: (v) => {
-              state.terrain.spireTiltDeg = v;
-              terrainActions.onLiveSpireChange();
-            },
-          },
-          {
-            kind: 'action',
-            label: L('Last sea stack', 'Último farallón'),
-            btn: L('Undo', 'Deshacer'),
-            run: () => terrainActions.onUndoSpire(),
-          },
-          { kind: 'section', title: L('3D Caves & Overhangs', 'Cuevas y Salientes 3D') },
-          {
-            kind: 'select',
-            label: L('3D mode', 'Modo 3D'),
-            options: [
-              { label: L('Push overhang', 'Empujar cornisa (Voladizo)'), value: 'push' },
-              { label: L('Carve cave / shelter', 'Socavar cueva / Abrigo'), value: 'carve' },
-            ],
-            get: () => state.terrain.overhangMode,
-            set: (v) => {
-              state.terrain.overhangMode = v as 'push' | 'carve';
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Vertical height', 'Altura vertical'),
-            min: 0.25,
-            max: 1.15,
-            step: 0.05,
-            decimals: 2,
-            get: () => state.terrain.overhangVerticalScale,
-            set: (v) => {
-              state.terrain.overhangVerticalScale = v;
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Push reach', 'Alcance empuje'),
-            min: 0.4,
-            max: 2.2,
-            step: 0.05,
-            decimals: 2,
-            get: () => state.terrain.overhangDepth,
-            set: (v) => {
-              state.terrain.overhangDepth = v;
-            },
-          },
-          {
-            kind: 'action',
-            label: L('Caves & overhangs', 'Cuevas y salientes'),
-            btn: L('Clear', 'Limpiar'),
-            run: () => terrainActions.onClearOverhangs(),
-          },
-        ];
-
       case 'map': {
         const open = terrainActions.currentMap();
-        const here = isRealMap(open) ? REAL_MAPS[open].name : L('Asturian Coast', 'Costa Asturiana');
+        const here = nameOf(open);
         const load = (id: MapId, label: string, run: () => void): MenuItem => ({
           kind: 'action',
           label,
@@ -1102,12 +854,8 @@ export function createSceneControls(
             run: () => terrainActions.onResetOptions(),
           },
           { kind: 'section', title: L('Change map', 'Cambiar de mapa') },
-          load('karst', L('Asturian Coast', 'Costa Asturiana'), () => terrainActions.onPresetCala()),
-          ...(Object.keys(REAL_MAPS) as RealMapId[]).map((id) =>
-            load(id, L(`${REAL_MAPS[id].name} (real)`, `${REAL_MAPS[id].name} (real)`), () =>
-              terrainActions.onPresetReal(id),
-            ),
-          ),
+          ...(Object.keys(LANDS) as LandId[]).map((id) => load(id, `${LANDS[id].name()} (${LANDS[id].about()})`, () => terrainActions.onOpenMap(id))),
+          ...(open === 'karst' || terrainActions.hasFirstIsland() ? [load('karst', nameOf('karst'), () => terrainActions.onOpenMap('karst'))] : []),
           {
             kind: 'action',
             label: L('Flat from scratch', 'Plano desde cero'),
@@ -1119,64 +867,6 @@ export function createSceneControls(
 
       case 'atmo':
         return [
-          { kind: 'section', title: L('Weather', 'Tiempo') },
-          {
-            kind: 'choice',
-            options: WEATHER_NAMES.map((w) => ({ label: getWeatherLabel(w), value: w })),
-            isOn: (v) => state.weather === v,
-            set: (v) => applyWeather(state, v as WeatherName),
-          },
-          {
-            kind: 'range',
-            label: L('Gale (wind & sea)', 'Temporal (mar)'),
-            min: 0,
-            max: 100,
-            step: 5,
-            unit: '%',
-            get: () => state.gale * 100,
-            set: (v) => applyGale(state, v / 100),
-          },
-          {
-            kind: 'range',
-            label: L('Storm (rain, lightning)', 'Tormenta (lluvia, rayos)'),
-            min: 0,
-            max: 100,
-            step: 5,
-            unit: '%',
-            get: () => state.storm * 100,
-            set: (v) => applyStorm(state, v / 100),
-          },
-          { kind: 'section', title: L('Time of day', 'Hora del día') },
-          {
-            kind: 'choice',
-            options: getMoments(),
-            isOn: (v) => Math.abs((state.dayCycle.heading ?? state.dayCycle.timeOfDay) - Number(v)) < 0.12,
-            set: (v) => {
-              state.dayCycle.heading = Number(v);
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Solar hour', 'Hora solar'),
-            min: 0,
-            max: 24,
-            step: 0.25,
-            format: formatHour,
-            get: () => state.dayCycle.timeOfDay,
-            set: (v) => {
-              state.dayCycle.heading = null;
-              state.dayCycle.timeOfDay = v;
-              applyTimeOfDay(state);
-            },
-          },
-          {
-            kind: 'toggle',
-            label: L('Time goes by', 'El día avanza solo'),
-            get: () => state.dayCycle.enabled,
-            set: (v) => {
-              state.dayCycle.enabled = v;
-            },
-          },
           {
             kind: 'range',
             label: L('Length of a day', 'Duración del día'),
@@ -1189,7 +879,6 @@ export function createSceneControls(
               state.dayCycle.dayLengthMin = v;
             },
           },
-          { kind: 'section', title: L('Fine tuning', 'Ajuste fino') },
           {
             kind: 'range',
             label: L('Exposure', 'Exposición'),
@@ -1266,7 +955,7 @@ export function createSceneControls(
           {
             kind: 'range',
             label: L('Sun elevation', 'Elevación solar'),
-            min: -4,
+            min: -11,
             max: 85,
             step: 1,
             unit: '°',
@@ -1331,18 +1020,6 @@ export function createSceneControls(
             get: () => state.water.planarReflections,
             set: (v) => {
               state.water.planarReflections = v;
-            },
-          },
-          {
-            kind: 'range',
-            label: L('Wave height', 'Altura oleaje'),
-            min: 0.3,
-            max: 1.8,
-            step: 0.05,
-            decimals: 2,
-            get: () => state.water.waveHeight,
-            set: (v) => {
-              state.water.waveHeight = v;
             },
           },
           {
@@ -1441,11 +1118,16 @@ export function createSceneControls(
             },
           },
           {
-            kind: 'toggle',
-            label: L('SMAA antialiasing', 'Antialiasing SMAA'),
-            get: () => state.postfx.smaa,
+            kind: 'select',
+            label: L('Antialiasing', 'Antialiasing'),
+            options: [
+              { label: 'Temporal', value: 'temporal' },
+              { label: 'SMAA', value: 'smaa' },
+              { label: L('None', 'Ninguno'), value: 'none' },
+            ],
+            get: () => state.postfx.antialias,
             set: (v) => {
-              state.postfx.smaa = v;
+              state.postfx.antialias = v as AtmosphereState['postfx']['antialias'];
             },
           },
           {
@@ -1606,11 +1288,7 @@ export function createSceneControls(
             },
           },
           { kind: 'section', title: L('World Views', 'Vistas del Mundo') },
-          { kind: 'action', label: 'Puente del Diablo', btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView('diablo') },
-          { kind: 'action', label: 'Playa del Silencio', btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView('silencio') },
-          { kind: 'action', label: 'Poza de Gulpiyuri', btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView('gulpiyuri') },
-          { kind: 'action', label: 'Bufones de Pría', btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView('bufones') },
-          { kind: 'action', label: 'Costa de Llanes', btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView('pradera') },
+          ...placesOf(terrainActions.currentMap()).map((p): MenuItem => ({ kind: 'action', label: p.name(), btn: L('Go', 'Ir'), run: () => terrainActions.onJumpView(p.view) })),
           { kind: 'section', title: L('Camera & Performance', 'Cámara y Rendimiento') },
           {
             kind: 'select',
@@ -1865,10 +1543,12 @@ export function createSceneControls(
     menuToggleBtn.setAttribute('aria-expanded', String(on));
   };
   menuToggleBtn?.addEventListener('click', () => {
+    if (onTouch()) showSky(false);
     showMenu(!!menuEl?.classList.contains('hidden'));
     menuToggleBtn.blur();
   });
   if (!isBenchMode) showMenu(!isHandheld);
+  showSky(!isBenchMode && !isHandheld);
 
   const fullButton = document.getElementById('full-btn') as HTMLButtonElement | null;
   if (fullButton) {
@@ -1885,13 +1565,14 @@ export function createSceneControls(
   const refreshGUI = (): void => {
     syncStaticLabels();
     syncToolHotbar();
+    sky.sync();
     renderActiveTab();
   };
 
   const selectTool = (tool: BrushTool): void => {
     // On a phone, the tool in hand is put away by touching it again.
     lookingAround = onTouch() && !lookingAround && state.terrain.tool === tool;
-    other = false;
+    state.terrain.brushInvert = false;
     state.terrain.tool = tool;
     terrainActions.onBrushSettingsChange();
     syncToolHotbar();
@@ -1906,21 +1587,6 @@ export function createSceneControls(
       btn.blur();
     });
   }
-  for (const btn of formationButtons) {
-    btn.addEventListener('click', () => {
-      const kind = btn.dataset.formation as FormationKind | undefined;
-      if (kind) {
-        state.terrain.formationKind = kind;
-        state.terrain.tool = 'formation';
-        lookingAround = false;
-        terrainActions.onBrushSettingsChange();
-        syncToolHotbar();
-        if (activeTab === 'formations') renderActiveTab();
-      }
-      btn.blur();
-    });
-  }
-
   const guiAdapter: GuiAdapter = {
     addFolder: () => ({
       add: (obj, key) => ({
@@ -1939,6 +1605,7 @@ export function createSceneControls(
     hide: () => {
       menuEl?.classList.add('hidden');
       topRightControls?.classList.add('hidden');
+      sky.open = false;
     },
     destroy: () => {
       menuEl?.classList.add('hidden');
@@ -1949,12 +1616,17 @@ export function createSceneControls(
     syncStaticLabels();
     syncSoundButton();
     syncPauseButton();
+    syncSkyButton();
+    syncCineButton();
+    sky.render();
+    syncToolHotbar();
     renderActiveTab();
   });
 
   syncStaticLabels();
   syncSoundButton();
   syncPauseButton();
+  syncCineButton();
   syncToolHotbar();
   renderActiveTab();
 
@@ -1987,6 +1659,14 @@ export function createSceneControls(
       return;
     }
 
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key.toLowerCase() === 'z' || e.key.toLowerCase() === 'y')) {
+      e.preventDefault();
+      if (e.key.toLowerCase() === 'y' || e.shiftKey) terrainActions.onRedo();
+      else terrainActions.onUndo();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) return;
+
     if (state.cameraMode === 'wasd' && MOVE_CODES.has(e.code)) {
       pressedKeys.add(e.code);
       if (e.code === 'Space' || e.code.startsWith('Arrow')) {
@@ -1995,23 +1675,25 @@ export function createSceneControls(
       return;
     }
 
-    if (e.code === 'KeyM' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.code === 'KeyM' && !e.repeat && !e.altKey) {
       setSound(!terrainActions.sound.on);
       return;
     }
-    if (e.code === 'KeyP' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.code === 'KeyP' && !e.repeat && !e.altKey) {
       setPaused(!paused);
       return;
     }
+    if (((e.code === 'KeyH' && !e.repeat) || (e.code === 'Escape' && cinema)) && !e.altKey) {
+      setCinema(!cinema);
+      return;
+    }
+    if (cinema) return;
 
     let toolIdx = -1;
     if (e.code.startsWith('Digit') || e.code.startsWith('Numpad')) {
-      const n = Number(e.code.slice(-1));
-      if (n >= 1 && n <= TOOL_ORDER.length) {
-        toolIdx = n - 1;
-      }
-    } else if (e.key >= '1' && e.key <= String(TOOL_ORDER.length)) {
-      toolIdx = Number(e.key) - 1;
+      toolIdx = (Number(e.code.slice(-1)) + 9) % 10;
+    } else if (/^[0-9]$/.test(e.key)) {
+      toolIdx = (Number(e.key) + 9) % 10;
     }
 
     if (toolIdx >= 0) {
@@ -2020,16 +1702,19 @@ export function createSceneControls(
         document.activeElement.blur();
       }
       selectTool(TOOL_ORDER[toolIdx]);
-    } else if (e.key === '[' || e.code === 'BracketLeft') {
+    } else if (e.key === '[' || e.key === ']' || e.code === 'BracketLeft' || e.code === 'BracketRight') {
       e.preventDefault();
-      state.terrain.radius = Math.max(6, state.terrain.radius - 4);
+      const way = e.key === ']' || e.code === 'BracketRight' ? 1 : -1;
+      const t = state.terrain;
+      if (t.tool === 'landform') {
+        t.formSize = Math.max(25, Math.min(240, t.formSize + way * 10));
+        if (terrainActions.landform.inHand()) terrainActions.landform.change({ size: t.formSize });
+      } else {
+        t.radius = Math.max(6, Math.min(140, t.radius + way * 4));
+      }
       terrainActions.onBrushSettingsChange();
-      if (activeTab === 'terrain') renderActiveTab();
-    } else if (e.key === ']' || e.code === 'BracketRight') {
-      e.preventDefault();
-      state.terrain.radius = Math.min(140, state.terrain.radius + 4);
-      terrainActions.onBrushSettingsChange();
-      if (activeTab === 'terrain') renderActiveTab();
+      strip.sync();
+      if (activeTab === 'terrain') syncRows();
     }
   };
 

@@ -19,6 +19,7 @@ import { abs, attribute, cameraFar, cameraNear, cameraPosition, clamp, cross, fl
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshBasicNodeMaterial } from 'three/webgpu';
 import { gloomFor } from '../atmosphere/atmosphereParams.js';
+import { uDark } from '../atmosphere/night.js';
 import { uFlash, uRain, uRainTime } from '../atmosphere/storm.js';
 import { LIGHT } from '../core/device.js';
 import { moveRainVeil } from '../render/rainVeil.js';
@@ -219,7 +220,7 @@ export class Rain {
     // Same grey as `computeFastHorizonColor` gives a closed sky.
     const k = Math.min(1, Math.max(0, (sunY + 0.08) / 0.36));
     const day = k * k * (3 - 2 * k);
-    const dim = 1 - 0.5 * gloomFor(coverage);
+    const dim = (1 - 0.5 * gloomFor(coverage)) * (1 - 0.88 * uDark.value);
     this.uLight.value.setRGB((0.036 + 0.309 * day) * dim, (0.042 + 0.328 * day) * dim, (0.052 + 0.343 * day) * dim);
     this.uPixel.value = Math.tan((camera.fov * Math.PI) / 360) / Math.max(1, screenHeight);
 

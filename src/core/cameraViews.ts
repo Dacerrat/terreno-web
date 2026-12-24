@@ -1,23 +1,9 @@
 import { Vector3 } from 'three';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import type { ProceduralGrass } from '../vegetation/ProceduralGrass.js';
-import type { WorldViewId } from './controls.js';
+import { type CameraView, type MapId, placesOf } from './maps.js';
 
-export interface CameraView {
-  pos: Vector3;
-  target: Vector3;
-}
-
-// Postcard camera viewpoints for all 5 unified Asturian landmarks across the coastline
-export const WORLD_VIEWS: Record<WorldViewId, CameraView> = {
-  diablo: { pos: new Vector3(-56, 46, -24), target: new Vector3(-104, 18, -132) },
-  silencio: { pos: new Vector3(-52, 62, -26), target: new Vector3(64, 14, 42) },
-  gulpiyuri: { pos: new Vector3(-190, 24, 84), target: new Vector3(-268, 10, 81) },
-  bufones: { pos: new Vector3(382, 44, -52), target: new Vector3(282, 18, 24) },
-  pradera: { pos: new Vector3(-48, 76, 188), target: new Vector3(145, 18, -120) },
-};
-
-// Fixed cameras used by scripts/capture-benchmark.mjs (?benchmark=<name>)
+// Fixed cameras used by scripts/capture-benchmark.mjs (?benchmark=<name>), on the first island
 const BENCHMARK_VIEWS: Record<string, CameraView> = {
   aerial: { pos: new Vector3(45, 310, -520), target: new Vector3(0, 18, 25) },
   top: { pos: new Vector3(-120, 110, -20), target: new Vector3(-80, 20, -120) },
@@ -28,13 +14,10 @@ const BENCHMARK_VIEWS: Record<string, CameraView> = {
   sky: { pos: new Vector3(-20, 34, -40), target: new Vector3(-165, 135, 38) },
 };
 
-/** Returns a fresh (mutable) copy of the start camera for the given ?benchmark= value. */
-export function resolveInitialCamera(benchmarkParam: string | null): CameraView {
-  const v =
-    (benchmarkParam && BENCHMARK_VIEWS[benchmarkParam]) ||
-    (benchmarkParam && benchmarkParam in WORLD_VIEWS
-      ? WORLD_VIEWS[benchmarkParam as WorldViewId]
-      : WORLD_VIEWS.diablo);
+/** A copy of the camera to start with: that of ?benchmark= or ?view=, or the first place of the map. */
+export function resolveInitialCamera(map: MapId, name: string | null): CameraView {
+  const places = placesOf(map);
+  const v = (name && BENCHMARK_VIEWS[name]) || (places.find((p) => p.id === name) ?? places[0]).view;
   return { pos: v.pos.clone(), target: v.target.clone() };
 }
 

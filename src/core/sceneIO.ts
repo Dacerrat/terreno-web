@@ -10,6 +10,7 @@ import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { KarstModifier, KarstSkerryFootprint, KarstSDFWorld } from '../sdf/KarstSDF.js';
 import type { MapId } from './maps.js';
+import type { Stream } from '../sculpt/streams.js';
 import { lensFor } from '../atmosphere/atmosphereParams.js';
 import { hourForElevation, solarAnglesForHour } from '../atmosphere/solarPosition.js';
 import { type AtmosphereState, applyWeather, type WeatherName } from './state.js';
@@ -60,6 +61,10 @@ interface SceneHeader {
   deltaLength: number;
   modifiers: KarstModifier[];
   skerries: KarstSkerryFootprint[];
+  /** Absent in scenes saved before there were streams. */
+  streams?: Stream[];
+  /** Plants set by hand, as `Paint` packs them. */
+  paint?: string;
   settings: PersistedSettings;
   camera?: { pos: number[]; target: number[] };
   /** Map the scene was built on. Absent = the invented island. */
@@ -151,6 +156,8 @@ export async function serializeScene(
     deltaLength: snap.deltaSDF.length,
     modifiers: snap.modifiers,
     skerries: snap.skerries,
+    streams: snap.streams,
+    paint: world.paint.pack(),
     settings: pickSettings(state),
     camera: camera ? { pos: camera.pos.toArray(), target: camera.target.toArray() } : undefined,
     map: world.mapId === 'karst' ? undefined : world.mapId,

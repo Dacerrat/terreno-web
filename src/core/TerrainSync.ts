@@ -201,6 +201,11 @@ export class TerrainSync {
 
   /** Mark an edited SDF region for remeshing (arches, spires, undo) and schedule water/rock + grass resync. */
   markRegionDirty(dirty: DirtyBoundsXZ, focusX?: number, focusZ?: number): void {
+    this.sys.karstWorld.follow(dirty);
+    this.markMeshesDirty(dirty, focusX, focusZ);
+  }
+
+  private markMeshesDirty(dirty: DirtyBoundsXZ, focusX?: number, focusZ?: number): void {
     this.grassBounds.expand(dirty);
     this.grassDirtyPending = true;
     this.plantBounds.expand(dirty);
@@ -216,7 +221,9 @@ export class TerrainSync {
   syncReplacedGround(before: KarstWorldSnapshot, x: number, z: number): number {
     const { karstWorld, intertidalSkerries } = this.sys;
     const changed = karstWorld.changedSince(before, x, z);
-    for (const square of changed) this.markRegionDirty(square, x, z);
+    // Everything at once, not square by square.
+    if (changed.length > 0) karstWorld.follow();
+    for (const square of changed) this.markMeshesDirty(square, x, z);
     intertidalSkerries.syncFromFootprints(karstWorld.skerries);
     return changed.length;
   }
@@ -236,22 +243,24 @@ export class TerrainSync {
     }
   }
 
-  /** Pointer-up after an SDF sculpt stroke. */
-  endSdfStroke(): void {
+  /** Pointer-up after an SDF sculpt stroke. Returns the area that has changed, if any. */
+  endSdfStroke(): DirtyBoundsXZ | null {
     const { karstTerrain, sunLighting } = this.sys;
     if (!this.strokeBounds.isEmpty) {
       // Upgrade sculpted stroke chunks silently to full 4-tap SDF AO right on pointer-up,
       // then run exact Shadow Map + global BFS waterline + CliffRocksGPU once!
       const stroke = this.strokeBounds.toBounds();
       const changed = this.sys.karstWorld.dropCutOffRock(stroke);
+      this.sys.karstWorld.follow(changed);
       if (changed === stroke) karstTerrain.finishStroke(stroke);
-      else this.markRegionDirty(changed);
+      else this.markMeshesDirty(changed);
       this.strokeBounds.reset();
       this.waterBounds.reset();
       this.waterPartialDirty = false;
       this.waterDirty = true;
       this.shadowDirtyWhileDrag = false;
       sunLighting.markShadowDirty();
+      return { minX: Math.min(stroke.minX, changed.minX), maxX: Math.max(stroke.maxX, changed.maxX), minZ: Math.min(stroke.minZ, changed.minZ), maxZ: Math.max(stroke.maxZ, changed.maxZ) };
     } else {
       if (this.shadowDirtyWhileDrag) {
         sunLighting.markShadowDirty();
@@ -262,6 +271,7 @@ export class TerrainSync {
         this.waterDirty = false;
       }
     }
+    return null;
   }
 
   private flushGrassRebuild(): void {

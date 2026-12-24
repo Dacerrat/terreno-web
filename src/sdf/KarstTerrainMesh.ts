@@ -399,6 +399,7 @@ export class KarstTerrainMesh {
     );
 
     const strata = varying(layered ? attribute('aStrata', 'vec4') : vec4(0.0), 'vStrata');
+    const paint = varying(attribute('aPaint', 'vec4'), 'vPaint');
     // Bare rock within reach of the waves: 1 at the foot of a cliff (see `groundMask`).
     const spray = clamp(strata.w.add(2.0), 0.0, 1.0).mul(smoothstep(20.4, 19.0, wPos.y));
     const wall = max(smoothstep(0.92, 0.7, smoothNormal.y), smoothstep(5.0, 2.0, wPos.y));
@@ -542,11 +543,15 @@ export class KarstTerrainMesh {
       layered ? plantSlope(smoothNormal.y.add(rockHeight.sub(0.5).mul(0.24))) : undefined,
       layered ? float(REAL_SALT_DROP).sub(spray.mul(SPRAY_SALT)) : undefined,
     );
-    const wGrass = surface.wGrass;
+    // What has been planted, or cleared, by hand (see `Paint`). It takes the place of whatever was there.
+    const bed = paint.y.mul(paint.w);
+    const planted = clamp(paint.x.add(paint.z), 0.0, 1.0).mul(paint.w.oneMinus()).mul(smoothstep(1.2, 2.4, wPos.y)).mul(smoothstep(0.55, 0.72, smoothNormal.y));
+    const wGrass = mix(surface.wGrass, float(1.0), planted).mul(paint.w.oneMinus());
+    const room = planted.oneMinus();
     // Real maps know where the shore is loose beach; elsewhere low ground is bare rock.
-    const wSand = layered ? surface.wSand.mul(smoothstep(0.3, 0.6, strata.w.add(rockHeight.sub(0.5).mul(0.3)))) : surface.wSand;
-    const wRimDirt = surface.wRimDirt;
-    const wCliff = layered ? max(float(1.0).sub(wGrass).sub(wRimDirt).sub(wSand), 0.0) : surface.wCliff;
+    const wSand = (layered ? surface.wSand.mul(smoothstep(0.3, 0.6, strata.w.add(rockHeight.sub(0.5).mul(0.3)))) : surface.wSand).mul(room).mul(bed.oneMinus()).add(bed.mul(smoothstep(0.62, 0.8, smoothNormal.y)));
+    const wRimDirt = surface.wRimDirt.mul(room).mul(bed.oneMinus());
+    const wCliff = layered ? max(float(1.0).sub(wGrass).sub(wRimDirt).sub(wSand), 0.0) : max(surface.wCliff.mul(room).add(surface.wGrass.mul(paint.w)), bed).mul(max(bed.oneMinus(), wSand.oneMinus()));
     const rock = layered
       ? layeredRock({
           shown: wCliff,
@@ -586,11 +591,12 @@ export class KarstTerrainMesh {
     const shingle = layered ? shingleBeach({ shown: wSand, sand: surface.sandAlbedo, grain: stoneGrain, wPos, camDist }) : null;
     let turfAlbedo: Node<'vec3'> = surface.grassAlbedo.mul(grassMacro).mul(nearGrassGrainContrast);
     if (layered) {
-      const pasture = max(strata.w, 0.0).mul(smoothstep(18.0, 26.0, wPos.y));
+      const pasture = max(strata.w, 0.0).mul(smoothstep(18.0, 26.0, wPos.y)).mul(room);
       const planted = plantedGround({
         shown: wGrass,
         xz: wPos.xz,
         pasture,
+        paint,
         scan: grassRaw,
         cover: this.turf!.cover,
         sunDir: uSunDir,
@@ -607,6 +613,8 @@ export class KarstTerrainMesh {
       .add(surface.rimDirtAlbedo.mul(nearRockGrainContrast).mul(wRimDirt))
       .add(turfAlbedo.mul(wGrass));
 
+    // Rock beside a stream, or behind a fall, is dark and shiny with its water.
+    const beside = paint.y.mul(planted.oneMinus()).mul(smoothstep(0.15, 0.75, paint.y.add(rockHeight.sub(0.5).mul(0.9))));
     const baseRough = cliffRough
       .mul(wCliff)
       .add(sandRough.mul(wSand))
@@ -615,8 +623,8 @@ export class KarstTerrainMesh {
 
     const baseAO = mix(combinedIndirectAO, float(1.0), wSand.mul(0.7));
     const tidal = applyIntertidalZone(
-      baseAlbedo,
-      baseRough,
+      baseAlbedo.mul(mix(vec3(1.0), vec3(0.42, 0.43, 0.44), beside)),
+      mix(baseRough, float(0.52), beside),
       baseAO,
       wPos,
       wSand,
@@ -936,9 +944,10 @@ export class KarstTerrainMesh {
       const padded = new BufferGeometry();
       for (const n of names) {
         const from = geom.getAttribute(n) as BufferAttribute;
-        const arr = new Float32Array(Math.ceil(from.count * 1.35) * from.itemSize);
+        const Kind = from.array.constructor as new (n: number) => Float32Array;
+        const arr = new Kind(Math.ceil(from.count * 1.35) * from.itemSize);
         arr.set(from.array);
-        padded.setAttribute(n, new BufferAttribute(arr, from.itemSize));
+        padded.setAttribute(n, new BufferAttribute(arr, from.itemSize, from.normalized));
       }
       const iArr = new Uint32Array(Math.ceil(newIdx.count * 1.35));
       iArr.set(newIdx.array);

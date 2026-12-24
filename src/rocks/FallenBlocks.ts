@@ -9,11 +9,12 @@ import {
 } from 'three';
 import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
 import type { MeshStandardNodeMaterial } from 'three/webgpu';
+import type { StreamStone } from '../sculpt/streamShapes.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import { valueNoiseAt } from '../terrain/landCover.js';
 import { CellSweep } from './CellSweep.js';
 import type { RockAssetKey, RockAssetMap } from './rockAssets.js';
-import { FLAT, type StoneLook, stoneMaterial, wearRound } from './stoneMaterial.js';
+import { FLAT, random, type StoneLook, stoneMaterial, wearRound } from './stoneMaterial.js';
 import { StillGroup } from '../core/StillGroup.js';
 
 const CELL = 10; // metres
@@ -44,6 +45,9 @@ const TONES: [share: number, r: number, g: number, b: number][] = [
   [0.11, 0.16, 0.155, 0.15],
 ];
 
+/** Stones of a stream: slate, quartzite and sandstone, all darker for being wet. */
+const WET: [r: number, g: number, b: number][] = [[0.13, 0.13, 0.128], [0.19, 0.185, 0.17], [0.105, 0.11, 0.118], [0.23, 0.205, 0.165], [0.155, 0.165, 0.145], [0.27, 0.26, 0.24]];
+
 interface Blocks {
   count: number;
   matrix: Float32Array;
@@ -71,6 +75,8 @@ export class FallenBlocks {
   private world: KarstSDFWorld | null = null;
   private laid = SHAPES.map(emptyBlocks);
   private next = SHAPES.map(emptyBlocks);
+  /** Those of the streams, which have nothing to do with cliffs. */
+  private readonly streams = SHAPES.map(emptyBlocks);
   private readonly sweep = new CellSweep(CELL, 90, 7);
   private readonly lastPos = new Vector3(Infinity, 0, 0);
 
@@ -115,6 +121,21 @@ export class FallenBlocks {
     this.invalidate();
   }
 
+  public get hasStreamStones(): boolean {
+    return this.streams.some((b) => b.count > 0);
+  }
+
+  /** Stones in the beds of streams: worn, dark with water, half sunk in the gravel. */
+  public setStreamStones(stones: StreamStone[]): void {
+    for (const b of this.streams) b.count = 0;
+    for (const s of stones) {
+      const rand = random(Math.floor(s.chance * 1e9));
+      const tone = WET[Math.floor(rand() * WET.length)];
+      this.add(rand, s.x, s.y, s.z, s.size, [1, ...tone], true, this.streams);
+    }
+    this.lastPos.x = Infinity;
+  }
+
   /** The ground changed: lay them again, a few cells per frame, and swap when all are ready. */
   public invalidate(): void {
     for (const b of this.next) b.count = 0;
@@ -134,18 +155,19 @@ export class FallenBlocks {
     }
     if (this.meshes[SHAPES.length - 1].length < LEVELS.length || camPos.distanceToSquared(this.lastPos) < 9) return;
     this.lastPos.copy(camPos);
-    this.meshes.forEach((levels, s) => this.sort(levels, this.laid[s], camPos));
+    this.meshes.forEach((levels, s) => this.sort(levels, [this.laid[s], this.streams[s]], camPos));
   }
 
-  private sort(levels: InstancedMesh[], from: Blocks, camPos: Vector3): void {
+  private sort(levels: InstancedMesh[], all: Blocks[], camPos: Vector3): void {
     const counts = levels.map(() => 0);
-    for (let i = 0; i < from.count; i++) {
+    for (const from of all) for (let i = 0; i < from.count; i++) {
       const o = i * 4;
       const d = Math.hypot(from.stone[o] - camPos.x, from.stone[o + 1] - camPos.y, from.stone[o + 2] - camPos.z);
       const apparent = from.stone[o + 3] / 2 / Math.max(d, 0.5);
       const level = LEVELS.findIndex((l) => apparent > l.from);
       if (level < 0) continue;
       const mesh = levels[level];
+      if (counts[level] === MAX_PER_SHAPE) continue;
       const k = counts[level]++;
       (mesh.instanceMatrix.array as Float32Array).set(from.matrix.subarray(i * 16, i * 16 + 16), k * 16);
       (mesh.instanceColor!.array as Float32Array).set(from.colour.subarray(i * 3, i * 3 + 3), k * 3);
@@ -247,9 +269,9 @@ export class FallenBlocks {
   }
 
   /** Height of its middle once it lies on `ground`. */
-  private add(rand: () => number, x: number, ground: number, z: number, size: number, tone: readonly number[], worn: boolean): number {
+  private add(rand: () => number, x: number, ground: number, z: number, size: number, tone: readonly number[], worn: boolean, to = this.next): number {
     const s = worn ? SHARP + Math.floor(rand() * (SHAPES.length - SHARP)) : Math.floor(rand() * SHARP);
-    const into = this.next[s];
+    const into = to[s];
     if (into.count >= MAX_PER_SHAPE) return ground;
     const i = into.count++;
     const lean = worn ? 0.5 : 1.3;

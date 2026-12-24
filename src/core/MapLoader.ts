@@ -5,7 +5,21 @@ import type { KarstSDFParams, KarstSDFWorld } from '../sdf/KarstSDF.js';
 import type { KarstTerrainMesh } from '../sdf/KarstTerrainMesh.js';
 import { landOf, loadRealMap, type RealMap, realMapHeights } from '../sdf/realMap.js';
 import type { ProceduralGrass } from '../vegetation/ProceduralGrass.js';
-import { isRealMap, type MapId } from './maps.js';
+import { lerp, ramp, wobble } from '../sculpt/geology.js';
+import { dressMap } from '../sdf/dressMap.js';
+import { SDF_HALF_XZ, SDF_HMAP_RES, SDF_WORLD_XZ } from '../sdf/karstTypes.js';
+import { hasLand, type MapId } from './maps.js';
+
+/** Meadow twelve metres over the sea, with beaches around it. */
+function flatIsland(): Float32Array {
+  const n = SDF_HMAP_RES;
+  const cell = SDF_WORLD_XZ / (n - 1);
+  return Float32Array.from({ length: n * n }, (_, k) => {
+    const [x, z] = [(k % n) * cell - SDF_HALF_XZ, Math.floor(k / n) * cell - SDF_HALF_XZ];
+    const r = Math.hypot(x, z) + wobble(x, z, 120, 3) * 34 + wobble(x, z, 41, 4) * 9;
+    return lerp(-15, 12 + wobble(x, z, 60, 5) * 0.7, ramp(262, 168, r));
+  });
+}
 
 interface MapSystems {
   world: KarstSDFWorld;
@@ -30,12 +44,15 @@ export class MapLoader {
    */
   async open(id: MapId, onProgress = silent, fillHeights?: () => void): Promise<RealMap | null> {
     const { world, terrain, surroundings, plants, rocks, stones, getParams } = this.sys;
-    const map = isRealMap(id) ? await loadRealMap(id) : null;
+    const map = hasLand(id) ? await loadRealMap(id) : null;
     if (fillHeights) fillHeights();
-    else if (map) world.initRealMap(realMapHeights(map));
+    else if (map) this.lay(map);
     else world.initCalaKarstPreset();
     world.mapId = id;
     world.land = map && landOf(map);
+    // Before the threads get their own copy of the map: beds are worn smooth, and there is no scrub in the water.
+    world.wetBeds();
+    world.follow();
     terrain.setMap(map);
     if (map) await terrain.loadTurf();
     terrain.setLayeredRock(map !== null);
@@ -49,13 +66,34 @@ export class MapLoader {
     return map;
   }
 
+  /** The ground of a map as it comes, with all there is on it. */
+  private lay(map: RealMap): void {
+    this.sys.world.initRealMap(realMapHeights(map));
+    dressMap(this.sys.world, map.extras);
+  }
+
+  /** A low and level island, to start from nothing, in the place of the open map. The caller brings the meshes up to date. */
+  layFlat(): void {
+    const { world } = this.sys;
+    const { mapId, land } = world;
+    world.initRealMap(flatIsland());
+    // Scrub would hide the shapes one starts with.
+    world.paint.dab('meadow', 0, 0, 290, 1);
+    world.mapId = mapId;
+    world.land = land;
+    world.wetBeds();
+    world.follow();
+  }
+
   /** The heights of the open map as they came. The caller brings the meshes up to date. */
   async restoreGround(): Promise<void> {
     const { world } = this.sys;
     const { mapId, land } = world;
-    if (isRealMap(mapId)) world.initRealMap(realMapHeights(await loadRealMap(mapId)));
+    if (hasLand(mapId)) this.lay(await loadRealMap(mapId));
     else world.initCalaKarstPreset();
     world.mapId = mapId;
     world.land = land;
+    world.wetBeds();
+    world.follow();
   }
 }

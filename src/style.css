@@ -267,6 +267,133 @@ body {
   color: var(--lcd-text);
 }
 
+/* Weather, hour, sea and rain: always at hand */
+#sky-panel {
+  position: fixed;
+  top: 88px;
+  left: 14px;
+  z-index: 20;
+  width: 296px;
+  padding: 6px;
+}
+#sky-panel.hidden {
+  display: none;
+}
+.sky-lcd {
+  display: grid;
+  gap: 9px;
+  padding: 9px 10px 10px;
+}
+.sky-kinds {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 5px;
+}
+.sky-kinds .cam-btn {
+  padding: 6px 0;
+}
+.sky-kinds svg {
+  width: 21px;
+  height: 21px;
+}
+.sky-row {
+  display: grid;
+  grid-template-columns: 52px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--cam-font);
+  font-size: 11.5px;
+  color: var(--lcd-muted);
+}
+.sky-row .seg-wrap {
+  grid-column: 2 / 4;
+}
+.sky-row .seg-bar {
+  flex: 1;
+}
+.sky-row .seg-cell {
+  flex: 1;
+  width: auto;
+}
+.sky-row .seg-val {
+  min-width: 84px;
+  padding-left: 4px;
+  text-align: left;
+  font-size: 11.5px;
+}
+.sky-row .sky-clock {
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--lcd-value);
+}
+.day-bar {
+  position: relative;
+  height: 20px;
+  cursor: ew-resize;
+  touch-action: none;
+  background: linear-gradient(90deg, #0a1026 0%, #0f1836 16%, #3b3563 19.5%, #d98a62 21.5%, #f3cf9a 24.5%, #a9d3ee 32%, #6fb4ea 46%, #6fb4ea 58%, #a5cbe2 69%, #f4c98a 75%, #e07b4c 79%, #553c6c 82.5%, #141d42 87%, #0a1026 100%);
+  border-top: 1px solid #05080a;
+  border-left: 1px solid #05080a;
+  border-right: 1px solid #48535c;
+  border-bottom: 1px solid #48535c;
+}
+.day-bar i {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 5px;
+  margin-left: -2.5px;
+  pointer-events: none;
+  background: #fff4da;
+  box-shadow: 0 0 0 1px #14100a, 0 1px 5px rgba(0, 0, 0, 0.6);
+}
+.sky-go {
+  padding: 4px 7px;
+}
+.sky-go svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* Cinema: nothing but the picture */
+.cinema #hud,
+.cinema #sky-panel,
+.cinema #top-right-controls,
+.cinema #cam-menu,
+.cinema #tool-hotbar,
+.cinema #tool-strip,
+.cinema #controls-hint,
+.cinema #touch-pad,
+.cinema #toast {
+  display: none;
+}
+.cinema canvas {
+  cursor: none;
+}
+#cine-note {
+  position: fixed;
+  left: 50%;
+  bottom: 9%;
+  z-index: 40;
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  text-align: center;
+  padding: 7px 14px;
+  background: rgba(12, 17, 21, 0.6);
+  border-radius: 4px;
+  font-family: var(--cam-font);
+  font-size: 12.5px;
+  color: var(--lcd-text);
+  opacity: 0;
+  transform: translateX(-50%);
+  transition: opacity 0.5s ease;
+  pointer-events: none;
+}
+#cine-note.visible {
+  opacity: 1;
+}
+
 #top-right-controls {
   position: fixed;
   top: 14px;
@@ -282,13 +409,31 @@ body {
 
 #sound-btn,
 #pause-btn,
+#sky-btn,
+#cine-btn,
 #full-btn {
   min-width: 34px;
   padding: 5px 9px;
   font-size: 14px;
 }
-#pause-btn {
+#pause-btn,
+#sky-btn,
+#cine-btn {
   align-self: stretch;
+}
+#sky-btn svg,
+#cine-btn svg,
+.sky-kinds svg,
+.sky-go svg {
+  display: block;
+  width: 17px;
+  height: 17px;
+  margin: auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 #pause-btn svg {
   display: block;
@@ -603,37 +748,94 @@ body {
   font-weight: 700;
 }
 
-#formation-subbar {
+/* The tools, and over them what the one in hand offers */
+#tool-dock {
   position: fixed;
-  bottom: 102px;
+  bottom: 48px;
   left: 14px;
   z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: min(960px, calc(100vw - 28px));
+  pointer-events: none;
+}
+#tool-dock > * {
+  pointer-events: auto;
+}
+.menu-open #tool-dock {
+  max-width: min(960px, calc(100vw - 454px));
+}
+#tool-strip {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-width: 100%;
+  padding: 8px 10px;
+}
+#tool-strip.hidden {
+  display: none;
+}
+.strip-hint {
+  font-family: var(--cam-font);
+  font-size: 11.5px;
+  color: var(--lcd-value);
+}
+.strip-options,
+.strip-ranges {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 6px 8px;
 }
-#formation-subbar.hidden {
+.strip-options.empty {
   display: none;
 }
-.subbar-label {
+.strip-ranges {
+  gap: 6px 16px;
+}
+.strip-range {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--cam-font);
   font-size: 11.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  color: var(--lcd-value);
-  padding: 0 4px;
+  color: var(--lcd-muted);
+}
+.strip-range .seg-bar {
+  width: 96px;
 }
 .sub-btn {
   padding: 4px 10px;
   font-size: 12px;
 }
+.cam-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+.tool-gap {
+  width: 6px;
+}
+#undo-btn,
+#redo-btn {
+  padding: 5px 9px;
+}
+#undo-btn svg,
+#redo-btn svg {
+  display: block;
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 
 #tool-hotbar {
-  position: fixed;
-  bottom: 48px;
-  left: 14px;
-  z-index: 20;
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -844,8 +1046,7 @@ body {
 #look-btn,
 #full-btn[hidden],
 #touch-pad,
-#touch-pad.hidden,
-#brush-bar.hidden {
+#touch-pad.hidden {
   display: none;
 }
 
@@ -897,6 +1098,31 @@ body {
 .touch #full-btn {
   font-size: 18px;
 }
+.touch #top-right-controls {
+  gap: 5px;
+}
+.touch #sky-btn svg,
+.touch #cine-btn svg {
+  width: 21px;
+  height: 21px;
+}
+.touch #sky-panel {
+  top: calc(var(--top) + 48px);
+  left: auto;
+  right: var(--right);
+  z-index: 27;
+  width: min(360px, calc(100vw - 20px));
+}
+.touch .sky-kinds .cam-btn {
+  height: 42px;
+}
+.touch .day-bar {
+  height: 34px;
+}
+.touch .sky-go {
+  width: 42px;
+  height: 36px;
+}
 
 /* Tools: drawings, seven across the narrowest phone */
 .touch .tool-icon {
@@ -908,7 +1134,12 @@ body {
 .touch #look-btn {
   display: inline-flex;
 }
+.touch #tool-dock {
+  display: contents;
+}
 .touch #tool-hotbar {
+  position: fixed;
+  z-index: 20;
   left: 50%;
   bottom: var(--bottom);
   transform: translateX(-50%);
@@ -921,55 +1152,47 @@ body {
   height: 45px;
   padding: 0;
 }
-.touch #formation-subbar,
-.touch #brush-bar {
+.touch #tool-hotbar {
+  max-width: calc(100vw - 12px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.touch #tool-hotbar .cam-btn {
+  flex: 0 0 auto;
+}
+.touch #tool-hotbar .tool-gap {
+  flex: 0 0 2px;
+}
+.touch #tool-strip {
   position: fixed;
   z-index: 20;
   left: 50%;
-  bottom: calc(var(--bottom) + 66px);
+  bottom: calc(var(--bottom) + 64px);
   transform: translateX(-50%);
-  display: flex;
+  width: max-content;
+  max-width: calc(100vw - 12px);
+  gap: 5px;
+  padding: 5px 7px;
+}
+.touch .strip-hint {
+  display: none;
+}
+.touch .strip-options,
+.touch .strip-ranges {
   flex-wrap: nowrap;
-  align-items: center;
-  gap: 8px;
-  max-width: calc(100vw - 16px);
-  padding: 5px 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
-.touch #formation-subbar {
-  gap: 4px;
+.touch .strip-options > *,
+.touch .strip-ranges > * {
+  flex: 0 0 auto;
 }
-.touch #formation-subbar.hidden,
-.touch #brush-bar.hidden {
-  display: none;
-}
-.touch #formation-subbar .subbar-label {
-  display: none;
+.touch .strip-range .seg-bar {
+  width: 78px;
 }
 .touch .sub-btn {
-  height: 40px;
-  padding: 0 9px;
-}
-.touch #brush-bar .seg-wrap {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.touch #brush-bar .seg-bar {
-  flex: 1 1 104px;
-  min-width: 44px;
-}
-.touch #brush-bar .subbar-label {
-  white-space: nowrap;
-}
-@media (max-width: 480px) {
-  /* The tool is lit just below: its name can go when there is something else to say. */
-  .touch #brush-bar .subbar-label:has(~ .cam-btn:not([style*='none'])) {
-    display: none;
-  }
-}
-.touch #brush-bar .cam-btn {
   height: 38px;
-  padding: 0 10px;
-  white-space: nowrap;
+  padding: 0 11px;
 }
 
 /* What fingers do: said once */
@@ -1133,6 +1356,28 @@ body {
 .touch #toast {
   top: calc(var(--top) + 50px);
   width: max-content;
+}
+
+/* A narrow phone: the name of the menu gives way to its sign */
+@media (max-width: 480px) {
+  .touch .gpu-dot {
+    display: none;
+  }
+  .touch .hud-badge {
+    gap: 0;
+  }
+  .touch #top-right-controls {
+    gap: 4px;
+  }
+  .touch #menu-toggle-btn {
+    width: 44px;
+    padding: 0;
+    font-size: 0;
+  }
+  .touch #menu-toggle-btn::before {
+    content: '☰';
+    font-size: 17px;
+  }
 }
 
 /* On its side there is no height to spare: the menu goes to the right, and the tools between the thumbs */

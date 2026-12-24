@@ -62,7 +62,9 @@ import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
 import { ROCK_DETAIL_LAYER } from '../rocks/CliffRocksGPU.js';
 import type { RealLand } from '../sdf/realMap.js';
 import { REAL_SALT_DROP, SPRAY_SALT, valueNoise2D } from '../terrain/cliffGeology.js';
-import { fieldAt, fieldColour, grassHeight, grassPatches, HAY, HEDGE, meadowColour, patchTint, PLANTED_BELT, wildCover } from '../terrain/landCover.js';
+import { gustNode, leanNode, tremble, veer } from './wind.js';
+import type { Paint } from '../sculpt/paint.js';
+import { fieldAt, fieldColour, grassHeight, grassPatches, HAY, HEDGE, meadowColour, patchTint, PLANTED_BELT, type WildCover, wildCover } from '../terrain/landCover.js';
 import { FarScrub, HANDOVER } from './FarScrub.js';
 import { NearGrass } from './NearGrass.js';
 import { moundSprays, uprightSprays } from './sprays.js';
@@ -745,6 +747,7 @@ export class ProceduralGrass {
   private scrub: ScrubKit | null = null;
   private readonly makeMaterial: (kind: SpeciesKind, atlas: PlantAtlas, far?: boolean, sprays?: boolean) => MeshPhysicalNodeMaterial;
   private readonly farPlanted = new WeakMap<Mesh, PlantedSpecies>();
+  private paint: Paint | null = null;
   private readonly nearGrass: NearGrass;
   private strataAngleRad = 0;
 
@@ -782,7 +785,7 @@ export class ProceduralGrass {
     this.group.name = 'ProceduralCantabrianEcosystem';
     this.nearGrass = new NearGrass(
       { uSunDir, uTime, uWindSpeed, uWindDir, uWindStrength: this.uWindStrength, uHeightScale: this.uHeightScale, skyShader },
-      (x, y, z, ny, ao, curv) => evalVegetationSuitabilityCPU(x, y, z, ny, ao, curv, this.strataAngleRad, this.land),
+      (x, y, z, ny, ao, curv) => this.suits(x, y, z, ny, ao, curv),
     );
     this.group.add(this.nearGrass.group);
 
@@ -934,32 +937,11 @@ export class ProceduralGrass {
             : kind === 'plume'
               ? 0.56
               : 0.44;
-    const windFreqScale = kind === 'shrub' ? 0.6 : 1.0;
 
-    // Shared coherent rolling wind-wave field (used by BOTH vertex bend AND fragment normal/sheen wave!):
-    const evalWindWave = Fn(() => {
-      const wDir = normalize(uWindDir);
-      const waveSpeed = float(2.2).add(uWindSpeed.mul(1.85)).mul(windFreqScale);
-      const alongW = dot(instWorldPos.xz, wDir);
-      const acrossW = instWorldPos.x.mul(wDir.y.negate()).add(instWorldPos.z.mul(wDir.x));
-
-      const frontWarp = valueNoise2D(
-        instWorldPos.xz.mul(0.018).sub(wDir.mul(uTime.mul(0.08))),
-      ).mul(4.2);
-
-      const swellA = sin(alongW.mul(0.22).sub(uTime.mul(waveSpeed)).add(frontWarp))
-        .mul(0.5)
-        .add(0.5);
-      const swellB = sin(
-        alongW.mul(0.38).add(acrossW.mul(0.14)).sub(uTime.mul(waveSpeed.mul(1.42))).add(frontWarp.mul(0.65)),
-      )
-        .mul(0.5)
-        .add(0.5);
-      const rawWave = swellA.mul(0.72).add(swellB.mul(0.28));
-      return pow(clamp(rawWave, 0.0, 1.0), 2.15);
-    });
-
-    const windWaveNode = evalWindWave();
+    // The gusts that cross the meadow, the same for every plant (see wind.ts): they bend it, and turn it to the light.
+    const wDir = normalize(uWindDir);
+    const swinging = kind === 'fern' || kind === 'flower' || (woody && !far);
+    const windWaveNode = swinging ? leanNode(instWorldPos.xz, wDir, fadeJitter) : gustNode(instWorldPos.xz, wDir);
 
     // True Orthonormal Terrain-Slope Basis (T, B, N):
     // Aligns each plant naturally to the hill slope (`groundcover` 92% slope-hug, `meadow/fern/shrub` 72% slope-aligned!)
@@ -1017,25 +999,16 @@ export class ProceduralGrass {
         slopedPos.addAssign(plantRight.mul(reach.x).add(plantUp.mul(reach.y)).add(plantForward.mul(reach.z)).mul(even));
       }
 
-      // Coherent rolling wind wave displacement (calm troughs stand tall & upright; gusts sweep cleanly!)
-      const wDir = normalize(uWindDir);
-      const baseStrength = this.uWindStrength.mul(float(0.5).add(uWindSpeed.mul(0.55)));
-      const gustRipple = sin(uTime.mul(4.5).sub(dot(instWorldPos.xz, wDir).mul(0.48)).add(cardPhase))
-        .mul(0.08)
-        .mul(windWaveNode.add(0.1));
-
-      // Low static lean (0.04) so grass NEVER looks permanently flattened/aligned in calm intervals!
-      const wavePush = float(0.04).add(windWaveNode.mul(0.92)).add(gustRipple);
-      const bendQuad = uvY.mul(uvY);
+      // It gives way to the gusts, and trembles in them: stiff bushes slowly, each spray by itself; loose leaves quickly.
+      const baseStrength = this.uWindStrength.mul(uWindSpeed.mul(0.42).add(0.56));
+      const alive = max(windWaveNode, 0.0).mul(0.12).add(0.035);
+      const shiver = tremble(uTime, fadeJitter, cardPhase.mul(1.9).add(dot(instWorldPos.xz, vec2(2.3, 3.1))), kind === 'shrub' ? 0.42 : kind === 'upright' ? 0.5 : 0.7).mul(alive);
+      const wavePush = windWaveNode.mul(0.92).add(uWindSpeed.mul(0.12)).add(0.03).add(shiver);
+      const bendQuad = uvY.mul(uvY.mul(0.7).add(0.3));
       const effH = max(speciesHeight.mul(sY), 0.18);
-      const dispH = wavePush.mul(windAmp).mul(baseStrength).mul(effH).mul(bendQuad);
-
-      const crossSway = sin(uTime.mul(2.2).sub(dot(instWorldPos.xz, wDir).mul(0.22)).add(cardPhase.mul(0.4)))
-        .mul(windAmp * 0.14)
-        .mul(baseStrength)
-        .mul(effH)
-        .mul(bendQuad)
-        .mul(windWaveNode);
+      const reachOver = windAmp;
+      const dispH = wavePush.mul(reachOver).mul(baseStrength).mul(effH).mul(bendQuad);
+      const crossSway = dispH.mul(veer(instWorldPos.xz, uTime).mul(0.3)).add(shiver.mul(reachOver * 0.6).mul(effH).mul(bendQuad));
 
       const dX = wDir.x.mul(dispH).sub(wDir.y.mul(crossSway));
       const dZ = wDir.y.mul(dispH).add(wDir.x.mul(crossSway));
@@ -1068,7 +1041,7 @@ export class ProceduralGrass {
       'vFolHue',
     );
     const vCamDist = varying(length(instWorldPos.sub(cameraPosition)), 'vFolDist');
-    const vWindWave = varying(windWaveNode, 'vFolWindWave');
+    const vWindWave = varying(max(windWaveNode, 0.0), 'vFolWindWave');
 
     // --- 2. FRAGMENT STAGE: 2K PBR Atlas + Mipmap Alpha Preservation + Wind-Tilted Normals + Specular AA ---
     const picture = scrub ? scrubPicture(kind, hueTint, scaleY.div(max(scaleXZ, 0.01)), instWorldPos.xz, sprays) : null;
@@ -1521,7 +1494,7 @@ export class ProceduralGrass {
 
     const mounds = real ? new PlantList(maxShrub) : null;
     const uprights = new PlantList(real ? 1100 : 0);
-    const flowers = new PlantList(real && !scrubOnly ? 260 : 0);
+    const flowers = new PlantList(!this.scrub || scrubOnly ? 0 : this.paint?.any ? 2400 : real ? 260 : 0);
     const fronds = new PlantList(real && !scrubOnly ? 1100 : 0);
     let flowerCarry = 0.0;
     let mCount = 0;
@@ -1589,7 +1562,7 @@ export class ProceduralGrass {
       const p0y = posArr[i0 * 3 + 1];
       const p1y = posArr[i1 * 3 + 1];
       const p2y = posArr[i2 * 3 + 1];
-      const minTriY = real ? 6.5 - REAL_SALT_DROP : 6.5;
+      const minTriY = this.paint?.any ? 1.6 : real ? 6.5 - REAL_SALT_DROP : 6.5;
       if (p0y < minTriY && p1y < minTriY && p2y < minTriY) continue;
 
       const p0x = posArr[i0 * 3];
@@ -1618,12 +1591,13 @@ export class ProceduralGrass {
       const midAO = (aoArr[i0] + aoArr[i1] + aoArr[i2]) / 3.0;
       const midCurv = (curvArr[i0] + curvArr[i1] + curvArr[i2]) / 3.0;
 
-      const suit = evalVegetationSuitabilityCPU(midX, midY, midZ, midNy, midAO, midCurv, strataAngleRad, land);
+      const suit = this.suits(midX, midY, midZ, midNy, midAO, midCurv);
       if (suit < 0.14) continue;
 
       // Real maps read the patches the ground is painted with instead of the island's colonies.
-      const wild = real ? wildCover(midX, midZ) : null;
-      const grazed = land !== null && land.pasture(midX, midZ) > 0.5;
+      const byHand = this.paint?.any ? this.paint.at(midX, midZ) : 0;
+      const wild = real ? this.coverAt(midX, midZ) : null;
+      const grazed = land !== null && byHand === 0 && land.pasture(midX, midZ) > 0.5;
       const field = grazed ? fieldAt(midX, midZ) : null;
       const toHedge = field?.toHedge ?? 99;
       const haySeason = field !== null && field.tone > HAY;
@@ -1631,6 +1605,13 @@ export class ProceduralGrass {
       const colony: ColonySample = wild
         ? { heightBias: Math.max(wild.tall, wild.glade), shrubAffinity: 0.5, fernAffinity: wild.bracken, hueBias: hash21CPU(midX * 0.31, midZ * 0.31) }
         : sampleVoronoiColony2D(midX, midZ);
+      if (byHand && !wild) {
+        // The island's own rules, bent towards what was planted.
+        const own = this.coverAt(midX, midZ);
+        colony.shrubAffinity = own.heather > 0 ? 1 : 0;
+        colony.fernAffinity = own.bracken;
+        colony.heightBias = Math.max(colony.heightBias, own.glade * 0.6);
+      }
       const soilVigor = clamp01(
         0.74 + smoothstepCPU(-0.01, -0.22, midCurv) * 0.44 - smoothstepCPU(0.06, 0.3, midCurv) * 0.32,
       );
@@ -1671,7 +1652,7 @@ export class ProceduralGrass {
         const ptSuit =
           real && suit > 0.6 && area < 4.0
             ? suit // well inside a meadow: a metre away it is the same
-            : evalVegetationSuitabilityCPU(px, py, pz, ny, ao, curv, strataAngleRad, land);
+            : this.suits(px, py, pz, ny, ao, curv);
         if (ptSuit < minPointSuit) return null;
 
         return { px, py, pz, nx, ny, nz, ao, ptSuit };
@@ -1786,7 +1767,7 @@ export class ProceduralGrass {
           : toHedge < HEDGE + Math.sqrt(area * 2)
             ? 2.2
             : 0.0;
-      if (shrubColonyGate > 0.04 && (real || (midY > 8.5 && midNy >= 0.8))) {
+      if (shrubColonyGate > 0.04 && (real || byHand || (midY > 8.5 && midNy >= 0.8))) {
         shrubCarry += area * targetShrubPerM2 * (real ? Math.sqrt(suit) : suit) * shrubColonyGate * 1.38;
         const emitS = Math.floor(shrubCarry);
         shrubCarry -= emitS;
@@ -1797,7 +1778,7 @@ export class ProceduralGrass {
           const r2 = hash21CPU(pt.px * 1.31 + 26.8, pt.pz * 2.93 + 5.5);
           if (land) {
             const shelter = land.shelter(pt.px, pt.pz);
-            const grown = grazed ? hedgePlant(pt.px, pt.pz) : scrubPlant(pt.px, pt.pz, wildCover(pt.px, pt.pz), shelter);
+            const grown = grazed ? hedgePlant(pt.px, pt.pz) : scrubPlant(pt.px, pt.pz, this.coverAt(pt.px, pt.pz), shelter);
             // Thin soil at the edge of bare rock keeps it small.
             const soil = 0.5 + 0.5 * smoothstepCPU(0.12, 0.55, pt.ptSuit);
             const len = 1 / Math.hypot(pt.nx + grown.leanX, pt.ny, pt.nz + grown.leanZ);
@@ -1836,16 +1817,17 @@ export class ProceduralGrass {
         }
       }
 
-      if (land && !scrubOnly) {
+      const blooming = byHand !== 0 && this.paint!.flowers(midX, midZ);
+      if ((land || blooming) && !scrubOnly) {
         const place = !grazed ? 'wild' : toHedge < HEDGE + 1.5 ? 'hedge' : 'meadow';
-        const often = place === 'hedge' ? 0.12 : place === 'wild' ? 0.06 : haySeason ? 0.05 : 0;
-        flowerCarry += area * often * suit * flowerGroup(midX, midZ) * densityScale;
+        const often = blooming ? 1.5 : place === 'hedge' ? 0.12 : place === 'wild' ? 0.06 : haySeason ? 0.05 : 0;
+        flowerCarry += area * often * suit * (blooming ? 0.45 + 0.9 * flowerGroup(midX, midZ) : flowerGroup(midX, midZ)) * densityScale;
         const emitK = Math.floor(flowerCarry);
         flowerCarry -= emitK;
         for (let k = 0; k < emitK && !flowers.full; k++) {
           const pt = samplePoint(k * 27.1 + t * 0.37 + 4.9, k * 12.7 + 6.6, 0.03, 0.78, 0.3);
           if (!pt) continue;
-          const grown = flowerPlant(pt.px, pt.pz, place, wildCover(pt.px, pt.pz), land.shelter(pt.px, pt.pz));
+          const grown = flowerPlant(pt.px, pt.pz, place, this.coverAt(pt.px, pt.pz), land?.shelter(pt.px, pt.pz) ?? 0.5, blooming);
           const chance = hash21CPU(pt.px * 1.77 + 2.4, pt.pz * 2.09 + 8.1);
           flowers.add(pt, chance * Math.PI * 2.0, grown.scaleXZ, grown.scaleY, grown.species + 0.02 + chance * 0.96, chance);
           expandBounds(pt.px, pt.py, pt.pz);
@@ -1857,8 +1839,8 @@ export class ProceduralGrass {
         ? grazed
           ? 0.0
           : (0.1 + 0.55 * wild.bracken) * (1.0 - 0.95 * wild.thick)
-        : smoothstepCPU(0.05, -0.14, midCurv) * smoothstepCPU(0.32, 0.82, colony.fernAffinity);
-      if (fernHollowGate > 0.06 && (real || midY > 9.5)) {
+        : (byHand ? 1 : smoothstepCPU(0.05, -0.14, midCurv)) * smoothstepCPU(0.32, 0.82, colony.fernAffinity);
+      if (fernHollowGate > 0.06 && (real || byHand || midY > 9.5)) {
         fernCarry += area * targetFernPerM2 * suit * fernHollowGate * 1.45;
         const emitF = Math.floor(fernCarry);
         fernCarry -= emitF;
@@ -2163,6 +2145,22 @@ export class ProceduralGrass {
   }
 
   /** Pictures and shapes of the plants of real maps. Call before `setRealGround`. */
+  /** What was planted by hand. */
+  public setPaint(paint: Paint): void {
+    this.paint = paint;
+    this.nearGrass.paint = paint;
+  }
+
+  private suits(x: number, y: number, z: number, ny: number, ao: number, curv: number): number {
+    const own = evalVegetationSuitabilityCPU(x, y, z, ny, ao, curv, this.strataAngleRad, this.land);
+    return this.paint?.any ? this.paint.suits(x, y, z, ny, own) : own;
+  }
+
+  private coverAt(x: number, z: number): WildCover {
+    const own = wildCover(x, z);
+    return this.paint?.any ? this.paint.cover(x, z, own) : own;
+  }
+
   public async loadScrub(): Promise<void> {
     if (this.scrub) return;
     const loader = new TextureLoader();

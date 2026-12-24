@@ -59,6 +59,8 @@ import {
 
 import { bedCoords, bedRelief } from './rockBeds.js';
 import type { MapId } from '../core/maps.js';
+import { Paint } from '../sculpt/paint.js';
+import type { Stream } from '../sculpt/streams.js';
 import { groundMask, type RealLand } from './realMap.js';
 
 export * from './karstTypes.js';
@@ -236,9 +238,13 @@ function sampleLUT3D(lut: Float32Array, x: number, y: number, z: number): number
 export interface WorldPatch {
   mapId: MapId;
   hmap: Float32Array;
+  /** Where the ground has other heights, for the beaches and meadows of real maps. */
+  ground: DirtyBoundsXZ | null;
   modifiers: KarstModifier[];
   /** The 3D volume was wiped before the block below was written. */
   deltaReset: boolean;
+  /** Null while nothing new has been planted. */
+  paint: { data: Float32Array; wet: Uint8Array } | null;
   /** Block of whole columns of the 3D volume. */
   delta: { ix: number; iz: number; nx: number; nz: number; data: Float32Array } | null;
   deltaMask: Uint8Array;
@@ -279,12 +285,19 @@ export class KarstSDFWorld {
   // Dark angular wet intertidal sea skerries (escollos negros) across Puente del Diablo, Playa del Silencio & Bufones
   public skerries: KarstSkerryFootprint[] = [];
   private skerryCache: CachedSkerryEntry[] = [];
+  /** Running water. Each one is replaced, never changed. */
+  public streams: Stream[] = [];
+  /** Plants set and cleared by hand. */
+  public readonly paint = new Paint();
+  private paintSent = true;
   /** Bumped by every edit; lets autosave / UI detect changes without hooks in each tool. */
   public revision = 0;
 
   /** 3D volume changed since the last patch: cells [min x, max x, min z, max z], and whether it was wiped. */
   private readonly deltaTouched = [1e9, -1, 1e9, -1];
   private deltaWiped = false;
+  /** Where `follow` has been called since the last patch. */
+  private followed: DirtyBoundsXZ | null = null;
 
   /** `blank`: leave it empty, for a copy that will be filled in with patches. */
   constructor(blank = false) {
@@ -308,8 +321,10 @@ export class KarstSDFWorld {
     const patch: WorldPatch = {
       mapId: this.mapId,
       hmap: this.hmap,
+      ground: this.followed,
       modifiers: this.modifiers,
       deltaReset: this.deltaWiped,
+      paint: this.paintSent ? null : { data: this.paint.data, wet: this.paint.wet },
       delta,
       deltaMask: this.deltaChunkMask,
       deltaMinY: this.deltaChunkMinY,
@@ -318,13 +333,86 @@ export class KarstSDFWorld {
     };
     this.deltaTouched.splice(0, 4, 1e9, -1, 1e9, -1);
     this.deltaWiped = false;
+    this.followed = null;
+    this.paintSent = true;
     return patch;
+  }
+
+  /** Beaches, meadows and spray of real maps as the ground is now, in an area or everywhere. */
+  public follow(b: DirtyBoundsXZ = { minX: -SDF_HALF_XZ, maxX: SDF_HALF_XZ, minZ: -SDF_HALF_XZ, maxZ: SDF_HALF_XZ }): void {
+    if (!this.land) return;
+    this.revision++;
+    this.land.follow((x, z) => this.sampleBaseHeight2D(x, z), b);
+    const f = this.followed;
+    this.followed = f
+      ? { minX: Math.min(f.minX, b.minX), maxX: Math.max(f.maxX, b.maxX), minZ: Math.min(f.minZ, b.minZ), maxZ: Math.max(f.maxZ, b.maxZ) }
+      : { ...b };
+  }
+
+  /** The beds and banks of the streams there are. Returns the area where they are others than before, or null. */
+  public wetBeds(): DirtyBoundsXZ | null {
+    const area = this.paint.setStreams(this.streams, this.hmap);
+    if (area) this.planted();
+    return area;
+  }
+
+  /** Gives other heights to a rectangle of the ground's grid. Returns the area it covers. */
+  public setGround(ix: number, iz: number, w: number, h: number, y: Float32Array): DirtyBoundsXZ {
+    this.revision++;
+    for (let j = 0; j < h; j++) this.hmap.set(y.subarray(j * w, (j + 1) * w), (iz + j) * SDF_HMAP_RES + ix);
+    const cell = SDF_WORLD_XZ / (SDF_HMAP_RES - 1);
+    return {
+      minX: -SDF_HALF_XZ + (ix - 1) * cell,
+      maxX: -SDF_HALF_XZ + (ix + w) * cell,
+      minZ: -SDF_HALF_XZ + (iz - 1) * cell,
+      maxZ: -SDF_HALF_XZ + (iz + h) * cell,
+    };
+  }
+
+  /** Something has been planted or cleared, or everything is `other`. */
+  public planted(other?: Float32Array): void {
+    this.revision++;
+    this.paintSent = false;
+    if (!other) return;
+    this.paint.data.set(other);
+    this.paint.refresh();
+  }
+
+  private clearPaint(): void {
+    if (!this.paint.any) return;
+    this.paint.clear();
+    this.planted();
+  }
+
+  /** Gives other contents to whole columns of the 3D volume. */
+  public setVolume(ix: number, iz: number, nx: number, nz: number, data: Float32Array): void {
+    this.revision++;
+    const row = nx * DELTA_NY;
+    for (let k = 0; k < nz; k++) this.deltaSDF.set(data.subarray(k * row, (k + 1) * row), (iz + k) * DELTA_PLANE + ix * DELTA_NY);
+    const cell = SDF_WORLD_XZ / (DELTA_NX - 1);
+    const at = (i: number): number => -SDF_HALF_XZ + i * cell;
+    this.markDeltaBounds(at(ix), at(ix + nx - 1), at(iz), at(iz + nz - 1));
+  }
+
+  /** Puts these arches, stacks, reefs and streams in place of those there are. */
+  public setThings(modifiers: KarstModifier[], skerries: KarstSkerryFootprint[], streams: Stream[]): void {
+    this.revision++;
+    this.modifiers = modifiers.slice();
+    this.skerries = skerries.slice();
+    this.streams = streams.slice();
+    this.syncSkerryCache();
   }
 
   public applyPatch(p: WorldPatch): void {
     this.mapId = p.mapId;
     this.hmap.set(p.hmap);
+    if (p.ground) this.land?.follow((x, z) => this.sampleBaseHeight2D(x, z), p.ground);
     this.modifiers = p.modifiers;
+    if (p.paint) {
+      this.paint.data.set(p.paint.data);
+      this.paint.wet.set(p.paint.wet);
+      this.paint.refresh();
+    }
     if (p.deltaReset) this.deltaSDF.fill(0);
     if (p.delta) {
       const { ix, iz, nx, nz, data } = p.delta;
@@ -413,7 +501,7 @@ export class KarstSDFWorld {
     const reef = smoothstep(5.0, 2.0, h) * smoothstep(-8.0, -3.5, h) * 0.75;
     const spray = h > 0.5 ? this.land.spray(x, h, z) : 0.0;
     const foot = spray > 0.0 ? smoothstep(0.05, 0.45, spray) * smoothstep(0.985, 0.93, this.slopeCos(x, z)) * 0.9 : 0.0;
-    return (1.0 - this.land.beach(x, z)) * Math.max(reef, foot);
+    return (1.0 - this.land.beach(x, z)) * Math.max(reef, foot) * this.paint.rugged(x, z);
   }
 
   /** Height of the rock or beach one would step on where the ground is not steep, sculpted or not. */
@@ -502,6 +590,8 @@ export class KarstSDFWorld {
     this.fillIsolatedPuddlesInHmap();
 
     this.wipeDelta();
+    this.streams = [];
+    this.clearPaint();
 
     // Always the same shapes, or the map could not be put back as it came.
     let shape = 0;
@@ -589,6 +679,8 @@ export class KarstSDFWorld {
     this.wipeDelta();
     this.modifiers = [];
     this.skerries = [];
+    this.streams = [];
+    this.clearPaint();
     this.syncSkerryCache();
   }
 
@@ -598,7 +690,7 @@ export class KarstSDFWorld {
    */
   /** Live views of everything that defines the editable world (see core/sceneIO.ts). */
   public exportSnapshot(): KarstWorldSnapshot {
-    return { hmap: this.hmap, deltaSDF: this.deltaSDF, modifiers: this.modifiers, skerries: this.skerries };
+    return { hmap: this.hmap, deltaSDF: this.deltaSDF, modifiers: this.modifiers, skerries: this.skerries, streams: this.streams, paint: this.paint.data };
   }
 
   /** The ground as it is now, unaffected by later edits. */
@@ -636,6 +728,15 @@ export class KarstSDFWorld {
       const px = -SDF_HALF_XZ + (c % DELTA_NX) * column;
       const pz = -SDF_HALF_XZ + Math.floor(c / DELTA_NX) * column;
       mark(px - column, px + column, pz - column, pz + column);
+    }
+
+    if (before.paint) {
+      for (let i = 0; i < before.paint.length; i++) {
+        if (this.paint.data[i] === before.paint[i]) continue;
+        const px = -SDF_HALF_XZ + (i % SDF_HMAP_RES) * step;
+        const pz = -SDF_HALF_XZ + Math.floor(i / SDF_HMAP_RES) * step;
+        mark(px, px, pz, pz);
+      }
     }
 
     const now = new Map(this.modifiers.map((m) => [JSON.stringify(m), m]));
@@ -682,6 +783,9 @@ export class KarstSDFWorld {
     }
     this.modifiers = snap.modifiers.map((m) => ({ ...m }));
     this.skerries = snap.skerries.map((k) => ({ ...k }));
+    this.streams = snap.streams?.slice() ?? [];
+    if (snap.paint) this.planted(snap.paint);
+    else this.clearPaint();
     this.syncSkerryCache();
   }
 
@@ -1816,7 +1920,7 @@ export class KarstSDFWorld {
     // plus real 3D stepped karst lapiaz relief (0.36 floor) on high rocky crowns & headlands (y > 6.5 m)
     // while keeping low sandy beaches (baseH < 5.4 m) completely smooth!
     const shoulderMask = smoothstep(0.86, 0.52, approxNormalY);
-    const flatBeachMask = smoothstep(2.4, 5.4, baseH);
+    const flatBeachMask = smoothstep(2.4, 5.4, baseH) * this.paint.rugged(x, z);
     const highCrownMask = smoothstep(6.5, 13.0, y) * smoothstep(6.0, 11.0, baseH);
     const topRockFloor = 0.14 + 0.28 * highCrownMask;
     const cliffElevMask = smoothstep(1.4, 4.4, y) * flatBeachMask * (topRockFloor + (1.0 - topRockFloor) * shoulderMask);
@@ -2062,7 +2166,7 @@ export class KarstSDFWorld {
           const gzH = (this.sampleBaseHeight2D(wx, wz + 2.2) - this.sampleBaseHeight2D(wx, wz - 2.2)) * 0.227;
           const approxNormalY = 1.0 / Math.sqrt(1.0 + gxH * gxH + gzH * gzH);
           const shoulderMask = smoothstep(0.84, 0.52, approxNormalY);
-          const flatBeachMask = smoothstep(2.8, 6.2, baseH);
+          const flatBeachMask = smoothstep(2.8, 6.2, baseH) * this.paint.rugged(wx, wz);
           // Let genuine 3D angular karst fracture reach high rocky crowns & headlands (0.42 floor above 7 m)
           // so cliff tops & ridges break into sharp natural limestone silhouettes instead of inflated Perlin domes!
           const highCrownMask = smoothstep(6.8, 13.5, baseH);
@@ -2256,7 +2360,7 @@ export class KarstSDFWorld {
         const wall = smoothstep(0.92, 0.7, c);
         const reef = this.reefMask(wx, wz, h);
         const mask =
-          Math.max(wall, reef, onMod ? 0.8 : 0.0) * strength * (this.land ? this.land.relief(wx, wz) : 1.0);
+          Math.max(wall, reef, onMod ? 0.8 : 0.0) * strength * (this.land ? this.land.relief(wx, wz) : 1.0) * this.paint.rugged(wx, wz);
         if (mask < 0.02) continue;
         // Small steps need the fine mesh; they end before the coarse one that starts at the limit of the square.
         const fine =

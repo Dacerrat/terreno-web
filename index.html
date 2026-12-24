@@ -45,6 +45,12 @@
         <button type="button" class="cam-btn lang-btn" data-lang="es" title="Español">ES</button>
       </div>
       <button type="button" id="full-btn" class="cam-btn" title="Full screen" hidden>⛶</button>
+      <button type="button" id="sky-btn" class="cam-btn" aria-expanded="false" aria-controls="sky-panel" title="Weather, hour and sea">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.2 7.4a3.6 3.6 0 0 1 6.6-1.2M10.6 1.6v1.3M4.9 4l.9.9M16.4 4l-.9.9" /><path d="M8 20h8.6a3.5 3.5 0 0 0 .5-6.95A4.9 4.9 0 0 0 8 12.3 3.85 3.85 0 0 0 8 20z" /></svg>
+      </button>
+      <button type="button" id="cine-btn" class="cam-btn" title="Cinema mode: only the picture (H)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h12.5v11H3zM15.5 11l5.5-3.2v9.4L15.5 14" /></svg>
+      </button>
       <button type="button" id="pause-btn" class="cam-btn" aria-pressed="false" title="Pause (P)">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path class="bars" d="M3.5 2h3.2v12H3.5zM9.3 2h3.2v12H9.3z" /><path class="play" d="M4 1.8 13.4 8 4 14.2z" /></svg>
       </button>
@@ -64,13 +70,12 @@
 
       <div class="lcd-cavity cam-menu-lcd">
         <div class="lcd-titlebar cam-menu-head">
-          <span id="cam-menu-title">Terrain &amp; Brush</span>
-          <span id="cam-menu-page">1 / 8</span>
+          <span id="cam-menu-title">Terrain &amp; Plants</span>
+          <span id="cam-menu-page">1 / 7</span>
         </div>
         <div class="cam-menu-body">
           <nav id="cam-menu-tabs" class="cam-tab-rail" aria-label="Categories">
-            <button type="button" class="tab-btn tab-active" data-tab="terrain" title="Terrain &amp; Brush">BRSH</button>
-            <button type="button" class="tab-btn" data-tab="formations" title="Formations &amp; Caves">FORM</button>
+            <button type="button" class="tab-btn tab-active" data-tab="terrain" title="Terrain &amp; Plants">LAND</button>
             <button type="button" class="tab-btn" data-tab="map" title="Map">MAP</button>
             <button type="button" class="tab-btn" data-tab="atmo" title="Weather &amp; Time of Day">SKY</button>
             <button type="button" class="tab-btn" data-tab="water" title="Sea Options">SEA</button>
@@ -88,16 +93,7 @@
       <div class="knurl-strip" aria-hidden="true"></div>
     </aside>
 
-    <div id="formation-subbar" class="worn-chassis hidden" role="toolbar" aria-label="Formation type">
-      <span class="edge-chip-tl" aria-hidden="true"></span>
-      <span id="subbar-label" class="subbar-label">Type:</span>
-      <button type="button" class="cam-btn sub-btn active" data-formation="arch">Arch (2 clicks)</button>
-      <button type="button" class="cam-btn sub-btn" data-formation="spire">Sea Stack</button>
-      <button type="button" class="cam-btn sub-btn" data-formation="blowhole">Blowhole</button>
-      <button type="button" class="cam-btn sub-btn" data-formation="islet">Islet</button>
-      <button type="button" class="cam-btn sub-btn" data-formation="grotto">Sea Cave</button>
-    </div>
-
+    <div id="tool-dock">
     <div id="tool-hotbar" class="worn-chassis" role="toolbar" aria-label="Terrain tools">
       <span class="edge-chip-tl" aria-hidden="true"></span>
       <span class="edge-chip-br" aria-hidden="true"></span>
@@ -108,6 +104,14 @@
       <button type="button" class="cam-btn tool-btn" data-tool="flatten" title="Flatten plateaus or beaches (Shift: Beach level)"><svg class="tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 21h4l3-6h6l3 6h4"/><path d="M12 3v8M8.5 7.5 12 11l3.5-3.5"/></svg><span class="tool-name">Flatten</span></button>
       <button type="button" class="cam-btn tool-btn" data-tool="overhang" title="Sculpt 3D overhangs (Shift: Carve cave)"><svg class="tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 21V9l5-5h9l6 5v12h-6c0-5-1.5-8-4-8s-4 3-4 8z"/></svg><span class="tool-name">Caves / 3D</span></button>
       <button type="button" class="cam-btn tool-btn" data-tool="formation" title="Place geological formations"><svg class="tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 21V10c0-4 3-6 6.5-6S15 6 15 10v11h-4v-8c0-3-5-3-5 0v8z"/><path d="m18 21 .800-11 2.2 1.5L22 21z"/></svg><span class="tool-name">Formations ▸</span></button>
+      <button type="button" class="cam-btn tool-btn" data-tool="shape"><svg class="tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 20 9 6l3 5 3-3 7 12z"/><path d="M9 6c0 4-2 5-2 8s2 3 2 6M15 8c0 3 2 4 2 7"/></svg><span class="tool-name"></span></button>
+      <button type="button" class="cam-btn tool-btn" data-tool="landform"><svg class="tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m2 20 6.5-12 4 7 2.500-4L22 20z"/><path d="m6.700 11.500 1.800 1.500 1.700-1.700"/></svg><span class="tool-name"></span></button>
+      <button type="button" class="cam-btn tool-btn" data-tool="water"><svg class="tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3c5 2 1 5 5 7s6 0 7 4-2 4 1 7"/><path d="M10 3c4 2 1 4 4 6s7 1 7 6-1 3 0 6"/></svg><span class="tool-name"></span></button>
+      <button type="button" class="cam-btn tool-btn" data-tool="plants"><svg class="tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21v-9"/><circle cx="12" cy="7" r="2.200"/><path d="M12 4.800c0-3-4-2-3 .5-3-.5-3 3.200 0 3-1 2.700 3 3.200 3 .9 0 2.300 4 1.800 3-.9 3 .2 3-3.500 0-3 1-2.500-3-3.500-3-.5z"/><path d="M12 19c-3 0-5-1.500-6-4 3 0 5 1 6 4zM12 21c2.500 0 4.500-1 5.500-3.500-2.700 0-4.700 1-5.500 3.500z"/></svg><span class="tool-name"></span></button>
+      <span class="tool-gap" aria-hidden="true"></span>
+      <button type="button" id="undo-btn" class="cam-btn" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5 4 10l5 5"/><path d="M4 10h10a6 6 0 0 1 0 12h-3"/></svg></button>
+      <button type="button" id="redo-btn" class="cam-btn" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 5 5-5 5"/><path d="M20 10H10a6 6 0 0 0 0 12h3"/></svg></button>
+    </div>
     </div>
 
     <div id="controls-hint">

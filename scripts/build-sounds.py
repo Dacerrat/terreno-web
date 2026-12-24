@@ -18,7 +18,7 @@ import wave
 from pathlib import Path
 
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
+from scipy.ndimage import gaussian_filter1d, median_filter
 from scipy.signal import butter, istft, resample_poly, sosfiltfilt, stft
 
 RATE = 48000
@@ -48,9 +48,9 @@ SOURCES = {
     174888: ("toiletrolltube", "110713_01 seagulls (8)"), 174899: ("toiletrolltube", "110717_02 (4) seagull"),
     174902: ("toiletrolltube", "110728_01 (3) seagull"), 331685: ("LouisDirector", "GullsChatter"),
     134772: ("kvgarlic", "CricketFallEveningNov2011"), 263865: ("ceich93", "cricket"), 268866: ("cydon", "Cricket"),
-    160999: ("Mafon2", "rain"), 167034: ("soundrecorder7", "Light Rain"), 320063: ("macdaddyno1", "Heavy rain"), 323427: ("Sevin7", "rainfall"),
+    265627: ("director89", "Rain-Atmo"), 319403: ("Tito Lahaye", "tropical rain 2"), 320063: ("macdaddyno1", "Heavy rain"), 323427: ("Sevin7", "rainfall"),
+    418165: ("toiledejouy84", "2016-12-23 Colombia rainstorm"),
     328995: ("davenatale", "Rain in Discovery Park"), 379340: ("Leafs67", "Rain In An English Garden"), 382582: ("macdaddyno1", "Heavy rain close up"),
-    50058: ("vibe_crc", "rain_session_13sec_2007"),
     2689: ("Pingel", "th_loud"), 178632: ("obhas", "Thunder at Azaruja, 1st Aug 2003"), 186907: ("Rowy101", "Lightning direct hit"),
     187772: ("csengeri", "6th May 2013 distant thunder"), 191992: ("pyer75", "thunder"), 200990: ("rayjensen", "thunder-crack"),
     236996: ("supercell10", "Thunder distant"), 242013: ("Samulis", "Thunder Powerful"), 242015: ("Samulis", "Thunder Long 1"),
@@ -166,6 +166,18 @@ def bed(n, a, b, low=45, high=None, seconds=1.6, amount=0.85, rate=1.0, blend=1.
     return loop(even(x, seconds, amount), blend)
 
 
+def soft(x, most=6.0, ring=5.0):
+    """Rain on grass and leaves is a hush without hard hits: what jumps out of it for an instant, or rings, is held back (dB)."""
+    f, t, z = stft(x, RATE, nperseg=1024, noverlap=768)
+    m = 20 * np.log10(np.abs(z) + 1e-9)
+    usual = median_filter(m, size=(1, 141), mode="nearest")
+    over = m - usual
+    held = usual + np.where(over > most, most + (over - most) * 0.12, over)
+    around = median_filter(held, size=(25, 1), mode="nearest") + most + ring
+    held = np.where(held > around, around + (held - around) * 0.12, held)
+    return istft(z * 10 ** ((held - m) / 20), RATE, nperseg=1024, noverlap=768)[1][: len(x)]
+
+
 def loudness(x, whole=False):
     """Loudest half second, or the whole of a loop."""
     if whole:
@@ -245,9 +257,10 @@ def groups():
     drops = clean(cut(clip(249806), "highpass", 250), 0.8, 0.0)
     yield "drip", False, 48, singles(drops, 7)
     yield "grinding", True, 56, [bed(164764, 1.4, 8.0, 70, seconds=0.6, blend=1.4)]
-    yield "rainSoft", True, 48, [bed(379340, 0.4, 23.4, 120), bed(167034, 0.4, 25.8, 200)]
-    yield "rainMid", True, 48, [bed(328995, 0.4, 28.0, 160), bed(323427, 0.1, 11.3, 160)]
-    yield "rainHard", True, 56, [bed(382582, 0.1, 9.8, 90), bed(160999, 0.4, 7.4, 110, blend=1.2), bed(320063, 0.4, 14.5, 160)]
+    # In gardens, woods and open country: neither roofs nor puddles, which give away that there is something else underneath.
+    yield "rainSoft", True, 48, [soft(bed(379340, 0.4, 23.4, 150)), soft(bed(328995, 0.4, 28.0, 160))]
+    yield "rainMid", True, 48, [soft(bed(265627, 0.4, 28.6, 160)), soft(bed(323427, 0.1, 11.3, 160))]
+    yield "rainHard", True, 56, [soft(bed(320063, 0.4, 14.5, 160)), soft(bed(319403, 0.4, 14.9, 220)), soft(bed(418165, 0.4, 16.0, 170))]
     yield "thunderNear", False, 72, [thunder(253953, 1.75, 17.5, tidy=0.3), thunder(178632, 1.95, 15.0), thunder(243778, 0.9, 18.0), thunder(186907, 5.2, 21.0), thunder(191992, 1.45, 19.0, tidy=0.3), thunder(2689, 0.25, 11.0), thunder(394959, 0.3, 12.5)]
     yield "thunderMid", False, 64, [thunder(397952, 0.25, 17.0, tidy=0.2), thunder(347855, 0.15, 17.0, tidy=0.3), thunder(200990, 0.35, 20.0), thunder(242013, 0.0, 10.0, start=0.05)]
     yield "thunderFar", False, 56, [thunder(347562, 0.3, 17.0, tidy=0.3, start=0.4), thunder(414064, 0.4, 15.0, tidy=0.0, start=0.6), thunder(187772, 2.4, 18.0, start=0.5), thunder(242015, 0.2, 16.0, start=0.8), thunder(236996, 1.0, 13.0, start=0.5)]

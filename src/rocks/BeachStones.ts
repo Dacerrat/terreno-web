@@ -8,6 +8,7 @@ import {
 } from 'three';
 import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
 import type { MeshStandardNodeMaterial } from 'three/webgpu';
+import type { StreamStone } from '../sculpt/streamShapes.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import { PEBBLE_REACH, shingleBank, STONE_REACH, valueNoiseAt } from '../terrain/landCover.js';
 import { ROCK_DETAIL_LAYER } from './CliffRocksGPU.js';
@@ -87,6 +88,11 @@ export class BeachStones {
     this.invalidate();
   }
 
+  /** Those that lie in the streams, on any map. */
+  public setStreamStones(stones: StreamStone[]): void {
+    this.blocks.setStreamStones(stones);
+  }
+
   /** The ground changed: lay the stones again. */
   public invalidate(): void {
     this.cells.clear();
@@ -126,9 +132,11 @@ export class BeachStones {
 
   /** Once per frame. Cheap unless the camera moved to another cell. */
   public update(camPos: Vector3, enabled: boolean): void {
-    this.group.visible = enabled && this.world !== null;
+    this.group.visible = enabled && (this.world !== null || this.blocks.hasStreamStones);
     if (!this.group.visible) return;
     this.blocks.update(camPos);
+    this.stones.visible = this.driftline.group.visible = this.world !== null;
+    if (!this.world) return;
     this.driftline.update(camPos);
     this.stones.visible = this.small.length === SHAPES.length && camPos.y < STONE_REACH + 6;
     if (!this.stones.visible) return;

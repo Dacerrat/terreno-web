@@ -8,7 +8,7 @@
  */
 export class DynamicResolution {
   /** Current scale applied on top of the device pixel ratio (1 = native). */
-  public scale = 1;
+  public scale: number;
 
   private readonly targetFps: number;
   private readonly minScale: number;
@@ -20,13 +20,14 @@ export class DynamicResolution {
   private holdUntil = 0;
   private lastRaiseAt = -Infinity;
 
-  constructor(targetFps = 60, minScale = 0.6) {
+  constructor(targetFps = 60, minScale = 0.6, private readonly start = 1) {
     this.targetFps = targetFps;
     this.minScale = minScale;
+    this.scale = start;
   }
 
   public reset(): void {
-    this.scale = 1;
+    this.scale = this.start;
     this.windowStart = -1;
     this.goodWindows = 0;
     this.holdUntil = 0;

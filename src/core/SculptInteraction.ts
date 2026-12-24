@@ -15,7 +15,13 @@ import {
 import type { KarstTerrainMesh } from '../sdf/KarstTerrainMesh.js';
 import type { TerrainGPU } from '../terrain/TerrainGPU.js';
 import type { TerrainMesh } from '../terrain/TerrainMesh.js';
+import { L } from './i18n.js';
 import type { AtmosphereState } from './state.js';
+import { dab } from '../sculpt/brushes.js';
+import type { History } from '../sculpt/History.js';
+import type { Landscaper } from '../sculpt/Landscaper.js';
+import type { PathGhost } from '../sculpt/PathGhost.js';
+import type { Waterways } from '../sculpt/Waterways.js';
 import type { TerrainSync } from './TerrainSync.js';
 
 export interface SculptInteractionDeps {
@@ -30,7 +36,16 @@ export interface SculptInteractionDeps {
   stoneArches: StoneArchManager;
   sunLighting: SunLighting;
   sync: TerrainSync;
+  history: History;
+  landscaper: Landscaper;
+  ghost: PathGhost;
+  waterways: Waterways;
+  /** Something the tool could not do, in a few words. */
+  say: (text: string) => void;
 }
+
+/** Landforms that follow a line drawn on the ground; the others are placed with a click. */
+const DRAWN = ['range', 'headland', 'valley'];
 
 /**
  * Pointer handling for every terrain tool: CPU SDF picking, 2-click stone arches, spires (farallones),
@@ -40,6 +55,8 @@ export class SculptInteraction {
   /** Re-run the cursor pick on the next frame (camera moved, pointer moved, resize...). */
   public rayPickDirty = true;
   public isSculpting = false;
+  /** No tool works, and nothing shows where one would. */
+  public asleep = false;
 
   private isDrawingArch = false;
   private archStartPoint: Vector3 | null = null;
@@ -60,6 +77,10 @@ export class SculptInteraction {
   private pointerInside = false;
   private captureStrokePending = false;
   private cursorPressedSmooth = 0.0;
+  /** The line of the landform being drawn. */
+  private path: [number, number][] | null = null;
+  /** Where the brush was in the last dab. */
+  private readonly dabbed = new Vector3();
 
   constructor(private readonly d: SculptInteractionDeps) {}
 
@@ -82,15 +103,16 @@ export class SculptInteraction {
     const domEl = this.d.renderer.domElement;
     domEl.addEventListener('contextmenu', (e) => e.preventDefault());
     window.addEventListener('keydown', (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && this.isDrawingArch) {
-        this.cancelArchPlacement();
+      if (e.key === 'Escape') {
+        if (this.isDrawingArch) this.cancelArchPlacement();
+        this.dropPath();
       }
     });
     // Fingers come through `touchControls.ts`, which knows whether they are looking around or sculpting.
     const mouse = (f: (e: PointerEvent) => void) => (e: PointerEvent): void => {
       if (e.pointerType !== 'touch') f(e);
     };
-    domEl.addEventListener('pointermove', mouse((e) => this.aim(e.clientX, e.clientY, e.shiftKey)));
+    domEl.addEventListener('pointermove', mouse((e) => this.aim(e.clientX, e.clientY, e.shiftKey !== this.d.state.terrain.brushInvert)));
     domEl.addEventListener('pointerleave', mouse(() => this.leave()));
     domEl.addEventListener('pointerdown', mouse((e) => this.onPointerDown(e)));
     window.addEventListener('pointerup', mouse((e) => this.onPointerUp(e)));
@@ -163,13 +185,31 @@ export class SculptInteraction {
     }
   }
 
+  /** Its place is set with a click, and there is nothing to hold down. */
+  get placesThings(): boolean {
+    const { tool, landform } = this.d.state.terrain;
+    return tool === 'formation' || tool === 'arch' || tool === 'spire' || tool === 'water' || (tool === 'landform' && !DRAWN.includes(landform));
+  }
+
+  private dropPath(): void {
+    this.path = null;
+    this.d.ghost.hide();
+  }
+
   /** Shows where the tool would work. `other`: the second thing it does (Shift). */
   aim(x: number, y: number, other = this.karstCarveUndercut): void {
+    if (this.asleep) return;
     this.pointerInside = true;
     this.rayPickDirty = true;
     this.karstCarveUndercut = other;
     this.updatePointerNDC(x, y);
 
+    if (this.path && this.pickKarstSurface()) {
+      const [lx, lz] = this.path[this.path.length - 1];
+      const { x: px, z: pz } = this.lastKarstPickPoint;
+      if (Math.hypot(px - lx, pz - lz) > 7) this.path.push([px, pz]);
+      this.d.ghost.draw([...this.path, [px, pz]], this.d.state.terrain.formSize, (gx, gz) => this.d.karstWorld.sampleBaseHeight2D(gx, gz));
+    }
     if (this.isDrawingArch && this.archStartPoint) {
       if (this.isSDF) {
         if (this.pickKarstSurface()) {
@@ -213,7 +253,9 @@ export class SculptInteraction {
   }
 
   /** Uses the tool: one that sculpts goes on until `release`. */
-  press(x: number, y: number, other: boolean): void {
+  press(x: number, y: number, shift: boolean): void {
+    if (this.asleep) return;
+    const other = shift !== this.d.state.terrain.brushInvert;
     this.pointerInside = true;
     this.rayPickDirty = true;
     this.karstCarveUndercut = other;
@@ -228,8 +270,13 @@ export class SculptInteraction {
         if (hit) this.handleSdfArchClick();
       } else if (tool === 'spire') {
         if (hit) this.placeSdfSpire();
+      } else if (tool === 'landform') {
+        if (hit) this.startLandform();
+      } else if (tool === 'water') {
+        if (hit) this.toggleStream();
       } else {
         this.isSculpting = true;
+        this.dabbed.copy(this.lastKarstPickPoint);
         // Tool 4 (Aplanar): Shift+Click snaps directly to flat sandy beach level (+0.65 m)!
         if (tool === 'flatten' && other) {
           this.karstFlattenTargetY = 0.65;
@@ -245,8 +292,54 @@ export class SculptInteraction {
     }
   }
 
+  private toggleStream(): void {
+    const { x, z } = this.lastKarstPickPoint;
+    const { history, waterways, state, say } = this.d;
+    history.seal();
+    const done = waterways.toggle(x, z, state.terrain.streamWidth);
+    if (done) history.commit(done);
+    else say(L('Water springs inland: try higher up, away from the sea.', 'El agua nace tierra adentro: prueba más arriba, lejos del mar.'));
+  }
+
+  private startLandform(): void {
+    const { x, z } = this.lastKarstPickPoint;
+    if (DRAWN.includes(this.d.state.terrain.landform)) this.path = [[x, z]];
+    else this.layLandform([[x, z]]);
+  }
+
+  private layLandform(path: [number, number][]): void {
+    const t = this.d.state.terrain;
+    void this.d.landscaper.lay({
+      kind: t.landform,
+      path,
+      size: t.formSize,
+      height: t.formHeight,
+      rough: t.formRough,
+      seed: 1 + Math.floor(Math.random() * 900),
+      strike: (t.strataAngleDeg * Math.PI) / 180,
+    });
+  }
+
+  /** The line is finished. A mere click draws one across the view, as long as the landform is wide. */
+  private finishPath(): void {
+    let path = this.path!;
+    const { x, z } = this.lastKarstPickPoint;
+    this.dropPath();
+    const [sx, sz] = path[0];
+    path.push([x, z]);
+    if (path.every(([px, pz]) => Math.hypot(px - sx, pz - sz) < 14)) {
+      const { landform, formSize } = this.d.state.terrain;
+      const ahead = this.d.camera.getWorldDirection(new Vector3());
+      const flat = Math.hypot(ahead.x, ahead.z) || 1;
+      const [dx, dz] = landform === 'range' ? [-ahead.z / flat, ahead.x / flat] : [ahead.x / flat, ahead.z / flat];
+      const half = formSize * 1.3;
+      path = [[sx - dx * half, sz - dz * half], [sx, sz], [sx + dx * half, sz + dz * half]];
+    }
+    this.layLandform(path);
+  }
+
   private handleSdfFormationClick(): void {
-    const { state, karstWorld, sync } = this.d;
+    const { state, karstWorld } = this.d;
     const kind = state.terrain.formationKind;
     const h = this.karstHit;
     if (kind === 'arch') {
@@ -254,8 +347,7 @@ export class SculptInteraction {
     } else if (kind === 'spire') {
       this.placeSdfSpire();
     } else if (kind === 'blowhole') {
-      const dirty = karstWorld.placeBlowholeFormation(h.x, h.z, state.terrain.radius);
-      sync.markRegionDirty(dirty, h.x, h.z);
+      this.placed(karstWorld.placeBlowholeFormation(h.x, h.z, state.terrain.radius), h.x, h.z);
     } else if (kind === 'islet') {
       const dirty = karstWorld.placeIsletFormation(
         h.x,
@@ -263,15 +355,15 @@ export class SculptInteraction {
         state.terrain.radius,
         (state.terrain.strataAngleDeg * Math.PI) / 180,
       );
-      sync.markRegionDirty(dirty, h.x, h.z);
+      this.placed(dirty, h.x, h.z);
     } else if (kind === 'grotto') {
       const dirty = karstWorld.placeGrottoFormation(h.x, h.y, h.z, h.nx, h.ny, h.nz, state.terrain.radius);
-      if (dirty) sync.markRegionDirty(dirty, h.x, h.z);
+      if (dirty) this.placed(dirty, h.x, h.z);
     }
   }
 
   private handleSdfArchClick(): void {
-    const { state, karstWorld, sync } = this.d;
+    const { state, karstWorld } = this.d;
     if (!this.isDrawingArch) {
       // Click 1: anchor start point A and start showing live preview line
       this.isDrawingArch = true;
@@ -299,11 +391,18 @@ export class SculptInteraction {
       state.terrain.archTunnelScale,
     );
     const dirty = karstWorld.addModifier(mod);
-    sync.markRegionDirty(dirty, (startSnap.x + endPt.x) * 0.5, (startSnap.z + endPt.z) * 0.5);
+    this.placed(dirty, (startSnap.x + endPt.x) * 0.5, (startSnap.z + endPt.z) * 0.5, 'arch');
+  }
+
+  /** Something has been set on the ground: a step that can be undone. With a `key`, it can still be changed. */
+  private placed(dirty: DirtyBoundsXZ, x: number, z: number, key = ''): void {
+    this.d.history.seal();
+    this.d.history.commit(dirty, key);
+    this.d.sync.markRegionDirty(dirty, x, z);
   }
 
   private placeSdfSpire(): void {
-    const { state, karstWorld, sync } = this.d;
+    const { state, karstWorld } = this.d;
     const h = this.karstHit;
     // Tool 6 (Farallón / Aguja): aligns coherently to local tectonic strike & dip with subtle per-click variation!
     const localStrike = evalLocalTectonicStrike(h.x, h.z, (state.terrain.strataAngleDeg * Math.PI) / 180);
@@ -320,7 +419,7 @@ export class SculptInteraction {
       state.terrain.spireWidth * (0.92 + Math.random() * 0.16),
       coherentTilt,
     );
-    sync.markRegionDirty(karstWorld.addModifier(spire), h.x, h.z);
+    this.placed(karstWorld.addModifier(spire), h.x, h.z, 'spire');
   }
 
   private handleHeightmapArchClick(): void {
@@ -369,12 +468,17 @@ export class SculptInteraction {
   }
 
   release(): void {
+    if (this.path) this.finishPath();
     if (this.isSculpting) {
       this.isSculpting = false;
       this.captureStrokePending = false;
       if (this.isSDF) {
         this.karstSculptAccumDt = 0;
-        this.d.sync.endSdfStroke();
+        const changed = this.d.sync.endSdfStroke();
+        if (changed) {
+          this.d.history.seal();
+          this.d.history.commit(changed);
+        }
       } else if (this.d.sync.rocksDirty) {
         this.d.sync.rebuildRocksAndShadows();
       }
@@ -384,7 +488,7 @@ export class SculptInteraction {
 
   /** Smoothly animated "pressed" cursor ring. Call once per frame before rendering. */
   updateCursor(dtSec: number): void {
-    const target = this.isSculpting || this.isDrawingArch ? 1.0 : 0.0;
+    const target = this.isSculpting || this.isDrawingArch || this.path ? 1.0 : 0.0;
     this.cursorPressedSmooth += (target - this.cursorPressedSmooth) * Math.min(1.0, dtSec * 18.0);
     this.d.karstTerrain.uCursorPressed.value = this.cursorPressedSmooth;
     this.d.terrainMesh.uCursorPressed.value = this.cursorPressedSmooth;
@@ -448,7 +552,25 @@ export class SculptInteraction {
     });
 
     let dirty: DirtyBoundsXZ | null = null;
-    if (t === 'overhang') {
+    if (t === 'plants') {
+      const { x, z } = this.lastKarstPickPoint;
+      dirty = karstWorld.paint.dab(this.karstCarveUndercut ? 'natural' : state.terrain.plant, x, z, state.terrain.radius, Math.min(1, state.terrain.strength * stepDt * 6));
+      karstWorld.planted();
+    } else if (t === 'shape') {
+      const { x, z } = this.lastKarstPickPoint;
+      dirty = dab(state.terrain.shapingBrush, karstWorld.hmap, {
+        x,
+        z,
+        radius: state.terrain.radius,
+        strength: state.terrain.strength,
+        dt: stepDt,
+        moved: [x - this.dabbed.x, z - this.dabbed.z],
+        step: state.terrain.terraceStep,
+        invert: this.karstCarveUndercut,
+      });
+      karstWorld.revision++;
+      this.dabbed.copy(this.lastKarstPickPoint);
+    } else if (t === 'overhang') {
       // GUI dropdown sets default push/carve mode; holding Shift flips it dynamically!
       const effectiveCarve =
         state.terrain.overhangMode === 'carve' ? !this.karstCarveUndercut : this.karstCarveUndercut;

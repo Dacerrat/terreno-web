@@ -80,7 +80,7 @@ export class MeshFarm {
 
 function toGeometry(m: NonNullable<MeshReply['mesh']>): BufferGeometry {
   const g = new BufferGeometry();
-  for (const a of m.attributes) g.setAttribute(a.name, new BufferAttribute(a.array, a.itemSize));
+  for (const a of m.attributes) g.setAttribute(a.name, new BufferAttribute(a.array, a.itemSize, a.normalized));
   g.setIndex(new BufferAttribute(m.index, 1));
   g.boundingBox = new Box3(new Vector3().fromArray(m.box[0]), new Vector3().fromArray(m.box[1]));
   g.boundingSphere = new Sphere(new Vector3().fromArray(m.sphere[0]), m.sphere[1]);

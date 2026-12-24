@@ -1,3 +1,4 @@
+import type { Camera } from 'three';
 import {
   min,
   vec2,
@@ -12,6 +13,7 @@ import {
   exp,
   float,
   Fn,
+  If,
   length,
   Loop,
   max,
@@ -31,6 +33,7 @@ import type { WebGPURenderer } from 'three/webgpu';
 import { BANK_HEIGHT, BANK_MEAN, uAirOn, uAirReach, uAirSky, uAirSun, uBanks } from './air.js';
 import type { AtmosphereUniforms } from './atmosphereParams.js';
 import { CloudMap } from './CloudMap.js';
+import { nightGlow, starsAt, uDark } from './night.js';
 import { rainThickness, uFlash, uFlashDir, uRain, uRainTime } from './storm.js';
 import { valueNoise2D } from '../terrain/cliffGeology.js';
 import {
@@ -45,7 +48,8 @@ export interface SkyShaderNodes {
   clouds: VolumetricCloudsNodes;
   cloudMap: CloudMap;
   /** Once per frame. `key` changes when someone picks another weather. */
-  updateClouds: (renderer: WebGPURenderer, time: number, key: string) => void;
+  /** `camera`: who looks at it, or null to have all of it ready. */
+  updateClouds: (renderer: WebGPURenderer, time: number, key: string, camera: Camera | null) => void;
   computeAtmosphereScattering: (rayDir: Node<'vec3'>) => Node<'vec3'>;
   computeSkyRadiance: (
     rayDir: Node<'vec3'>,
@@ -249,17 +253,18 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
 
     const overcastHorizon = mix(vec3(0.036, 0.042, 0.052), vec3(0.345, 0.37, 0.395), sunDay).mul(gloom.mul(0.5).oneMinus());
     const clearHorizon = rayTerm.add(mieTerm).add(msTerm).mul(SUN_INTENSITY).add(marineHorizonLift);
-    return mix(clearHorizon.mul(goldenHour(rd)), overcastHorizon, overcast);
+    return mix(mix(clearHorizon.mul(goldenHour(rd)), overcastHorizon, overcast), nightGlow(rd, overcast), uDark);
   });
 
   const clouds = createVolumetricClouds(uniforms, computeLightTransmittance);
-  const cloudMap = new CloudMap(clouds.computeClouds, clouds.wind, clouds.beginSky);
+  const cloudMap = new CloudMap(clouds.computeClouds, clouds.wind, clouds.height, clouds.beginSky);
 
   const computeBaseSkyWithSun = Fn(
     ([rd, includeSunFlag, sunPeakEnergy]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
       const upperDir = normalize(vec3(rd.x, max(rd.y, 0.006), rd.z));
       // Behind a closed deck there is no blue to show through.
       const sky = mix(computeAtmosphereScattering(upperDir), computeFastHorizonColor(upperDir), overcast).toVar();
+      sky.assign(mix(sky, nightGlow(upperDir, overcast), uDark));
 
       // True 0.53° angular-radius solar disk seamlessly melted into physical Mie aureole (ZERO sticker ring!)
       const cosSun = dot(rd, uSunDir);
@@ -276,6 +281,10 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     },
   );
 
+  /** Light of the clouds in front of the sky. In the dead of night they are shapes that hide the stars. */
+  const cloudLight = (dir: Node<'vec3'>, seen: Node<'vec4'>): Node<'vec3'> =>
+    mix(seen.xyz, nightGlow(dir, overcast).mul(seen.w.oneMinus()).mul(0.72), uDark);
+
   /** Lightning lights the clouds around it from within: their thick parts stay dark against the thin ones. */
   const flashInClouds = (dir: Node<'vec3'>, seen: Node<'vec4'>): Node<'vec3'> => {
     const off = dot(dir, uFlashDir).sub(1.0);
@@ -291,16 +300,18 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     ([rayDir, includeSunFlag, sunPeakEnergy]: [Node<'vec3'>, Node<'float'>, Node<'float'>]) => {
       const rd = normalize(rayDir);
       const upperDir = normalize(vec3(rd.x, max(rd.y, 0.006), rd.z));
-      const sky = computeBaseSkyWithSun(rd, includeSunFlag, sunPeakEnergy);
+      const sky = computeBaseSkyWithSun(rd, includeSunFlag, sunPeakEnergy).toVar();
 
       const seen = cloudMap.sample(upperDir);
-      const withClouds = sky.mul(seen.w).add(seen.xyz).add(flashInClouds(upperDir, seen));
+      If(uDark.greaterThan(0.2), () => {
+        sky.addAssign(starsAt(rd).mul(smoothstep(0.2, 1.0, uDark)).mul(overcast.oneMinus()));
+      });
+      const withClouds = sky.mul(seen.w).add(cloudLight(upperDir, seen)).add(flashInClouds(upperDir, seen));
 
-      const sunDay = smoothstep(-0.08, 0.35, uSunDir.y);
-      const abyssOcean = mix(vec3(0.005, 0.014, 0.026), vec3(0.016, 0.044, 0.072), sunDay);
-      const belowMix = smoothstep(-0.05, 0.0, rd.y);
-
-      return mix(abyssOcean, withClouds, belowMix);
+      // Under the horizon, only the haze that the sea ends in: from high up one looks beyond its last waves (35 km away at
+      // the corners).
+      const reach = max(cameraPosition.y.div(35000.0), 0.012);
+      return mix(computeFastHorizonColor(vec3(rd.x, 0.01, rd.z)), withClouds, smoothstep(reach.negate(), 0.0, rd.y));
     },
   );
 
@@ -311,7 +322,7 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     const rd = normalize(rayDir);
     const sky = computeBaseSkyWithSun(rd, includeSunFlag, float(18.0));
     const fastCloud = clouds.computeFastCloudReflection(rd);
-    const withFastCloud = mix(sky, vec3(fastCloud.x, fastCloud.y, fastCloud.z), fastCloud.w);
+    const withFastCloud = mix(sky, mix(vec3(fastCloud.x, fastCloud.y, fastCloud.z), nightGlow(rd, overcast).mul(0.72), uDark), fastCloud.w);
     const belowTint = withFastCloud.mul(vec3(0.45, 0.58, 0.72));
     const belowMix = smoothstep(-0.12, -0.005, rd.y);
 
@@ -338,7 +349,7 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     const upperDir = normalize(vec3(rd.x, max(rd.y, 0.006), rd.z));
     const sky = computeBaseSkyWithSun(rd, float(1.0), float(4.0));
     const seen = cloudMap.sample(upperDir);
-    const withClouds = sky.mul(seen.w).add(seen.xyz);
+    const withClouds = sky.mul(seen.w).add(cloudLight(upperDir, seen));
 
     const sunDay = smoothstep(-0.08, 0.35, uSunDir.y);
     // Under a grey sky the sea is grey as well, and in the rain it hardly differs from it.
@@ -395,16 +406,17 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       const rho0 = uSeaMist.mul(0.0021);
       const L = max(rayLen.sub(max(from, 25.0)), 0.0);
       const dy = dir.y;
-      // ∫0^L exp(-(h0 + t dy)/H) dt  (limit L when the ray is horizontal)
+      const height = max(camY.add(from.mul(dy)), 0.0);
+      // ∫0^L exp(-(h0 + t dy)/H) dt  (limit L when the ray is horizontal), as the difference between its two ends: with
+      // the first taken out as a factor it is nothing times infinity from a kilometre up.
       const along = (h: Node<'float'>): Node<'float'> => {
         const k = L.mul(dy).div(h);
-        return abs(k)
-          .lessThan(1e-3)
-          .select(L, h.mul(float(1.0).sub(exp(k.negate()))).div(dy));
+        const start = exp(height.negate().div(h));
+        const end = exp(max(height.add(L.mul(dy)), 0.0).negate().div(h));
+        return abs(k).lessThan(1e-3).select(L.mul(start), h.mul(start.sub(end)).div(dy));
       };
-      const height = max(camY.add(from.mul(dy)), 0.0);
-      const thin = rho0.mul(exp(height.negate().div(H))).mul(along(H));
-      const banks = uBanks.mul(BANK_MEAN).mul(exp(height.negate().div(BANK_HEIGHT))).mul(along(float(BANK_HEIGHT)));
+      const thin = rho0.mul(along(H));
+      const banks = uBanks.mul(BANK_MEAN).mul(along(float(BANK_HEIGHT)));
       const tau = thin.add(banks);
       const transmittance = exp(tau.negate());
 
@@ -456,7 +468,8 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     const sunInScatterBoost = sunTrans
       .mul(miePhaseDir)
       .mul(float(0.22).add(uHaze.mul(0.32)))
-      .mul(float(1.0).sub(farFade));
+      .mul(float(1.0).sub(farFade))
+      .mul(overcast.mul(-0.85).add(1.0)); // through a closed sky it does not get
 
     const aerialInScatter = vec3(1.0, 1.0, 1.0)
       .sub(transmittance)
@@ -526,8 +539,8 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     applySeaMistToSky,
     clouds,
     cloudMap,
-    updateClouds: (renderer, time, key) => {
-      cloudMap.update(renderer, time, key, uSunDir.value.y);
+    updateClouds: (renderer, time, key, camera) => {
+      cloudMap.update(renderer, time, key, uSunDir.value.y, camera);
       clouds.updateShade(renderer, key);
     },
     computeAtmosphereScattering,

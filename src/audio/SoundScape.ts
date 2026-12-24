@@ -5,6 +5,7 @@ import { breakingAt, type CoastalWaves, SWELL_PERIOD, waveSizeAt } from '../scen
 import type { SeaSpray, SpraySite } from '../scene/SeaSpray.js';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
 import { valueNoiseAt, wildCover, wildHash } from '../terrain/landCover.js';
+import { gustAt } from '../vegetation/wind.js';
 import { Listening, type Screen } from './Listening.js';
 import { breakerLoudness, coastPower, type SeaState, shoreNear, type ShorePlace } from './shoreline.js';
 import { SoundBank, type SoundName, type Take } from './SoundBank.js';
@@ -163,7 +164,7 @@ export class SoundScape {
   private roar: { spot: PannerNode; calm: GainNode; heavy: GainNode; dull: BiquadFilterNode; loud: number }[] = [];
   /** Rain around the head, from three sides: drops, steady rain and downpour. */
   private rain: { spot: PannerNode; dull: BiquadFilterNode; dx: number; dz: number; gains: GainNode[] }[] = [];
-  private bushes: { spot: Spot; dx: number; dz: number; grass: GainNode; leaves: GainNode; green: number; stiff: number }[] = [];
+  private bushes: { spot: Spot; dx: number; dz: number; grass: GainNode; leaves: GainNode; bright: BiquadFilterNode; green: number; stiff: number }[] = [];
   private grind: { spot: Spot; gain: GainNode } | null = null;
 
   private readonly shores = new Map<string, Shore>();
@@ -365,7 +366,9 @@ export class SoundScape {
         const angle = 0.6 + (i * Math.PI) / 2;
         const spot = new Spot(ctx, this.wind, this.ear.x, this.ear.y, this.ear.z);
         const [a, b] = [bank.get('grass', i)!, bank.get('leaves', i)!];
-        this.bushes.push({ spot, dx: Math.cos(angle) * (3.5 + i), dz: Math.sin(angle) * (3.5 + i), grass: this.loop(ctx, a, spot.input).gain, leaves: this.loop(ctx, b, spot.input).gain, green: 0, stiff: 0.5 });
+        const bright = new BiquadFilterNode(ctx, { type: 'lowpass', frequency: 1500, Q: 0.35 });
+        bright.connect(spot.input);
+        this.bushes.push({ spot, dx: Math.cos(angle) * (3.5 + i), dz: Math.sin(angle) * (3.5 + i), grass: this.loop(ctx, a, bright).gain, leaves: this.loop(ctx, b, bright).gain, bright, green: 0, stiff: 0.5 });
       }
     }
     for (const [name, send] of [['caveEcho', this.caveSend], ['bayEcho', this.baySend]] as const) {
@@ -573,7 +576,8 @@ export class SoundScape {
   private blowing(time: number, now: number, roof: number): number {
     const { state, windDir } = this.from;
     // Metres a second, with squalls that last some ten seconds and more of it higher up.
-    const squall = 0.62 + 0.76 * (valueNoiseAt(time * 0.12, 3.7) * 0.7 + valueNoiseAt(time * 0.43, 9.1) * 0.3);
+    const here = gustAt(this.ear.x, this.ear.z, windDir.value);
+    const squall = 0.56 + 0.5 * here.squall + 0.34 * here.gust + 0.2 * valueNoiseAt(time * 0.43, 9.1);
     const above = Math.max(1, this.ear.y - Math.max(0, this.listening.ground(this.ear.x, this.ear.z)));
     const open = this.listening.exposure(this.ear, windDir.value) * (1 - 0.85 * roof);
     const speed = Math.max(0.5, (1 + 6 * state.windSpeed) * squall * Math.pow(Math.min(above, 60) / 2, 0.12) * lerp(0.35, 1, open));
@@ -601,11 +605,13 @@ export class SoundScape {
         b.spot.moveTo(x, this.listening.ground(x, z) + 0.5, z, now);
       }
       b.spot.hear(this.ear, now);
-      // The very gust that is seen running over the grass (`evalWindWave` in ProceduralGrass.ts).
-      const touch = b.green * (0.16 + 1.15 * this.gustAt(x, z, time)) * state.vegetation.windStrength;
+      // The very gust that is seen running over the grass: it swells, and hisses higher the harder it blows.
+      const { gust } = gustAt(x, z, windDir.value);
+      const touch = b.green * (0.07 + 1.45 * Math.pow(gust, 1.35)) * state.vegetation.windStrength;
       const loud = over(56, 46);
-      glide(b.grass.gain, gainOf(loud) * touch * Math.sqrt(1 - b.stiff), now, 0.09);
-      glide(b.leaves.gain, gainOf(loud - 1) * touch * Math.sqrt(b.stiff), now, 0.12);
+      glide(b.grass.gain, gainOf(loud) * touch * Math.sqrt(1 - b.stiff), now, 0.11);
+      glide(b.leaves.gain, gainOf(loud - 1) * touch * Math.sqrt(b.stiff), now, 0.16);
+      glide(b.bright.frequency, (900 + 9500 * Math.pow(gust, 0.8)) * (0.7 + 0.5 * Math.min(1, state.windSpeed)), now, 0.12);
       if (touch > 0.01) sum += energyOf(loud + 20 * Math.log10(touch) - 20 * Math.log10(b.spot.far));
     });
     return sum;
@@ -671,18 +677,6 @@ export class SoundScape {
     dull.connect(out);
     this.play(ctx, take, dull, loud, now + far / SOUND_SPEED, 0.88 + 0.2 * Math.random());
     window.setTimeout(() => out.disconnect(), (far / SOUND_SPEED + take.for * 1.3 + 1) * 1000);
-  }
-
-  private gustAt(x: number, z: number, time: number): number {
-    const dir = this.from.windDir.value;
-    const wind = this.from.state.windSpeed;
-    const speed = 2.2 + 1.85 * wind;
-    const along = x * dir.x + z * dir.y;
-    const across = -x * dir.y + z * dir.x;
-    const warp = valueNoiseAt(x * 0.018 - dir.x * time * 0.08, z * 0.018 - dir.y * time * 0.08) * 4.2;
-    const a = Math.sin(along * 0.22 - time * speed + warp) * 0.5 + 0.5;
-    const b = Math.sin(along * 0.38 + across * 0.14 - time * speed * 1.42 + warp * 0.65) * 0.5 + 0.5;
-    return Math.pow(clamp(a * 0.72 + b * 0.28, 0, 1), 2.15);
   }
 
   /** 0-1: plants that the wind can move. */

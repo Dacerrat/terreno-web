@@ -33,6 +33,7 @@ import { canopyAt, type CanopyView } from '../terrain/layeredRock.js';
 import { PlantedMaterial } from '../terrain/PlantedMaterial.js';
 import { StillGroup } from '../core/StillGroup.js';
 import { uWet } from '../atmosphere/storm.js';
+import { buildBeyond, buildSurf, coarser, createSurfMaterial, uFarSwell } from './farLand.js';
 
 const CHUNK = (SDF_HALF_XZ * 2) / CHUNK_COUNT_XZ; // 48 m
 const TILE = 4; // chunks per side of one mesh
@@ -56,8 +57,9 @@ export class SurroundingTerrain {
   /** Chunks close to the square, for the plants that grow on them. Not drawn: `ring` holds the merged meshes. */
   public readonly plantable: Mesh[] = [];
   private farMaterial: MeshStandardNodeMaterial | null = null;
+  private surfMaterial: MeshStandardNodeMaterial | null = null;
 
-  constructor() {
+  constructor(private readonly uTime: Node<'float'>) {
     this.group.name = 'SurroundingTerrain';
   }
 
@@ -76,6 +78,14 @@ export class SurroundingTerrain {
     this.rock = rock;
     this.farMaterial ??= createFarMaterial(canopy);
     this.buildFar(map, this.farMaterial);
+    for (const [i, slice] of buildBeyond(map.far, map.extras.mainland).entries()) this.add(`Beyond_${i}`, slice, this.farMaterial);
+    this.surfMaterial ??= createSurfMaterial(this.uTime);
+    for (const [i, surf] of [buildSurf(coarser(map.near, 3), SDF_HALF_XZ - 6, RING_HALF - 30), buildSurf(map.far, RING_HALF - 30)].entries()) {
+      if (!surf) continue;
+      const mesh = this.add(`Surf_${i}`, surf, this.surfMaterial);
+      mesh.renderOrder = 3;
+      mesh.layers.set(ROCK_DETAIL_LAYER);
+    }
     await this.buildRing(map, world, params, onProgress);
   }
 
@@ -91,9 +101,10 @@ export class SurroundingTerrain {
     this.rock = null;
   }
 
-  /** Close tiles get the detailed rock material, like the chunks of the editable square. */
-  public update(camPos: Vector3): void {
+  /** Close tiles get the detailed rock material, like the chunks of the editable square. `swell`: height of the waves. */
+  public update(camPos: Vector3, swell: number): void {
     if (!this.rock) return;
+    uFarSwell.value = swell;
     for (const mesh of this.ring) {
       const s = mesh.geometry.boundingSphere!;
       const d = s.center.distanceTo(camPos) - s.radius;
@@ -249,6 +260,7 @@ function plainChunk(land: RealLand, cx: number, cz: number): BufferGeometry | nu
   geo.setAttribute('normal', new BufferAttribute(nor, 3));
   geo.setAttribute('aCavityAO', new BufferAttribute(new Float32Array(count).fill(1), 1));
   geo.setAttribute('aCurvature', new BufferAttribute(curv, 1));
+  geo.setAttribute('aPaint', new BufferAttribute(new Uint8Array(count * 4), 4, true));
   geo.setIndex(new BufferAttribute(idx, 1));
   return geo;
 }
@@ -274,7 +286,8 @@ function createFarMaterial(canopy: Pick<CanopyView, 'cover' | 'sunDir'>): MeshSt
   const woods = smoothstep(0.47, 0.56, wide.mul(0.5).add(mid.mul(0.3)).add(small.mul(0.16)).add(slope.mul(0.9)));
 
   // Scrub, or crowns three times as wide where there are woods and hedges.
-  const wooded = max(woods, field.hedge.mul(farmed));
+  const inland = smoothstep(14.0, 62.0, p.y.add(mid.sub(0.5).mul(30.0)));
+  const wooded = max(woods.mul(inland), field.hedge.mul(farmed));
   const top = canopyAt(
     { ...canopy, xz, dx: dFdx(xz), dy: dFdy(xz), camDist: length(cameraPosition.sub(p)) },
     mix(float(1.0), float(0.33), step(0.4, wooded)),
@@ -299,8 +312,16 @@ function createFarMaterial(canopy: Pick<CanopyView, 'cover' | 'sunDir'>): MeshSt
   const open = farmed.mul(wooded.oneMinus());
   let land = mix(mix(heath, fieldColour(field.tone, small), farmed), trees, wooded.mul(0.9));
   land = land.mul(mix(top.light, float(1.0), open.mul(0.6)));
-  const bare = smoothstep(0.23, 0.29, slope.add(rib.sub(0.5).mul(0.14)).add(grain.sub(0.5).mul(0.14)).add(mid.sub(0.5).mul(0.1)));
-  m.colorNode = mix(land, rock, bare).mul(uWet.mul(-0.3).add(1.0));
+  const steep = smoothstep(0.23, 0.29, slope.add(rib.sub(0.5).mul(0.14)).add(grain.sub(0.5).mul(0.14)).add(mid.sub(0.5).mul(0.1)));
+  // Reefs and the foot of the cliffs: washed rock, black where the waves reach it. High up, pale limestone among thin grass.
+  const washed = smoothstep(6.5, 3.0, p.y.add(grain.sub(0.5).mul(4.0)));
+  const alpine = smoothstep(620.0, 1050.0, p.y.add(mid.sub(0.5).mul(420.0)).add(slope.mul(500.0)));
+  const bare = max(max(steep, washed), alpine.mul(0.8));
+  const lower = mix(rock, stone.mul(mix(float(0.42), float(0.95), smoothstep(1.0, 4.5, p.y))), washed);
+  const high = mix(vec3(0.11, 0.115, 0.06), vec3(0.27, 0.262, 0.24), smoothstep(0.4, 0.62, slope.mul(1.5).add(mid.mul(0.4)).add(grain.mul(0.25))));
+  m.colorNode = mix(mix(land, lower, max(steep, washed)), high, alpine).mul(uWet.mul(-0.3).add(1.0));
+  // A shore of 25 m steps would be all straight lines: the sea eats into it.
+  m.maskNode = p.y.greaterThan(grain.mul(1.9).add(small.mul(1.2)).sub(0.9));
   m.normalNode = transformNormalToView(normalize(
       normalWorld
         .sub(bedNormal.mul(ribSlope.mul(bare).mul(11.0)))

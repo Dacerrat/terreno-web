@@ -6,8 +6,10 @@
 const LATITUDE_RAD = (43.5 * Math.PI) / 180;
 const DECLINATION_RAD = (18 * Math.PI) / 180;
 
-/** Lowest elevation the cycle shows: below this the sky/lighting model has nothing useful to draw. */
+/** Lowest elevation the model of the sky knows: the blue of dusk. Below, `night.ts` puts the lights out... */
 export const NIGHT_FLOOR_DEG = -4;
+/** ...and here nothing is left to put out. */
+export const DARKEST_DEG = -11;
 
 /** Recommended starting hour: warm, mid-height sun that shows off shadows, AO, glints and mist. */
 export const DEFAULT_TIME_OF_DAY = 16.5;
