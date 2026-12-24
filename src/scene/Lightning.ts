@@ -153,6 +153,14 @@ export class Lightning {
     this.begin(camera, 1, false, x, z);
   }
 
+  /** Builds a strike and holds it at its peak flash frame (for deterministic still captures via ?bolt=x,z). */
+  public freezeStrike(camera: PerspectiveCamera, thin: number, x?: number, z?: number): void {
+    this.uPixel.value = thin;
+    this.begin(camera, 1, false, x, z);
+    this.age = this.leader + 0.004;
+    this.play(0.016);
+  }
+
   private begin(camera: PerspectiveCamera, force: number, cloud = Math.random() < 0.56 - 0.16 * force, x?: number, z?: number): void {
     this.age = 0;
     this.inCloud = cloud;

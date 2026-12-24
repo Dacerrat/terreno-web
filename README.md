@@ -10,9 +10,9 @@ Editor de costa kárstica asturiana en tiempo real, en el navegador: esculpe aca
 
 | | |
 |---|---|
-| ![Playa del Silencio](docs/media/silencio.jpg) | ![Puente del Diablo](docs/media/diablo.jpg) |
-| ![Vista aérea de la costa](docs/media/aerial.jpg) | ![Poza de Gulpiyuri](docs/media/gulpiyuri.jpg) |
-| ![Bufones de Pría](docs/media/bufones.jpg) | ![Costa de Llanes](docs/media/pradera.jpg) |
+| ![Playa del Silencio — Mirador de tarde](docs/media/silencio.jpg) | ![Tormenta atlántica sobre la Playa del Silencio](docs/media/storm.jpg) |
+| ![Vista aérea del relieve real del IGN](docs/media/aerial.jpg) | ![Temporal desde el mar frente a los acantilados](docs/media/sea_gale.jpg) |
+| ![Niebla marina matinal en el cabo](docs/media/fog.jpg) | ![Playa de cantos y bloques caídos al atardecer](docs/media/beach.jpg) |
 
 ## Qué hace
 
@@ -67,6 +67,7 @@ Hace falta un navegador con WebGPU ([situación actual](https://web.dev/blog/web
 - `?view=` abre directamente una vista: `diablo`, `silencio`, `gulpiyuri`, `bufones` o `pradera` (p. ej. <https://dacerrat.github.io/terreno-web/?view=gulpiyuri>).
 - `?map=playa-silencio` abre el mapa con relieve real del IGN; `?map=karst` la isla kárstica.
 - `?hora=` fija la hora solar inicial (`0–24`, p. ej. `?view=diablo&hora=7`).
+- `?weather=` elige el clima inicial (`clear`, `fair`, `overcast`, `fog`, `gale`, `storm`) y `?storm=` ajusta la intensidad de tormenta (`0–1`).
 - `?fft=0` (olas Gerstner), `?spray=0` (sin salpicaduras), `?postfx=0` (sin postproceso) y `?cam=x,y,z,tx,ty,tz` (cámara exacta).
 
 ## Desarrollo

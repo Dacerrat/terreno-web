@@ -36,7 +36,7 @@ import { SculptInteraction } from './core/SculptInteraction.js';
 import { hideToast, importIntoWorld, loadAutosave, ScenePersistence, showToast } from './core/ScenePersistence.js';
 import type { LoadedScene } from './core/sceneIO.js';
 import { applySettings } from './core/sceneIO.js';
-import { advanceDayCycle, applyTimeOfDay, type AtmosphereState, copyOptions, createInitialState, rainFor, seaSettings } from './core/state.js';
+import { advanceDayCycle, applyStorm, applyTimeOfDay, applyWeather, type AtmosphereState, copyOptions, createInitialState, rainFor, seaSettings, WEATHER_NAMES, type WeatherName } from './core/state.js';
 import { TerrainSync } from './core/TerrainSync.js';
 import { BeachStones } from './rocks/BeachStones.js';
 import { CliffRocksGPU, ROCK_DETAIL_LAYER } from './rocks/CliffRocksGPU.js';
@@ -123,6 +123,17 @@ async function bootstrap(): Promise<void> {
     state.dayCycle.timeOfDay = ((hourParam % 24) + 24) % 24;
     applyTimeOfDay(state);
   }
+  const weatherParam = urlParams.get('weather') as WeatherName | null;
+  if (weatherParam && WEATHER_NAMES.includes(weatherParam)) {
+    applyWeather(state, weatherParam);
+  }
+  const stormParam = Number.parseFloat(urlParams.get('storm') ?? '');
+  if (Number.isFinite(stormParam)) {
+    applyStorm(state, Math.max(0, Math.min(1, stormParam)));
+  }
+  const boltRaw = urlParams.get('bolt');
+  const boltCoords = boltRaw ? boltRaw.split(',').map(Number) : null;
+  let boltFrozen = false;
 
   const renderer = new WebGPURenderer({
     // The picture is smoothed afterwards; phones do without a second time.
@@ -830,7 +841,15 @@ async function bootstrap(): Promise<void> {
     skyShader.updateClouds(renderer, elapsedSeconds, weatherKey(state));
     const sea = seaSettings(state);
     horizonWater.update(renderer, elapsedSeconds, state.windSpeed, sea, sunLighting.sunLight);
-    lightning.update(camera, passes, state.storm, Math.tan((camera.fov * Math.PI) / 360) / Math.max(1, renderer.domElement.height));
+    const thinPx = Math.tan((camera.fov * Math.PI) / 360) / Math.max(1, renderer.domElement.height);
+    if (boltCoords && boltCoords.length >= 2 && boltCoords.every(Number.isFinite)) {
+      if (!boltFrozen) {
+        lightning.freezeStrike(camera, thinPx, boltCoords[0], boltCoords[1]);
+        boltFrozen = true;
+      }
+    } else {
+      lightning.update(camera, passes, state.storm, thinPx);
+    }
     if (sunLighting.update(state, scene)) {
       skyIBL.requestRebake(now, 180);
     }
