@@ -106,43 +106,50 @@ async function main() {
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
   // Viewport comes from --window-size (an emulated size makes headless screencasts stall).
-  await cdp.send('Page.navigate', { url: `http://localhost:${port}/?view=silencio` });
+  await cdp.send('Page.navigate', { url: `http://localhost:${port}/?map=playa-silencio&hora=17.3` });
 
   // Wait for the loader to disappear (first full frame rendered)
   for (let i = 0; ; i++) {
-    if (i > 240) throw new Error('App did not finish loading.');
-    const ok = await cdp.eval(`!document.getElementById('loading') && !!document.querySelector('.lil-gui')`);
+    if (i > 360) {
+      const diag = await cdp.eval(`({ label: document.getElementById('loading-label')?.textContent, status: document.getElementById('gpu-status')?.textContent, err: document.getElementById('error-message')?.textContent })`);
+      throw new Error('App did not finish loading: ' + JSON.stringify(diag));
+    }
+    const ok = await cdp.eval(`!!document.querySelector('#loading.done') && !!document.getElementById('tool-hotbar')`);
     if (ok) break;
     await sleep(250);
   }
-  // Smaller brush than the default so strokes read well at this camera distance.
+  // Clean frame: hide the side menu, top-right controls, HUD and hint; keep the weathered tool hotbar.
   await cdp.eval(`(() => {
-    const ctrl = [...document.querySelectorAll('.lil-gui .controller')]
-      .find((c) => c.querySelector('.name')?.textContent === 'Radio (m)');
-    const input = ctrl?.querySelector('input');
-    if (!input) return false;
-    input.value = '13';
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    input.dispatchEvent(new Event('blur', { bubbles: true }));
-    return true;
-  })()`);
-  // Clean frame: hide the editor panel, HUD and hint; keep the tool hotbar.
-  await cdp.eval(`(() => {
-    for (const s of ['.lil-gui', '#hud', '#controls-hint']) {
+    for (const s of ['#cam-menu', '#top-right-controls', '#hud', '#controls-hint']) {
       const el = document.querySelector(s); if (el) el.style.display = 'none';
     }
   })()`);
-  await sleep(1500);
+  // Bring brush radius down slightly via '[' shortcut so sculpt strokes read sharply at this distance.
+  for (let i = 0; i < 4; i++) {
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: '[', code: 'BracketLeft', text: '[' });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: '[', code: 'BracketLeft' });
+    await sleep(40);
+  }
+  await sleep(1400);
 
   const frames = [];
-  cdp.on('Page.screencastFrame', ({ data, metadata, sessionId }) => {
-    const file = path.join(framesDir, `f${String(frames.length).padStart(5, '0')}.jpg`);
-    fs.writeFileSync(file, Buffer.from(data, 'base64'));
-    frames.push({ file, t: metadata.timestamp });
-    void cdp.send('Page.screencastFrameAck', { sessionId });
-  });
-  await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 92, maxWidth: W, maxHeight: H });
+  let recording = true;
+  const captureLoop = (async () => {
+    while (recording) {
+      const tStart = Date.now();
+      try {
+        const res = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 90 });
+        if (!recording) break;
+        const file = path.join(framesDir, `f${String(frames.length).padStart(5, '0')}.jpg`);
+        fs.writeFileSync(file, Buffer.from(res.data, 'base64'));
+        frames.push({ file, t: Date.now() / 1000 });
+      } catch {
+        break;
+      }
+      const elapsed = Date.now() - tStart;
+      if (elapsed < 75) await sleep(75 - elapsed);
+    }
+  })();
 
   const t0 = Date.now();
   const log = (m) => process.env.DEMO_DEBUG && console.error(`[${((Date.now() - t0) / 1000).toFixed(1)}s] ${m} (${frames.length} frames)`);
@@ -177,41 +184,51 @@ async function main() {
     await mouse('mouseReleased', x, y);
   };
 
-  await sleep(1200);
-  // 1) Two sea stacks (farallones) in the bay
-  log('step 1');
-  await key('6');
-  await sleep(500);
-  await click(430, 455);
-  await sleep(1200);
-  await click(540, 505);
-  await sleep(1500);
-  // 2) Stone arch across the left headland
-  log('step 2');
-  await key('5');
-  await sleep(500);
-  await click(240, 265);
-  for (let i = 1; i <= 20; i++) {
-    await move(240 + (250 * i) / 20, 265 - (20 * i) / 20);
-    await sleep(40);
-  }
-  await click(490, 245);
-  await sleep(2500);
-  // 3) Carve a cove into the right-hand cliffs
-  log('step 3');
-  await key('2');
-  await sleep(400);
-  await drag([[880, 250], [950, 275], [1010, 300]], 1600);
-  await sleep(2000);
-  // 4) Push up strata on the near headland
-  log('step 4');
-  await key('1');
-  await sleep(400);
-  await drag([[110, 330], [170, 320], [220, 315]], 1200);
-  await sleep(3000);
+  const clickEl = async (selector) => {
+    await cdp.eval(`document.querySelector(${JSON.stringify(selector)})?.click()`);
+  };
 
-  await cdp.send('Page.stopScreencast');
+  await sleep(900);
+  // 1) Two procedural sea stacks (farallones) in the turquoise bay of Playa del Silencio
+  log('step 1: sea stacks');
+  await clickEl('#tool-hotbar [data-tool="formation"]');
+  await sleep(220);
+  await clickEl('#formation-subbar [data-formation="spire"]');
+  await sleep(350);
+  await click(455, 530);
+  await sleep(1100);
+  await click(580, 555);
+  await sleep(1200);
+
+  // 2) Natural stone arch with compact dramatic span across the bay
+  log('step 2: stone arch');
+  await clickEl('#formation-subbar [data-formation="arch"]');
+  await sleep(350);
+  await click(435, 470);
+  for (let i = 1; i <= 12; i++) {
+    await move(435 + (85 * i) / 12, 470 + (8 * i) / 12);
+    await sleep(35);
+  }
+  await click(520, 478);
+  await sleep(1800);
+
+  // 3) Raise dramatic coastal crags on the headland flank
+  log('step 3: raise');
+  await clickEl('#tool-hotbar [data-tool="strata"]');
   await sleep(300);
+  await drag([[675, 430], [740, 445], [800, 465]], 1300);
+  await sleep(1500);
+
+  // 4) Carve a cove notch into the right-hand green hillside
+  log('step 4: dig');
+  await clickEl('#tool-hotbar [data-tool="carve"]');
+  await sleep(300);
+  await drag([[890, 435], [955, 450], [1015, 465]], 1300);
+  await sleep(1800);
+
+  recording = false;
+  await captureLoop;
+  await sleep(150);
   ws.close();
   child.kill();
   clearTimeout(watchdog);
@@ -228,15 +245,16 @@ async function main() {
   fs.writeFileSync(listFile, `${list}\nfile '${frames[frames.length - 1].file.replace(/\\/g, '/')}'\n`);
 
   fs.mkdirSync(outDir, { recursive: true });
+  const ffmpegBin = process.env.FFMPEG_PATH || 'ffmpeg';
   const ff = (args) => {
-    const r = spawnSync('ffmpeg', ['-y', '-loglevel', 'error', ...args], { stdio: 'inherit' });
+    const r = spawnSync(ffmpegBin, ['-y', '-loglevel', 'warning', ...args], { stdio: 'inherit' });
     if (r.status !== 0) throw new Error(`ffmpeg failed: ${args.join(' ')}`);
   };
   const mp4 = path.join(outDir, 'demo.mp4');
-  ff(['-f', 'concat', '-safe', '0', '-i', listFile, '-vf', 'fps=30,format=yuv420p', '-c:v', 'libx264', '-crf', '28', '-preset', 'slow', '-movflags', '+faststart', mp4]);
+  ff(['-f', 'concat', '-safe', '0', '-i', listFile, '-vf', 'fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p', '-c:v', 'libx264', '-crf', '26', '-preset', 'medium', '-movflags', '+faststart', mp4]);
   // Animated WebP for the README (much smaller than a GIF of the same clip)
   const webp = path.join(outDir, 'demo.webp');
-  ff(['-i', mp4, '-vf', 'fps=12,scale=640:-1:flags=lanczos', '-loop', '0', '-c:v', 'libwebp', '-quality', '60', '-compression_level', '6', webp]);
+  ff(['-i', mp4, '-vf', 'fps=12,scale=768:-2:flags=lanczos', '-loop', '0', '-c:v', 'libwebp', '-quality', '68', '-compression_level', '3', webp]);
   const secs = frames[frames.length - 1].t - frames[0].t;
   console.log(`${frames.length} frames over ${secs.toFixed(1)} s (${(frames.length / secs).toFixed(1)} fps)`);
   for (const f of [mp4, webp]) console.log(`${path.relative(projectDir, f)}: ${(fs.statSync(f).size / 1e6).toFixed(1)} MB`);
@@ -248,5 +266,6 @@ main()
     process.exitCode = 1;
   })
   .finally(() => {
+    clearTimeout(watchdog);
     child.kill();
   });

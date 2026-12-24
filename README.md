@@ -4,16 +4,17 @@ Editor de costas en tiempo real, en el navegador: dibuja cordilleras, cabos y ca
 
 **▶ Pruébalo:** https://dacerrat.github.io/terreno-web/
 
-![Esculpiendo farallones, un arco, una cala y estratos en la Playa del Silencio](docs/media/demo.webp)
+![Playa del Silencio — TerrenoWeb WebGPU](docs/media/hero.jpg)
 
 > Necesita un navegador con WebGPU: Chrome o Edge recientes (o Firefox/Safari con WebGPU activado) y aceleración por hardware.
+
+![Esculpiendo farallones, arcos y acantilados en tiempo real sobre la Playa del Silencio](docs/media/demo.webp)
 
 | | |
 |---|---|
 | ![Isla Brava: la cala y su catarata](docs/media/isla-brava.jpg) | ![La laguna colgada de Isla Brava](docs/media/laguna.jpg) |
-| ![Playa del Silencio — Mirador de tarde](docs/media/silencio.jpg) | ![Tormenta atlántica sobre la Playa del Silencio](docs/media/storm.jpg) |
-| ![Vista aérea del relieve real del IGN](docs/media/aerial.jpg) | ![Temporal desde el mar frente a los acantilados](docs/media/sea_gale.jpg) |
-| ![Niebla marina matinal en el cabo](docs/media/fog.jpg) | ![Playa de cantos y bloques caídos al atardecer](docs/media/beach.jpg) |
+| ![Tormenta atlántica con rayo sobre la Playa del Silencio](docs/media/storm.jpg) | ![Vista aérea del relieve real del IGN](docs/media/aerial.jpg) |
+| ![Temporal desde el mar frente a los acantilados](docs/media/sea_gale.jpg) | ![Niebla marina matinal en el cabo](docs/media/fog.jpg) |
 
 ## Qué hace
 
