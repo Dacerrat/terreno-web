@@ -79,10 +79,13 @@ export function gloomFor(coverage: number): number {
   return t * t * (3 - 2 * t);
 }
 
+/** 0-1: how much of a storm there is overhead, for the light: it is all there from half way on. */
+export const stormLight = (storm: number): number => Math.min(1, Math.max(0, storm / 0.45));
+
 /** How far the lens opens for the light there is, as eyes and cameras do: 1 in mid-afternoon sunshine. */
-export function lensFor(sunDirY: number, coverage: number): number {
+export function lensFor(sunDirY: number, coverage: number, storm = 0): number {
   const missing = 0.47 - Math.max(sunDirY, -0.07);
-  return 1.0 + (missing > 0 ? 0.65 : 0.13) * missing + 0.17 * overcastFor(coverage);
+  return 1.0 + (missing > 0 ? 0.65 : 0.13) * missing + 0.17 * overcastFor(coverage) + 0.42 * gloomFor(coverage) * stormLight(storm);
 }
 
 /**

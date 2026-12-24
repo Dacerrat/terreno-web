@@ -17,6 +17,7 @@ import {
 } from './atmosphere/atmosphereParams.js';
 import { createSkyShader } from './atmosphere/skyShader.js';
 import { SkyDome } from './atmosphere/SkyDome.js';
+import { uRain, updateStorm } from './atmosphere/storm.js';
 import { SkyEnvironmentIBL } from './atmosphere/SkyEnvironmentIBL.js';
 import { SunLighting } from './atmosphere/SunLighting.js';
 import { applyGrassBenchmarkCamera, resolveInitialCamera, WORLD_VIEWS } from './core/cameraViews.js';
@@ -33,7 +34,7 @@ import { SculptInteraction } from './core/SculptInteraction.js';
 import { hideToast, importIntoWorld, loadAutosave, ScenePersistence, showToast } from './core/ScenePersistence.js';
 import type { LoadedScene } from './core/sceneIO.js';
 import { applySettings } from './core/sceneIO.js';
-import { advanceDayCycle, applyTimeOfDay, type AtmosphereState, copyOptions, createInitialState, seaSettings } from './core/state.js';
+import { advanceDayCycle, applyTimeOfDay, type AtmosphereState, copyOptions, createInitialState, rainFor, seaSettings } from './core/state.js';
 import { TerrainSync } from './core/TerrainSync.js';
 import { BeachStones } from './rocks/BeachStones.js';
 import { CliffRocksGPU, ROCK_DETAIL_LAYER } from './rocks/CliffRocksGPU.js';
@@ -41,6 +42,7 @@ import { IntertidalSkerries } from './rocks/IntertidalSkerries.js';
 import { loadRockAssets } from './rocks/rockAssets.js';
 import { StoneArchManager } from './rocks/StoneArchManager.js';
 import { HorizonWater } from './scene/HorizonWater.js';
+import { Lightning } from './scene/Lightning.js';
 import { KarstSDFWorld } from './sdf/KarstSDF.js';
 import { type KarstWorldSnapshot, SDF_HALF_XZ } from './sdf/karstTypes.js';
 import { KarstTerrainMesh } from './sdf/KarstTerrainMesh.js';
@@ -50,6 +52,7 @@ import { loadTerrainTextures } from './terrain/terrainTextures.js';
 import { ProceduralGrass } from './vegetation/ProceduralGrass.js';
 import { PostFX } from './render/PostFX.js';
 import { DynamicResolution } from './render/DynamicResolution.js';
+import { Rain } from './scene/Rain.js';
 import { SeaSpray } from './scene/SeaSpray.js';
 import { SurroundingTerrain } from './scene/SurroundingTerrain.js';
 
@@ -306,7 +309,11 @@ async function bootstrap(): Promise<void> {
   // Sky visibility & sea-level sun shadow traced through the terrain SDF (baked in the background).
   const skyVisBaker = new SkyVisibilityBaker(karstWorld, () => state.terrain.sdfNotchDepth);
   if (isBenchmarkMode) skyVisBaker.bakeNow(uniforms.uSunDir.value);
-  scene.add(seaSpray.sprite);
+  const rain = new Rain(karstWorld);
+  const lightning = new Lightning(karstWorld, sunLighting, (x, y, z, power) => {
+    if (!isBenchmarkMode) sound.thunder(x, y, z, power);
+  });
+  scene.add(seaSpray.sprite, rain.group, lightning.group);
 
   // ---- Interaction ----
   let controls!: SceneControls;
@@ -725,6 +732,8 @@ async function bootstrap(): Promise<void> {
       grass: proceduralGrass.group,
       plants: proceduralGrass,
       spray: seaSpray.sprite,
+      rain,
+      lightning,
       oldTerrain: terrainMesh.mesh,
       sound,
     };
@@ -736,6 +745,8 @@ async function bootstrap(): Promise<void> {
   let smoothedMs = 16.6;
   let renderedFrames = 0;
   let sculptedAt = -Infinity;
+  let skiesSeen = 0;
+  let rainSeen = 0;
 
   renderer.setAnimationLoop((now: number) => {
     if (openingMap) return;
@@ -759,12 +770,20 @@ async function bootstrap(): Promise<void> {
     // Captures don't wait for the sun to get where it is going.
     if (!isBenchmarkMode || state.dayCycle.heading !== null) advanceDayCycle(state, isBenchmarkMode ? 24 : dtSec);
     syncAtmosphereUniforms(uniforms, state, elapsedSeconds);
-    renderer.toneMappingExposure = state.exposure * lensFor(uniforms.uSunDir.value.y, state.cloudCoverage);
+    renderer.toneMappingExposure = state.exposure * lensFor(uniforms.uSunDir.value.y, state.cloudCoverage, state.storm);
+    updateStorm(rainFor(state.storm), elapsedSeconds, dtSec, isBenchmarkMode);
     skyShader.updateClouds(renderer, elapsedSeconds, weatherKey(state));
     const sea = seaSettings(state);
     horizonWater.update(renderer, elapsedSeconds, state.windSpeed, sea, sunLighting.sunLight);
+    lightning.update(camera, dtSec, state.storm, Math.tan((camera.fov * Math.PI) / 360) / Math.max(1, renderer.domElement.height));
     if (sunLighting.update(state, scene)) {
       skyIBL.requestRebake(now, 180);
+    }
+    // What things mirror has to wait for the new clouds, or it keeps the old ones.
+    if (skyShader.cloudMap.renewed !== skiesSeen || Math.abs(uRain.value - rainSeen) > 0.13) {
+      skiesSeen = skyShader.cloudMap.renewed;
+      rainSeen = uRain.value;
+      skyIBL.requestRebake(now, 30);
     }
     skyIBL.updateIfDue(scene, now);
     skyDome.update(camera);
@@ -793,6 +812,7 @@ async function bootstrap(): Promise<void> {
       interaction.resetSculptAccumulator();
     }
 
+    rain.update(camera, dtSec, horizonWater.uWindDir.value, state.windSpeed, uniforms.uSunDir.value.y, state.cloudCoverage, renderer.domElement.height, state.postfx.enabled && state.postfx.ao);
     seaSpray.sprite.visible = state.water.spray;
     seaSpray.update(sunLighting.sunLight, sunLighting.hemiLight, sea.waveHeight, now, horizonWater.coastalWaves.coast);
     if (!isBenchmarkMode) sound.update(elapsedSeconds, camera);

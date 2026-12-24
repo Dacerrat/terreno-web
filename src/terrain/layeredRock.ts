@@ -44,6 +44,7 @@ import {
   uBladeReach,
 } from './landCover.js';
 import { DETAIL } from '../core/device.js';
+import { onlyWhere, type Three } from './onlyWhere.js';
 
 /** Real width of the photographed surfaces, metres. Sampling them at any other size makes the cliff look like a model. */
 export const PALE_ROCK_SIZE = 4.3;
@@ -53,25 +54,6 @@ export const SAND_SIZE = 30;
 export const GRASS_SIZE = 1.6;
 /** Mean colour of the painted turf (MEAN in scripts/paint-turf.py). */
 const TURF_MEAN = vec3(0.2, 0.24, 0.08);
-type Three = [Node<'vec3'>, Node<'vec3'>, Node<'vec3'>];
-
-/**
- * Works something out only in the pixels that show it: each is rock, beach or turf, hardly ever two, and each of the
- * three costs more than the rest of the terrain together. `prepare` runs always: texture reads and derivatives have
- * to happen there, because the GPU cannot take them inside a branch. Its result is handed to `work`.
- */
-function onlyWhere<T>(shown: Node<'float'>, prepare: () => T, work: (ready: T) => Three): Three {
-  const all = Fn(() => {
-    const ready = prepare();
-    const out = mat3(vec3(0.0), vec3(0.0), vec3(1.0)).toVar();
-    If(shown.greaterThan(0.004), () => {
-      const [a, b, c] = work(ready);
-      out.assign(mat3(a, b, c));
-    });
-    return out;
-  })() as unknown as { element: (i: number) => Node<'vec3'> };
-  return [all.element(0), all.element(1), all.element(2)];
-}
 
 /** Twin of `hash11` in rockBeds.ts. */
 const hash11 = (i: Node<'float'>): Node<'float'> => {

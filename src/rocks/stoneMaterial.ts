@@ -21,6 +21,8 @@ import {
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshStandardNodeMaterial } from 'three/webgpu';
 import { applyIntertidalZone, valueNoise2D } from '../terrain/cliffGeology.js';
+import { soak } from '../atmosphere/storm.js';
+import { skyVisibilityVertex } from '../lighting/skyVisibility.js';
 import { PEBBLE_REACH, STONE_REACH } from '../terrain/landCover.js';
 
 /** Height over width of worn stones. */
@@ -93,9 +95,20 @@ export function stoneMaterial(
     undefined,
     0,
   );
-  m.colorNode = tidal.albedo;
+  const soaked = soak({
+    albedo: tidal.albedo,
+    rough: tidal.roughness,
+    wPos: positionWorld,
+    normal: vec3(0.0, 1.0, 0.0),
+    open: skyVisibilityVertex(positionWorld),
+    porous: float(0.15),
+    holds: float(0.0),
+    camDist: float(100.0),
+    near: false,
+  });
+  m.colorNode = soaked.albedo;
   // Worn stone stays dull even when wet: a mirror would give the shape away.
-  m.roughnessNode = clamp(tidal.roughness, 0.32, 0.95);
+  m.roughnessNode = clamp(soaked.rough, 0.29, 0.95);
   m.metalnessNode = float(0.0);
   m.aoNode = tidal.ao;
   m.normalNode = normalMap(texture(normals, uv()), vec2(0.9, 0.9));

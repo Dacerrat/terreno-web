@@ -66,6 +66,7 @@ import {
   rotateUV2D,
   samplePrecomputedTriplanarNormalOffset,
 } from '../terrain/cliffGeology.js';
+import { soak } from '../atmosphere/storm.js';
 import { DETAIL, LIGHT } from '../core/device.js';
 import { loadTurf, type TerrainTextures, type TurfTextures } from '../terrain/terrainTextures.js';
 import {
@@ -629,6 +630,24 @@ export class KarstTerrainMesh {
       layered ? 0 : 1,
     );
 
+    // Large-scale sky visibility (caves, arches, gullies) on top of the short-range SDF AO.
+    const baked = skyVisibilityVertex(positionWorld, normalWorld);
+    // The bake only covers the editable square; the land around it lies in the open.
+    const skyVis = layered
+      ? mix(baked, float(1.0), step(SDF_HALF_XZ, max(abs(wPos.x), abs(wPos.z))))
+      : baked;
+    const soaked = soak({
+      albedo: tidal.albedo,
+      rough: tidal.roughness,
+      wPos,
+      normal: smoothNormal,
+      open: skyVis,
+      porous: clamp(wSand.mul(layered ? 0.35 : 0.95).add(wRimDirt.mul(0.8)).add(wGrass.mul(0.7)), 0.0, 1.0),
+      holds: clamp(wCliff.add(wRimDirt.mul(0.9)).add(wGrass.mul(0.3)).add(wSand.mul(layered ? 0.12 : 0.6)), 0.0, 1.0),
+      camDist,
+      near: highDetail,
+    });
+
     // Physical beach normal zoning:
     // - Swash / freshly wet sand: dead smooth (0.03) -> mirror-like sky & cloud reflection!
     // - Intermediate damp sand: subtle tidal micro-grain (0.24, NO desert dunes!)
@@ -651,16 +670,12 @@ export class KarstTerrainMesh {
     const bumpScale = mix(0.84, 0.52, wGrass);
     let shaped: Node<'vec3'> = baseNormal.add(detailNormal.mul(bumpScale));
     if (rock) shaped = shaped.add(rock.tilt.mul(wCliff));
+    // Standing water is level, whatever lies under it.
+    shaped = mix(shaped, vec3(0.0, 1.0, 0.0), soaked.pool.mul(0.985)).add(soaked.tilt);
     const worldNormal = normalize(shaped);
 
-    material.colorNode = tidal.albedo;
-    material.roughnessNode = tidal.roughness;
-    // Large-scale sky visibility (caves, arches, gullies) on top of the short-range SDF AO.
-    const baked = skyVisibilityVertex(positionWorld, normalWorld);
-    // The bake only covers the editable square; the land around it lies in the open.
-    const skyVis = layered
-      ? mix(baked, float(1.0), step(SDF_HALF_XZ, max(abs(wPos.x), abs(wPos.z))))
-      : baked;
+    material.colorNode = soaked.albedo;
+    material.roughnessNode = soaked.rough;
     material.aoNode = tidal.ao.mul(skyVis);
     material.normalNode = transformNormalToView(worldNormal);
 
@@ -682,7 +697,8 @@ export class KarstTerrainMesh {
     // - Preserves mirror-wet beach sand & soaked intertidal rock reflections cleanly (0 cost on farMaterial!)
     const landReflection = highDetail ? landInReflectionVertex(positionWorld) : float(0.0);
     const wetSandSky = float(1.0).sub(landReflection.mul(tidal.wetMirrorMask).mul(0.9));
-    const shine = layered ? wGrass.mul(-0.82).add(1.0) : null;
+    const shine = layered ? max(wGrass.mul(-0.82).add(1.0), soaked.pool) : null;
+    const mirror = max(tidal.wetMirrorMask, soaked.pool);
     if (material instanceof PlantedMaterial) material.shineNode = shine;
     if (highDetail && material instanceof MeshPhysicalNodeMaterial) {
       const toCamNorm = normalize(cameraPosition.sub(wPos));
@@ -697,17 +713,18 @@ export class KarstTerrainMesh {
       material.specularIntensityNode = mix(
         lagardeSpecOcc,
         float(1.0),
-        tidal.wetMirrorMask.mul(0.92),
+        mirror.mul(0.92),
       ).mul(shine ? wetSandSky.mul(shine) : wetSandSky);
       material.clearcoatNode = clamp(
-        tidal.wetMirrorMask
+        mirror
           .mul(wetSandSky)
+          .add(soaked.film.mul(wCliff).mul(0.42).mul(lagardeSpecOcc))
           // On a beach the cliffs start metres above the water: no film of it there to mirror the sun.
           .add(tidal.tidalWetRock.mul(layered ? smoothstep(2.6, 1.2, wPos.y).mul(0.55) : 0.55).mul(lagardeSpecOcc)),
         0.0,
         1.0,
       );
-      material.clearcoatRoughnessNode = mix(float(0.03), float(0.11), tidal.wetDryProgress);
+      material.clearcoatRoughnessNode = mix(mix(float(0.03), float(0.11), tidal.wetDryProgress), float(0.24), soaked.film.mul(mirror.oneMinus()));
     }
 
     // 3D Projected Subtle Brush Ring (whisper-soft on hover, crisp when clicking/sculpting)
@@ -751,7 +768,7 @@ export class KarstTerrainMesh {
     });
     // Only the live water sheet gets the extra sky mirror; damp sand just darkens.
     // Plus warm light bounced off sunlit rock and sand into the places the sky can't reach.
-    material.emissiveNode = cursorAndWetMirrorFn(positionWorld, worldNormal, tidal.swashSmoothMask).add(
+    material.emissiveNode = cursorAndWetMirrorFn(positionWorld, worldNormal, max(tidal.swashSmoothMask, soaked.pool)).add(
       tidal.albedo.mul(uBounceLight).mul(float(1.0).sub(skyVis)),
     );
 

@@ -33,6 +33,7 @@ import {
 import type Node from 'three/src/nodes/core/Node.js';
 import type { MeshStandardNodeMaterial } from 'three/webgpu';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
+import { uWet } from '../atmosphere/storm.js';
 import { random } from '../rocks/stoneMaterial.js';
 import { valueNoise2D } from '../terrain/cliffGeology.js';
 import { PlantedMaterial } from '../terrain/PlantedMaterial.js';
@@ -288,8 +289,9 @@ export function bladeMaterial(look: GrassLook, buffers: GrassBuffers, kind: 'bla
   const n = normalize(vNormal.xyz);
   // A paler rib and light edges, only close enough to see them.
   const rib = smoothstep(0.28, 0.0, vBlade.y.abs()).mul(0.2).sub(vBlade.y.abs().mul(0.1)).mul(near);
-  m.colorNode = vColour.rgb.mul(mix(mix(float(0.74), float(0.86), vBlade.w), float(1.05), deep)).mul(rib.add(1.0));
-  m.roughnessNode = mix(float(0.72), float(0.5), near);
+  // Wet leaves are deeper in colour and shine.
+  m.colorNode = vColour.rgb.mul(mix(mix(float(0.74), float(0.86), vBlade.w), float(1.05), deep)).mul(rib.add(1.0)).mul(uWet.mul(-0.24).add(1.0));
+  m.roughnessNode = mix(float(0.72), float(0.5), near).sub(uWet.mul(0.2));
   m.metalnessNode = float(0.0);
   m.shineNode = mix(float(0.14), float(0.42), near).mul(deep);
   m.aoNode = mix(mix(float(0.5), float(0.72), vBlade.w), float(1.0), pow(deep, 0.8)).mul(vNormal.w);

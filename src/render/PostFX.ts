@@ -1,6 +1,7 @@
 import {
   type Camera,
   LinearSRGBColorSpace,
+  MaterialBlending,
   NoToneMapping,
   type Scene,
   SRGBColorSpace,
@@ -39,8 +40,9 @@ import {
   vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
-import { RenderPipeline, type Node as WebGPUNode, type WebGPURenderer } from 'three/webgpu';
+import { BlendMode, RenderPipeline, type Node as WebGPUNode, type WebGPURenderer } from 'three/webgpu';
 import type { KarstSDFWorld } from '../sdf/KarstSDF.js';
+import { rainVeil } from './rainVeil.js';
 
 export interface PostFXSettings {
   enabled: boolean;
@@ -99,6 +101,9 @@ export const DEFAULT_POSTFX: PostFXSettings = {
 };
 
 const _camFwd = new Vector3();
+
+/** For the `mrtNode` of a see-through material, while the picture of normals is being taken (`ao`): writes nothing in it. */
+export const KEEP_NORMALS = mrt({ normal: vec4(0.0, 0.0, 0.0, 0.0) });
 
 /**
  * Screen-space post-processing & physical camera optics:
@@ -200,7 +205,10 @@ export class PostFX {
     // Single-sampled: the water's depth/colour copies can't read an MSAA target.
     const scenePass = pass(this.scene, this.camera, { samples: 0 });
     if (s.ao) {
-      scenePass.setMRT(mrt({ output, normal: packNormalToRGB(normalView) }));
+      const pictures = mrt({ output, normal: packNormalToRGB(normalView) });
+      // Things that are see-through may leave the normals behind them alone (`KEEP_NORMALS`).
+      pictures.setBlendMode('normal', new BlendMode(MaterialBlending));
+      scenePass.setMRT(pictures);
     }
     const color = scenePass.getTextureNode('output');
     const depth = scenePass.getTextureNode('depth');
@@ -218,7 +226,11 @@ export class PostFX {
       aoPass.distanceFallOff.value = 0.85;
       aoPass.scale.value = 0.85;
       aoPass.samples.value = 12;
-      const aoTerm = aoPass.getTextureNode().r;
+      // Taken at half size and with noise: four neighbours together leave no black specks on smooth rock.
+      const shade = aoPass.getTextureNode();
+      const px = vec2(1.0).div(screenSize);
+      const tap = (x: number, y: number): Node<'float'> => shade.sample(screenUV.add(px.mul(vec2(x, y)))).r;
+      const aoTerm = tap(-1.5, -0.5).add(tap(0.5, -1.5)).add(tap(1.5, 0.5)).add(tap(-0.5, 1.5)).mul(0.25);
       const isGeometry = depth.r.lessThan(0.99999);
       const viewPos = getViewPosition(screenUV, depth.r, this.uProjInv);
       const worldY = this.uCamWorld.mul(vec4(viewPos, 1.0)).y;
@@ -230,6 +242,9 @@ export class PostFX {
       );
       rgb = rgb.mul(aoMix);
     }
+
+    // Rain in the air in front of everything (nothing while it is dry).
+    rgb = rainVeil(rgb, getViewPosition(screenUV, depth.r, this.uProjInv), this.uCamWorld as unknown as Node<'mat4'>);
 
     // 2. Eye Auto-Exposure (HDR linear)
     if (s.autoExposure) {

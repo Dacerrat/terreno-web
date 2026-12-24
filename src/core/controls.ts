@@ -2,7 +2,7 @@ import { Euler, MOUSE, PerspectiveCamera, TOUCH, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { formatHour } from '../atmosphere/solarPosition.js';
 import type { AtmosphereState, BrushTool, FormationKind, WeatherName } from './state.js';
-import { applyGale, applyTimeOfDay, applyWeather, WEATHER_NAMES } from './state.js';
+import { applyGale, applyStorm, applyTimeOfDay, applyWeather, WEATHER_NAMES } from './state.js';
 import { getQuality, isHandheld, type Quality, setQuality } from './device.js';
 import { getControlsHint, getLang, getTouchHint, L, onLangChange, setLang, type Lang } from './i18n.js';
 import { isRealMap, type MapId, REAL_MAPS, type RealMapId } from './maps.js';
@@ -1115,6 +1115,16 @@ export function createSceneControls(
             unit: '%',
             get: () => state.gale * 100,
             set: (v) => applyGale(state, v / 100),
+          },
+          {
+            kind: 'range',
+            label: L('Storm (rain, lightning)', 'Tormenta (lluvia, rayos)'),
+            min: 0,
+            max: 100,
+            step: 5,
+            unit: '%',
+            get: () => state.storm * 100,
+            set: (v) => applyStorm(state, v / 100),
           },
           { kind: 'section', title: L('Time of day', 'Hora del día') },
           {

@@ -3,7 +3,7 @@ import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import { LIGHT } from '../core/device.js';
 import type { AtmosphereState } from '../core/state.js';
 import { sunDirectionFromAngles } from '../core/state.js';
-import { computeSkyAmbientCPU, computeSunTransmittanceCPU, gloomFor, overcastFor } from './atmosphereParams.js';
+import { computeSkyAmbientCPU, computeSunTransmittanceCPU, gloomFor, overcastFor, stormLight } from './atmosphereParams.js';
 
 export class SunLighting {
   public readonly sunLight: DirectionalLight;
@@ -25,6 +25,7 @@ export class SunLighting {
   private lastHaze = Number.NaN;
   private lastOzone = Number.NaN;
   private lastCloudCoverage = Number.NaN;
+  private lastStorm = Number.NaN;
 
   /** Cascaded shadow maps: sharp near the camera, still covering the far cliffs. */
   private readonly csm: CSMShadowNode;
@@ -71,6 +72,37 @@ export class SunLighting {
     this.hemiLight = new HemisphereLight(0x98c2f0, 0x3b4d5a, 1.45);
     this.hemiLight.name = 'SkyHemisphereLight';
     scene.add(this.hemiLight);
+  }
+
+  private flashing = false;
+  private readonly sunPosition = new Vector3();
+  private readonly sunOwn = { colour: new Color(), intensity: 0 };
+
+  /**
+   * For the instant of a flash the bolt takes the place of the sun, which under those clouds hardly counts: the land gets
+   * hard shadows from the side where it strikes, and the sea its glitter. `null`: the sun is back.
+   */
+  public setFlash(dir: Vector3 | null, colour: Color, strength: number): void {
+    const sun = this.sunLight;
+    if (dir) {
+      if (!this.flashing) {
+        this.flashing = true;
+        this.sunPosition.copy(sun.position);
+        this.sunOwn.colour.copy(sun.color);
+        this.sunOwn.intensity = sun.intensity;
+        sun.position.copy(dir).multiplyScalar(760);
+        this.markShadowDirty();
+      }
+      sun.color.copy(colour);
+      sun.intensity = Math.max(strength, this.sunOwn.intensity * 0.4);
+      return;
+    }
+    if (!this.flashing) return;
+    this.flashing = false;
+    sun.position.copy(this.sunPosition);
+    sun.color.copy(this.sunOwn.colour);
+    sun.intensity = this.sunOwn.intensity;
+    this.markShadowDirty();
   }
 
   public markShadowDirty(): void {
@@ -125,9 +157,11 @@ export class SunLighting {
     const atmoChanged =
       state.haze !== this.lastHaze ||
       state.ozone !== this.lastOzone ||
-      state.cloudCoverage !== this.lastCloudCoverage;
+      state.cloudCoverage !== this.lastCloudCoverage ||
+      state.storm !== this.lastStorm;
 
-    if (!sunMoved && !atmoChanged) {
+    // It moves on once the flash is over.
+    if ((!sunMoved && !atmoChanged) || this.flashing) {
       return false;
     }
 
@@ -136,6 +170,7 @@ export class SunLighting {
     this.lastHaze = state.haze;
     this.lastOzone = state.ozone;
     this.lastCloudCoverage = state.cloudCoverage;
+    this.lastStorm = state.storm;
 
     if (sunMoved) {
       this.markShadowDirty();
@@ -152,9 +187,12 @@ export class SunLighting {
     this.sunLight.color.setRGB(this.sunColor.r, this.sunColor.g / 0.894, this.sunColor.b / 0.853);
     // A closed deck lets through almost no direct sun: what is left of the day comes from the whole sky.
     const overcast = overcastFor(state.cloudCoverage);
-    const gloom = 1.0 - 0.4 * gloomFor(state.cloudCoverage);
+    const gloom = gloomFor(state.cloudCoverage);
+    // Under a storm none at all: a glint of the sun on wet rock would give it away. The light is grey and comes from everywhere.
+    const storm = stormLight(state.storm);
+    const dims = (dry: number, wet: number): number => 1.0 - gloom * (dry + (wet - dry) * storm);
     // One opens the lens as the sun goes down, so it dims less than it really does.
-    this.sunLight.intensity = 7.9 * Math.sqrt(Math.max(0.0, luma)) * (1.0 - 0.9 * overcast) * gloom;
+    this.sunLight.intensity = 7.9 * Math.sqrt(Math.max(0.0, luma)) * (1.0 - 0.9 * overcast) * dims(0.4, 0.94);
 
     const { skyIntensity } = computeSkyAmbientCPU(
       this.sunDir.y,
@@ -173,16 +211,17 @@ export class SunLighting {
     this.hemiLight.groundColor.copy(this.groundAmbient);
     // At sunset itself the glow of the whole sky is all the light there is, and eyes and cameras open up to it.
     const glow = Math.max(0.0, 1.0 - Math.abs(this.sunDir.y) / 0.13);
-    this.hemiLight.intensity = skyIntensity * 0.46 * (1.0 + 2.6 * low + 2.4 * overcast) * gloom + 0.62 * glow;
+    this.hemiLight.intensity = skyIntensity * 0.46 * (1.0 + 2.6 * low + 2.4 * overcast) * dims(0.4, 0.22) + 0.62 * glow;
 
     // Atmospheric sky-bounce fill light from opposite azimuth so shadowed cliff faces reveal full limestone strata
     this.skyFillLight.position.set(-this.sunDir.x * 260, 165, -this.sunDir.z * 260);
     this.skyFillLight.color.copy(this.skyAmbient).lerp(this.fillTint, 0.55);
-    this.skyFillLight.intensity = (0.14 + 0.24 * dayFactor) * (1.0 - 0.7 * overcast);
+    // It has a direction, so wet rock would mirror it as a blue sun: not in the rain.
+    this.skyFillLight.intensity = (0.14 + 0.24 * dayFactor) * (1.0 - (0.7 + 0.3 * storm) * overcast);
 
     if (scene) {
       // Luminous daytime PMREM IBL (~0.62 at midday -> natural photographic shadow fill!)
-      scene.environmentIntensity = (0.28 + 0.34 * dayFactor) * (1.0 + 1.1 * low + 1.1 * overcast) * gloom + 0.3 * glow;
+      scene.environmentIntensity = (0.28 + 0.34 * dayFactor) * (1.0 + 1.1 * low + 1.1 * overcast) * dims(0.4, 0.05) + 0.3 * glow;
     }
 
     return true;

@@ -51,6 +51,8 @@ export class CloudMap {
   /** The weather changed again since this sky was begun. */
   private again = false;
   private lastFrame = 0;
+  /** How many times the sky has been drawn anew because the weather or the hour had changed. */
+  public renewed = 0;
 
   private readonly olderSky;
   private readonly newerSky;
@@ -118,7 +120,10 @@ export class CloudMap {
     if (this.row === HEIGHT) {
       const { hurry, again } = this;
       this.turn();
-      if (hurry) this.forget();
+      if (hurry) {
+        this.forget();
+        this.renewed++;
+      }
       this.hurry = again;
       this.again = false;
     }

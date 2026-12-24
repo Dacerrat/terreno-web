@@ -1,4 +1,7 @@
 import {
+  min,
+  vec2,
+  atan,
   abs,
   asin,
   cameraPosition,
@@ -25,6 +28,8 @@ import type Node from 'three/src/nodes/core/Node.js';
 import type { WebGPURenderer } from 'three/webgpu';
 import type { AtmosphereUniforms } from './atmosphereParams.js';
 import { CloudMap } from './CloudMap.js';
+import { uFlash, uFlashDir, uRain, uRainTime } from './storm.js';
+import { valueNoise2D } from '../terrain/cliffGeology.js';
 import {
   CLOUD_EARTH_RADIUS_KM,
   createVolumetricClouds,
@@ -266,6 +271,13 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     },
   );
 
+  /** Lightning lights the clouds around it from within: their thick parts stay dark against the thin ones. */
+  const flashInClouds = (dir: Node<'vec3'>, seen: Node<'vec4'>): Node<'vec3'> => {
+    const off = dot(dir, uFlashDir).sub(1.0);
+    const relief = clamp(dot(seen.xyz, vec3(0.33)).div(max(uSunDir.y.add(0.12), 0.05)).mul(2.2), 0.45, 1.9);
+    return uFlash.mul(exp(off.mul(26.0)).mul(0.9).add(exp(off.mul(5.0)).mul(0.3)).add(0.025)).mul(relief).mul(seen.w.oneMinus());
+  };
+
   /**
    * Full physical sky + the clouds of `CloudMap`
    * (used by SkyDome and reflected automatically by HorizonWater's planar reflector()!).
@@ -277,7 +289,7 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       const sky = computeBaseSkyWithSun(rd, includeSunFlag, sunPeakEnergy);
 
       const seen = cloudMap.sample(upperDir);
-      const withClouds = sky.mul(seen.w).add(seen.xyz);
+      const withClouds = sky.mul(seen.w).add(seen.xyz).add(flashInClouds(upperDir, seen));
 
       const sunDay = smoothstep(-0.08, 0.35, uSunDir.y);
       const abyssOcean = mix(vec3(0.005, 0.014, 0.026), vec3(0.016, 0.044, 0.072), sunDay);
@@ -324,7 +336,9 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     const withClouds = sky.mul(seen.w).add(seen.xyz);
 
     const sunDay = smoothstep(-0.08, 0.35, uSunDir.y);
-    const abyssOcean = mix(vec3(0.005, 0.014, 0.026), vec3(0.018, 0.05, 0.082), sunDay);
+    // Under a grey sky the sea is grey as well, and in the rain it hardly differs from it.
+    const greySea = computeFastHorizonColor(vec3(rd.x, 0.02, rd.z)).mul(uRain.mul(0.3).add(0.3));
+    const abyssOcean = mix(mix(vec3(0.005, 0.014, 0.026), vec3(0.018, 0.05, 0.082), sunDay), greySea, overcast);
     const belowMix = smoothstep(-0.08, 0.01, rd.y);
     return mix(abyssOcean, withClouds, belowMix);
   });
@@ -370,6 +384,10 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
     },
   );
 
+  /** What falling rain scatters: the grey of the sky, and the light of a flash, more towards it. */
+  const rainLight = (dir: Node<'vec3'>, horizon: Node<'vec3'>): Node<'vec3'> =>
+    horizon.mul(0.9).add(uFlash.mul(exp(dot(dir, uFlashDir).sub(1.0).mul(5.0)).mul(0.34).add(0.05)));
+
   const computeAerialTransmittanceAndInScatter = (wPos: Node<'vec3'>, cPos: Node<'vec3'>) => {
     const toWorld = wPos.sub(cPos);
     const dist = length(toWorld);
@@ -413,9 +431,14 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
 
     // Sea mist sits between the camera and the aerial-perspective haze.
     const mist = computeSeaMist(dir, dist, cPos.y);
-    const mistT = mist.w;
+    // And the rain in front of it all: a kilometre and a half of view in a downpour.
+    const rainT = exp(uRain.mul(max(dist.sub(18.0), 0.0)).mul(-0.00135));
+    const mistT = mist.w.mul(rainT);
     const transmittanceWithMist = transmittance.mul(mistT);
-    const inScatter = aerialInScatter.mul(mistT).add(mist.xyz.mul(float(1.0).sub(mistT)));
+    const inScatter = aerialInScatter
+      .mul(mistT)
+      .add(mist.xyz.mul(float(1.0).sub(mist.w)).mul(rainT))
+      .add(rainLight(skySampleDir, baseInScatterColor).mul(rainT.oneMinus()));
 
     return { transmittance: transmittanceWithMist, inScatter };
   };
@@ -449,7 +472,18 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
 
   const applySeaMistToSky = (skyColor: Node<'vec3'>, viewDir: Node<'vec3'>): Node<'vec3'> => {
     const mist = computeSeaMist(viewDir, float(12000.0), cameraPosition.y);
-    return mix(mist.xyz, skyColor, mist.w);
+    const seen = mix(mist.xyz, skyColor, mist.w);
+    // It falls from some nine hundred metres up, and thicker here than there: curtains, leaning with the wind.
+    const up = max(viewDir.y, 0.0);
+    const around = atan(viewDir.z, viewDir.x).mul(12 / Math.PI);
+    const lean = around.add(up.mul(5.0)).add(uRainTime.mul(0.012));
+    const broad = valueNoise2D(vec2(lean.mul(0.5).add(3.7), uRainTime.mul(0.01)));
+    const strands = valueNoise2D(vec2(lean.mul(5.0), up.mul(1.7).sub(uRainTime.mul(0.05))));
+    const curtains = broad.mul(1.9).add(strands.mul(0.7)).mul(smoothstep(0.42, 0.06, up)).add(0.3);
+    const path = min(float(900.0).div(up.add(0.045)), 9000.0);
+    const rainT = exp(uRain.mul(path).mul(curtains).mul(-0.00036));
+    const horizon = computeFastHorizonColor(normalize(vec3(viewDir.x, max(viewDir.y, 0.01), viewDir.z)));
+    return seen.mul(rainT).add(rainLight(viewDir, horizon).mul(rainT.oneMinus()));
   };
 
   return {

@@ -68,6 +68,7 @@ import { NearGrass } from './NearGrass.js';
 import { moundSprays, uprightSprays } from './sprays.js';
 import { drawnAt, type PlantArrays, type Ranked, rankPlants, thinned, type Thinning, THINNING } from './thinning.js';
 import { flowerGroup, flowerPlant, hedgePlant, scrubPlant, UPRIGHT } from './wildScrub.js';
+import { uWet } from '../atmosphere/storm.js';
 import { LIGHT } from '../core/device.js';
 import { fitToDevice } from '../terrain/terrainTextures.js';
 import { StillGroup } from '../core/StillGroup.js';
@@ -1248,8 +1249,9 @@ export class ProceduralGrass {
     const grazingDamp = mix(float(0.14), float(0.45), smoothstep(0.05, 0.55, NdotV));
     const distSpecDamp = mix(float(1.0), float(0.18), smoothstep(18.0, 88.0, vCamDist));
 
-    material.colorNode = finalAlbedo;
-    material.roughnessNode = foliageRough;
+    // Wet leaves are deeper in colour and shine.
+    material.colorNode = finalAlbedo.mul(uWet.mul(-0.24).add(1.0));
+    material.roughnessNode = foliageRough.sub(uWet.mul(0.2));
     material.aoNode = finalAO;
     material.specularIntensityNode = clamp(
       lagardeSpecOcc.mul(grazingDamp).mul(distSpecDamp),

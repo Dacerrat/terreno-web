@@ -239,8 +239,7 @@ export const WEATHERS: Record<WeatherName, WeatherValues> = {
   },
 };
 
-/** Those that can be picked. The thunderstorm joins them once it rains. */
-export const WEATHER_NAMES = (Object.keys(WEATHERS) as WeatherName[]).filter((name) => name !== 'storm');
+export const WEATHER_NAMES = Object.keys(WEATHERS) as WeatherName[];
 
 export function createInitialState(): AtmosphereState {
   return {

@@ -1,7 +1,8 @@
 import { BackSide, Mesh, Scene, SphereGeometry } from 'three';
-import { normalize, positionLocal } from 'three/tsl';
+import { clamp, mix, normalize, positionLocal, smoothstep } from 'three/tsl';
 import { MeshBasicNodeMaterial, PMREMGenerator, type WebGPURenderer } from 'three/webgpu';
 import type { SkyShaderNodes } from './skyShader.js';
+import { uRain } from './storm.js';
 
 /**
  * Real GPU PMREM Image-Based Lighting (IBL) baked directly from the physical sky + 3D volumetric clouds.
@@ -26,7 +27,10 @@ export class SkyEnvironmentIBL {
       depthWrite: false,
       fog: false,
     });
-    mat.colorNode = skyShader.computeSkyRadianceForIBL(normalize(positionLocal));
+    const dir = normalize(positionLocal);
+    const sky = skyShader.computeSkyRadianceForIBL(dir);
+    // When it rains the horizon is lost in it, for whatever mirrors it as well.
+    mat.colorNode = mix(sky, mix(sky, skyShader.applySeaMistToSky(sky, dir), smoothstep(-0.03, 0.02, dir.y)), clamp(uRain.mul(8.0), 0.0, 1.0));
 
     this.envMesh = new Mesh(geo, mat);
     this.envMesh.name = 'SkyEnvIBLDome';

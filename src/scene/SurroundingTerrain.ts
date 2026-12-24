@@ -32,6 +32,7 @@ import { fieldColour, fieldNode, meadowColour, PLANTED_BELT, scrubColour, wildCo
 import { canopyAt, type CanopyView } from '../terrain/layeredRock.js';
 import { PlantedMaterial } from '../terrain/PlantedMaterial.js';
 import { StillGroup } from '../core/StillGroup.js';
+import { uWet } from '../atmosphere/storm.js';
 
 const CHUNK = (SDF_HALF_XZ * 2) / CHUNK_COUNT_XZ; // 48 m
 const TILE = 4; // chunks per side of one mesh
@@ -299,7 +300,7 @@ function createFarMaterial(canopy: Pick<CanopyView, 'cover' | 'sunDir'>): MeshSt
   let land = mix(mix(heath, fieldColour(field.tone, small), farmed), trees, wooded.mul(0.9));
   land = land.mul(mix(top.light, float(1.0), open.mul(0.6)));
   const bare = smoothstep(0.23, 0.29, slope.add(rib.sub(0.5).mul(0.14)).add(grain.sub(0.5).mul(0.14)).add(mid.sub(0.5).mul(0.1)));
-  m.colorNode = mix(land, rock, bare);
+  m.colorNode = mix(land, rock, bare).mul(uWet.mul(-0.3).add(1.0));
   m.normalNode = transformNormalToView(normalize(
       normalWorld
         .sub(bedNormal.mul(ribSlope.mul(bare).mul(11.0)))

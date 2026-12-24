@@ -43,6 +43,7 @@ import {
 import type Node from 'three/src/nodes/core/Node.js';
 import { MeshStandardNodeMaterial, type WebGPURenderer } from 'three/webgpu';
 import type { AtmosphereUniforms } from '../atmosphere/atmosphereParams.js';
+import { rainRings, uRain } from '../atmosphere/storm.js';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import type { WaterSettingsState } from '../core/state.js';
 import { TERRAIN_HALF_WORLD, TerrainGPU } from '../terrain/TerrainGPU.js';
@@ -479,6 +480,15 @@ export class HorizonWater {
       const far = smoothstep(200.0, 900.0, length(wPos.sub(cameraPosition))).mul(0.8);
       variance.addAssign(dot(slope, slope).mul(far));
       slope.mulAssign(float(1.0).sub(far));
+      // Rain: each drop opens its rings, and from a few metres on the pitted surface only looks duller.
+      If(uRain.greaterThan(0.004), () => {
+        const away = length(wPos.sub(cameraPosition));
+        slope.mulAssign(uRain.mul(-0.16).add(1.0));
+        variance.addAssign(uRain.mul(smoothstep(3.0, 45.0, away)).mul(0.017));
+        If(away.lessThan(30.0), () => {
+          slope.addAssign(rainRings(wPos.xz, uRain.mul(0.95)).mul(smoothstep(30.0, 8.0, away)).mul(0.36));
+        });
+      });
       return vec4(slope.add(swellSlope), variance, fold);
     });
     const slopes = slopeSample(positionWorld, swellSurface.yz.mul(insideDomainMask), shelter).toVar();

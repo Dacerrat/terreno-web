@@ -29,6 +29,7 @@ import {
   hash21,
   sampleRotatedTriplanar,
 } from '../terrain/cliffGeology.js';
+import { soak } from '../atmosphere/storm.js';
 import { GREY_ROCK_SIZE, PALE_ROCK_SIZE, toShingleGrey } from '../terrain/layeredRock.js';
 import type { TerrainTextures } from '../terrain/terrainTextures.js';
 import type { RockAsset } from './rockAssets.js';
@@ -192,9 +193,20 @@ export function createCliffRockMaterial(
   const shoreAlbedo = mix(tidal.albedo, film, uLayeredRock.mul(0.72));
   const finalAlbedo = mix(shoreAlbedo, vec3(0.95, 0.14, 0.14), clamp(uDebugRed, 0.0, 1.0));
 
-  material.colorNode = finalAlbedo;
-  material.roughnessNode = tidal.roughness;
   const skyVis = skyVisibilityVertex(positionWorld, normalWorldGeometry);
+  const soaked = soak({
+    albedo: finalAlbedo,
+    rough: tidal.roughness,
+    wPos,
+    normal: rockGeomN,
+    open: skyVis,
+    porous: float(0.2),
+    holds: float(0.0),
+    camDist: float(100.0),
+    near: false,
+  });
+  material.colorNode = soaked.albedo;
+  material.roughnessNode = soaked.rough;
   material.aoNode = tidal.ao.mul(skyVis);
   material.emissiveNode = finalAlbedo.mul(uBounceLight).mul(float(1.0).sub(skyVis));
   material.normalNode = normalMap(texture(asset.normalMap, uvNode), vec2(0.62, 0.62));
