@@ -46,7 +46,8 @@ export class DynamicResolution {
   /** Once per picture, with the time `requestAnimationFrame` gives. Whether `scale` has changed. */
   public update(now: number): boolean {
     if (this.windowStart < 0) {
-      this.start(now);
+      // A scene that has just opened is still being planted.
+      this.start(now + 2500);
       return false;
     }
     if (now > this.windowStart) this.pictures++;
@@ -95,10 +96,11 @@ export class DynamicResolution {
     }
 
     const next = Math.min(1, round(scale + (scale < good ? 0.05 : 0.1)));
-    // As fast as the screen there is no telling how much is left: it takes a try. Otherwise most of the time goes in pixels.
+    // As fast as the screen there is no telling how much is left: it takes a try. Otherwise, about a third of the time goes
+    // in pixels, and the rest is there whatever their number.
     const free = fps > 950 / this.period();
-    const then = fps / (0.3 + 0.7 * (next / scale) ** 2);
-    if (scale < 1 && now >= this.holdUntil && (free || then > this.wanted(next) * 1.04)) {
+    const then = fps / (0.65 + 0.35 * (next / scale) ** 2);
+    if (scale < 1 && now >= this.holdUntil && (free || then > this.wanted(next) * 1.02)) {
       // In no hurry where it can hardly be told: every change takes a moment.
       if (++this.goodWindows >= (scale < good ? 4 : 8)) return next;
     } else {
