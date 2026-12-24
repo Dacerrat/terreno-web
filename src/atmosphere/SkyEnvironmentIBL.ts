@@ -38,16 +38,14 @@ export class SkyEnvironmentIBL {
   }
 
   public bakeNow(targetScene: Scene): void {
-    const nextTarget = this.pmrem.fromScene(this.envScene, 0.015, 0.1, 100, {
+    // Always into the same texture: with another one three.js would build every material of the scene again, and the
+    // picture would freeze for half a second.
+    this.currentTarget = this.pmrem.fromScene(this.envScene, 0.015, 0.1, 100, {
       size: 256,
+      renderTarget: this.currentTarget,
     });
-    const prev = this.currentTarget;
-    this.currentTarget = nextTarget;
-    targetScene.environment = nextTarget.texture;
+    targetScene.environment = this.currentTarget.texture;
     this.rebakePending = false;
-    if (prev) {
-      prev.dispose();
-    }
   }
 
   public requestRebake(nowMs: number, delayMs = 180): void {

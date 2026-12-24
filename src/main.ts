@@ -269,6 +269,9 @@ async function bootstrap(): Promise<void> {
     sunLighting,
     coastalWaves: horizonWater.coastalWaves,
   });
+  /** The licence of the relief asks for its source to be named. */
+  const creditOf = (map: { credit: string }): string => L(`Terrain data: ${map.credit}`, `Datos del relieve: ${map.credit}`);
+  let startCredit = '';
   const meshingLabel = L('Meshing cliffs, rocks & grass…', 'Mallando acantilados, rocas y hierba…');
   setLoading(meshingLabel, 0.82);
   await nextPaint();
@@ -276,7 +279,8 @@ async function bootstrap(): Promise<void> {
     const aroundDone = loadingSteps(meshingLabel, 0.82, 0.86);
     try {
       // The heights of a saved scene are in place already: the map only adds its rock and the land around.
-      await maps.open(startMap, aroundDone, savedScene ? () => {} : undefined);
+      const map = await maps.open(startMap, aroundDone, savedScene ? () => {} : undefined);
+      if (map) startCredit = creditOf(map);
     } catch (err) {
       console.warn('[TerrenoWeb] No se pudo cargar el mapa; se abre la isla.', err);
     }
@@ -375,6 +379,30 @@ async function bootstrap(): Promise<void> {
   let openingMap = false;
 
   /**
+   * The first pictures of a scene have the graphics driver build what they need, seconds behind the page: the loading
+   * screen stays until it has caught up and nothing new has come up for a while. Otherwise the scene would show, and freeze.
+   */
+  const firstPictures = async (): Promise<void> => {
+    const { queue } = (renderer.backend as unknown as { device: GPUDevice }).device;
+    const label = L('Compiling shaders…', 'Compilando shaders…');
+    const start = performance.now();
+    // Should the driver never answer, a scene that stutters is better than none.
+    const patience = new Promise<void>((r) => setTimeout(r, 30000));
+    let built = -1;
+    for (let calm = 0; calm < 12; ) {
+      await nextPaint();
+      // The page may be a good many pictures ahead of the driver.
+      if (calm === 11) await Promise.race([queue.onSubmittedWorkDone(), patience]);
+      const seconds = (performance.now() - start) / 1000;
+      if (seconds > 30) break;
+      setLoading(label, 0.95 + 0.05 * Math.min(1, seconds / 6));
+      const programs = renderer.info.memory.programs;
+      calm = programs === built ? calm + 1 : 0;
+      built = programs;
+    }
+  };
+
+  /**
    * Opens a map with the ground and camera of `scene`, or as it comes. Real places take seconds to mesh: they open
    * behind the loading screen, with the frame loop at rest.
    */
@@ -383,6 +411,7 @@ async function bootstrap(): Promise<void> {
     const real = isRealMap(id) ? REAL_MAPS[id] : null;
     const changed = karstWorld.mapId !== id;
     const fill = scene_ ? () => importIntoWorld(karstWorld, scene_) : undefined;
+    let credit = '';
     openingMap = true;
     hideToast();
     try {
@@ -393,7 +422,7 @@ async function bootstrap(): Promise<void> {
         await nextPaint();
         const map = await maps.open(id, loadingSteps(label, 0.05, 0.35), fill);
         await sync.rebuildKarstInSteps(loadingSteps(label, 0.35, 0.92));
-        if (map) showToast(L(`Terrain data: ${map.credit}`, `Datos del relieve: ${map.credit}`), undefined, 9000);
+        if (map) credit = creditOf(map);
       } else {
         await maps.open(id, undefined, fill);
         sync.rebuildKarstAndSyncWater();
@@ -410,15 +439,16 @@ async function bootstrap(): Promise<void> {
       rememberMap(id);
     } catch (err) {
       console.warn('[TerrenoWeb] No se pudo abrir el mapa:', err);
+      credit = '';
       showToast(L('Could not open that map.', 'No se pudo abrir ese mapa.'));
     }
     openingMap = false;
     controls.refreshGUI();
     interaction.rayPickDirty = true;
     if (real) {
-      // The first real frames compile the new materials: show them only once they are done.
-      for (let i = 0; i < 4; i++) await nextPaint();
+      await firstPictures();
       hideLoading();
+      if (credit) showToast(credit, undefined, 9000);
     }
   };
 
@@ -672,23 +702,31 @@ async function bootstrap(): Promise<void> {
   if (!isBenchmarkMode) {
     persistence.start();
   }
-  if (savedScene) {
-    showToast(L('Your last scene has been restored.', 'Se ha restaurado tu última escena.'), {
-      label: L('Start over', 'Empezar de cero'),
-      run: () => void persistence.startOver(),
-    });
-  }
 
+  /** Each thing with as much detail as can be seen from the camera. */
+  const sortByDistance = (dtSec: number): void => {
+    if (!isSDF()) return;
+    karstTerrain.updateChunkMaterialLOD(camera.position);
+    surroundings.update(camera.position);
+    beachStones.update(camera.position, state.terrain.rocksEnabled && state.terrain.showTerrain);
+    proceduralGrass.updateCameraAndSettings(camera, state.vegetation, renderer, sunLighting.sunLight, dtSec);
+  };
+
+  const postFX = new PostFX(renderer, scene, camera);
   setLoading(L('Compiling shaders…', 'Compilando shaders…'), 0.92);
   await nextPaint();
   try {
     // Build every render pipeline up front so the first visible frame already has the full scene.
-    await renderer.compileAsync(scene, camera);
+    if (!isBenchmarkMode) {
+      // Stones, blocks and grass are laid a few at a time: this many turns leave them all in place.
+      for (let i = 0; i < 12; i++) sortByDistance(0);
+      cliffRocks.updateLod(camera);
+    }
+    await postFX.compile(state.postfx);
   } catch (err) {
     console.warn('[TerrenoWeb] compileAsync falló; los shaders se compilarán al vuelo.', err);
   }
 
-  const postFX = new PostFX(renderer, scene, camera);
   // ?profile=1: window.__profileFrame(n) renders the current frame n times back to back and waits for the
   // GPU, returning ms per frame. Unlike requestAnimationFrame timing it is not rounded to the display refresh.
   if (urlParams.get('profile') === '1') {
@@ -744,6 +782,7 @@ async function bootstrap(): Promise<void> {
   let lastFrameTime = startTime;
   let smoothedMs = 16.6;
   let renderedFrames = 0;
+  let onShow = isBenchmarkMode;
   let sculptedAt = -Infinity;
   let skiesSeen = 0;
   let rainSeen = 0;
@@ -755,6 +794,7 @@ async function bootstrap(): Promise<void> {
     lastFrameTime = now;
     smoothedMs = smoothedMs * 0.9 + dtMs * 0.1;
     if (
+      onShow &&
       !isBenchmarkMode &&
       !interaction.isSculpting &&
       !karstTerrain.hasPendingChunks() &&
@@ -800,12 +840,7 @@ async function bootstrap(): Promise<void> {
       const p = camera.position;
       for (let k = 0; k < 8 && karstWorld.evalMacroSDF(p.x, p.y - 1.2, p.z, 0) < 0; k++) p.y += 0.5;
     }
-    if (isSDF()) {
-      karstTerrain.updateChunkMaterialLOD(camera.position);
-      surroundings.update(camera.position);
-      beachStones.update(camera.position, state.terrain.rocksEnabled && state.terrain.showTerrain);
-      proceduralGrass.updateCameraAndSettings(camera, state.vegetation, renderer, sunLighting.sunLight, dtSec);
-    }
+    sortByDistance(dtSec);
 
     interaction.update(dtSec);
     if (sync.processFrame(now, interaction.isSculpting)) {
@@ -824,15 +859,26 @@ async function bootstrap(): Promise<void> {
     cliffRocks.updateLod(camera);
     postFX.render(state.postfx, uniforms.uSunDir.value, elapsedSeconds, dtSec, isSDF() ? karstWorld : undefined);
     renderedFrames++;
-    if (renderedFrames === 2) {
-      hideLoading();
-      if (!isBenchmarkMode) sound.prepare();
-    }
-    if (isBenchmarkMode && renderedFrames === 4) {
-      document.body.dataset.renderReady = 'true';
+    if (isBenchmarkMode) {
+      if (renderedFrames === 2) hideLoading();
+      if (renderedFrames === 4) document.body.dataset.renderReady = 'true';
     }
     hud.updateTiming(now, smoothedMs);
   });
+  if (isBenchmarkMode) return;
+
+  await firstPictures();
+  hideLoading();
+  onShow = true;
+  sound.prepare();
+  if (savedScene) {
+    showToast(L('Your last scene has been restored.', 'Se ha restaurado tu última escena.'), {
+      label: L('Start over', 'Empezar de cero'),
+      run: () => void persistence.startOver(),
+    });
+  } else if (startCredit) {
+    showToast(startCredit, undefined, 9000);
+  }
 }
 
 bootstrap().catch((err) => {

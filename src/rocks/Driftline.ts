@@ -79,9 +79,13 @@ export class Driftline {
 
   /** Once per frame. */
   public update(camPos: Vector3): void {
-    if (this.sweep.step((x, z, rand) => this.layCell(x, z, rand))) {
+    // With nothing on show yet there is no picture to keep smooth.
+    const steps = this.kinds.every((k) => k.laid.length === 0) ? 10 : 1;
+    for (let i = 0; i < steps; i++) {
+      if (!this.sweep.step((x, z, rand) => this.layCell(x, z, rand))) continue;
       for (const k of this.kinds) k.laid = k.next;
       this.lastPos.x = Infinity;
+      break;
     }
     if (camPos.distanceToSquared(this.lastPos) < 4) return;
     this.lastPos.copy(camPos);

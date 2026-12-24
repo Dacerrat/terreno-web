@@ -117,6 +117,7 @@ export const KEEP_NORMALS = mrt({ normal: vec4(0.0, 0.0, 0.0, 0.0) });
  */
 export class PostFX {
   private pipeline: RenderPipeline | null = null;
+  private scenePass: ReturnType<typeof pass> | null = null;
   private builtKey = '';
 
   private readonly uAoIntensity = uniform(DEFAULT_POSTFX.aoIntensity);
@@ -203,7 +204,7 @@ export class PostFX {
 
   private build(s: PostFXSettings): RenderPipeline {
     // Single-sampled: the water's depth/colour copies can't read an MSAA target.
-    const scenePass = pass(this.scene, this.camera, { samples: 0 });
+    const scenePass = (this.scenePass = pass(this.scene, this.camera, { samples: 0 }));
     if (s.ao) {
       const pictures = mrt({ output, normal: packNormalToRGB(normalView) });
       // Things that are see-through may leave the normals behind them alone (`KEEP_NORMALS`).
@@ -379,18 +380,8 @@ export class PostFX {
     return pipeline;
   }
 
-  /** Renders a frame. Falls back to a plain render when disabled. */
-  render(
-    s: PostFXSettings,
-    sunDir?: Vector3,
-    elapsedSeconds = 0,
-    dtSec = 0.016,
-    karstWorld?: KarstSDFWorld,
-  ): void {
-    if (!s.enabled) {
-      this.renderer.render(this.scene, this.camera);
-      return;
-    }
+  /** The chain of effects for these settings, made anew when one of them was switched. */
+  private prepare(s: PostFXSettings): RenderPipeline {
     const key = [
       s.ao,
       s.bloom,
@@ -412,6 +403,33 @@ export class PostFX {
       this.pipeline = this.build(s);
       this.builtKey = key;
     }
+    return this.pipeline;
+  }
+
+  /**
+   * Has the driver build what the scene needs, several things at a time and without stopping the page. It has to be asked
+   * for in the buffers the scene is really drawn to: `renderer.compileAsync(scene, camera)` alone builds it for the canvas,
+   * and then everything is built once more with the first picture.
+   */
+  async compile(s: PostFXSettings): Promise<void> {
+    if (!s.enabled) return this.renderer.compileAsync(this.scene, this.camera);
+    this.prepare(s);
+    await this.scenePass?.compileAsync(this.renderer);
+  }
+
+  /** Renders a frame. Falls back to a plain render when disabled. */
+  render(
+    s: PostFXSettings,
+    sunDir?: Vector3,
+    elapsedSeconds = 0,
+    dtSec = 0.016,
+    karstWorld?: KarstSDFWorld,
+  ): void {
+    if (!s.enabled) {
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
+    const pipeline = this.prepare(s);
 
     this.uAoIntensity.value = s.aoIntensity;
     this.uBloomStrength.value = s.bloomStrength;
@@ -438,6 +456,6 @@ export class PostFX {
       this.updateEyeAdaptation(s, sunDir, dtSec, karstWorld);
     }
 
-    this.pipeline.render();
+    pipeline.render();
   }
 }
