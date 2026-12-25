@@ -39,7 +39,8 @@ export interface SculptInteractionDeps {
   history: History;
   landscaper: Landscaper;
   ghost: PathGhost;
-  waterways: Waterways;
+  /** Null while rivers are turned off. */
+  waterways: Waterways | null;
   /** Something the tool could not do, in a few words. */
   say: (text: string) => void;
 }
@@ -295,6 +296,7 @@ export class SculptInteraction {
   private toggleStream(): void {
     const { x, z } = this.lastKarstPickPoint;
     const { history, waterways, state, say } = this.d;
+    if (!waterways) return;
     history.seal();
     const done = waterways.toggle(x, z, state.terrain.streamWidth);
     if (done) history.commit(done);

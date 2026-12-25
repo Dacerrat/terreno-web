@@ -974,20 +974,34 @@ export function applyIntertidalZone(
   // Soaked brown-black wet rock base along the waterline, carpeted with seaweed:
   // brown wrack (Fucus) through the belt, bright green sea lettuce (Ulva) in the lowest metre on gentler
   // ledges, and a pale grey barnacle fringe just under the top of the belt.
-  const kelpCharcoal = mix(vec3(0.014, 0.016, 0.012), vec3(0.036, 0.032, 0.02), fineBio);
   const algaeN = valueNoise2D(wPos.xz.mul(0.7).add(vec2(wPos.y.mul(1.3), 2.7)));
   const algaeN2 = valueNoise2D(wPos.xz.mul(2.3).add(vec2(9.1, wPos.y.mul(2.1))));
-  const wrackMask = smoothstep(0.42, 0.7, algaeN.mul(0.7).add(algaeN2.mul(0.3)))
+  // Tufts, sprigs and the strands they are made of, each as long as it is large enough to be seen: weed that is only
+  // a colour looks like paint.
+  const eyeAway = length(wPos.sub(cameraPosition));
+  const finer = (at: Node<'vec2'>, from: number, to: number): Node<'float'> => mix(float(0.5), valueNoise2D(at), smoothstep(from, to, eyeAway));
+  const tuft = finer(vec2(wPos.x.mul(4.7).add(wPos.y.mul(3.3)).add(wPos.z.mul(2.1)), wPos.z.mul(4.7).sub(wPos.x.mul(2.1)).add(wPos.y.mul(1.7))), 95.0, 30.0);
+  const sprig = finer(vec2(wPos.x.mul(11.3).sub(wPos.z.mul(6.7)).add(wPos.y.mul(7.1)), wPos.z.mul(11.3).add(wPos.x.mul(6.7)).sub(wPos.y.mul(4.9))), 40.0, 12.0);
+  const lie = algaeN.mul(5.0).add(tuft.mul(1.6));
+  const strand = finer(vec2(wPos.x.add(wPos.y.mul(0.6)).mul(cos(lie)).sub(wPos.z.mul(sin(lie))).mul(58.0), wPos.x.add(wPos.y.mul(0.6)).mul(sin(lie)).add(wPos.z.mul(cos(lie))).mul(9.0)), 14.0, 4.0);
+  const ragged = tuft.sub(0.5).mul(0.42).add(sprig.sub(0.5).mul(0.34));
+  const wrackMask = smoothstep(0.44, 0.58, algaeN.mul(0.66).add(algaeN2.mul(0.34)).add(ragged.mul(0.8)))
     .mul(smoothstep(tidalTopY.sub(0.5), 0.6, yTide));
-  const ulvaMask = smoothstep(0.5, 0.78, algaeN2.mul(0.6).add(fineBio.mul(0.4)))
-    .mul(smoothstep(1.3, 0.2, yTide))
+  const ulvaMask = smoothstep(0.58, 0.7, algaeN2.mul(0.55).add(fineBio.mul(0.45)).add(ragged))
+    .mul(smoothstep(1.3, 0.2, yTide.add(ragged)))
     .mul(smoothstep(0.15, 0.55, nY));
+  /** Dark between the strands, light on their tips. */
+  const weedLight = sprig.mul(0.55).add(strand.mul(0.6)).add(tuft.mul(0.35)).add(0.25);
+  // Wet rock keeps its grain.
+  const grain = clamp(dot(baseAlbedo, vec3(0.299, 0.587, 0.114)).div(0.17), 0.45, 1.75);
+  const kelpCharcoal = mix(vec3(0.016, 0.017, 0.014), vec3(0.04, 0.036, 0.026), fineBio).mul(grain);
   const barnacleMask = smoothstep(tidalTopY.sub(1.1), tidalTopY.sub(0.45), yTide)
     .mul(smoothstep(tidalTopY.add(0.15), tidalTopY.sub(0.3), yTide))
     .mul(smoothstep(0.35, 0.65, splashBioN));
-  const wrack = mix(vec3(0.03, 0.024, 0.01), vec3(0.055, 0.042, 0.014), algaeN2);
-  const ulva = mix(vec3(0.045, 0.09, 0.018), vec3(0.07, 0.13, 0.03), fineBio);
-  const barnacle = vec3(0.2, 0.2, 0.185);
+  const wrack = mix(vec3(0.026, 0.02, 0.009), vec3(0.068, 0.051, 0.018), algaeN2.mul(0.5).add(tuft.mul(0.5))).mul(weedLight);
+  const ulva = mix(vec3(0.034, 0.056, 0.014), vec3(0.082, 0.118, 0.03), fineBio.mul(0.4).add(tuft.mul(0.6))).mul(weedLight);
+  // Crusts of them, one by one.
+  const barnacle = mix(vec3(0.06, 0.058, 0.05), vec3(0.27, 0.265, 0.24), smoothstep(0.44, 0.62, sprig.mul(0.6).add(strand.mul(0.4))));
   const tidalBelt = mix(
     mix(mix(kelpCharcoal, wrack, wrackMask.mul(0.85)), ulva, ulvaMask.mul(0.9)),
     barnacle,
@@ -1066,8 +1080,9 @@ export function applyIntertidalZone(
 
   const rockSplashRough = mix(baseRough, mix(float(0.32), float(0.16), verticalRockMask.mul(windwardRock)), splashWet);
   const combinedRough = mix(rockSplashRough, sandTargetRough, wSand);
-  // Wet weed is glossy; barnacles stay matte.
-  const withTidalRough = mix(combinedRough, mix(float(0.17), float(0.7), barnacleMask), tidalBlack);
+  // Wet weed is glossy, strand by strand; barnacles stay matte.
+  const weedRough = float(0.62).sub(strand.mul(0.34)).sub(sprig.mul(0.08));
+  const withTidalRough = mix(combinedRough, mix(mix(float(0.42).sub(grain.mul(0.1)), weedRough, max(wrackMask, ulvaMask)), float(0.7), barnacleMask), tidalBlack);
   const finalRough = clamp(mix(withTidalRough, float(0.84), totalSwashFoam), 0.055, 0.96);
 
   // Tight waterline contact occlusion welds rock pillars seamlessly into the waves

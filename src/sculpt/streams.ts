@@ -59,15 +59,24 @@ interface Way {
   into: Station | null;
 }
 
-/** Follows the water down to the sea, to the edge of the map, or to one of the stations of `others`. */
-function trace(hmap: Float32Array, spring: Spring, others: Station[], swing: boolean): Way {
+/** Follows the water down to the sea, to the edge of the map, or to one of the `others`: a station, or the shore of a pond. */
+function trace(hmap: Float32Array, spring: Spring, others: Stream[], swing: boolean, rest: Station[] = []): Way {
   const g = resample(groundOf(hmap), CELL * 2);
   const taken = new Map<number, Station>();
-  for (const s of others) {
+  const ponds = new Set<number>();
+  const deep = others.flatMap((o) => o.stations.filter((s) => s.pond));
+  for (const k of deep.length > 0 ? pondCells(hmap, others).keys() : []) {
+    const [x, z] = [-SDF_HALF_XZ + (k % SDF_HMAP_RES) * CELL, -SDF_HALF_XZ + Math.floor(k / SDF_HMAP_RES) * CELL];
+    const at = Math.round((z - g.z0) / g.cell) * g.w + Math.round((x - g.x0) / g.cell);
+    if (ponds.has(at)) continue;
+    ponds.add(at);
+    taken.set(at, deep.reduce((a, b) => (Math.hypot(b.x - x, b.z - z) < Math.hypot(a.x - x, a.z - z) ? b : a)));
+  }
+  for (const s of [...others.flatMap((o) => o.stations), ...rest]) {
     const r = Math.max(g.cell * 0.75, s.half);
     for (let j = Math.ceil((s.z - r - g.z0) / g.cell); j <= (s.z + r - g.z0) / g.cell; j++) {
       for (let i = Math.ceil((s.x - r - g.x0) / g.cell); i <= (s.x + r - g.x0) / g.cell; i++) {
-        if (i >= 0 && j >= 0 && i < g.w && j < g.h) taken.set(j * g.w + i, s);
+        if (i >= 0 && j >= 0 && i < g.w && j < g.h && !ponds.has(j * g.w + i)) taken.set(j * g.w + i, s);
       }
     }
   }
@@ -80,7 +89,7 @@ function trace(hmap: Float32Array, spring: Spring, others: Station[], swing: boo
     way.push([g.x0 + (k % g.w) * g.cell, g.z0 + Math.floor(k / g.w) * g.cell, d.level[k]]);
   }
   const into = taken.get(k) ?? null;
-  if (into) way[way.length - 1] = [into.x, into.z, into.level];
+  if (into) way[way.length - 1] = ponds.has(k) ? [way[way.length - 1][0], way[way.length - 1][1], into.level] : [into.x, into.z, into.level];
   else if (way.length > 1) {
     // The last steps go on into the sea.
     const [ax, az] = way[way.length - 2];
@@ -196,7 +205,7 @@ const grown = (spring: Spring, long: number) => (s: number): number =>
 
 /** A stream from a spring down, or null where no water can run. Nothing is dug yet (see `carve`). */
 export function newStream(hmap: Float32Array, spring: Spring, others: Stream[]): Stream | null {
-  const way = trace(hmap, spring, others.flatMap((o) => o.stations), true);
+  const way = trace(hmap, spring, others, true);
   if (way.x.length < SHORTEST) return null;
   const long = way.x.length * STEP;
   const wide = grown(spring, long);
@@ -227,7 +236,7 @@ export function mend(hmap: Float32Array, stream: Stream, others: Stream[], near:
   const start = old[keep];
   const rest = old.slice(last + 3);
   const spring = { x: start.x, z: start.z, width: stream.spring.width };
-  const way = trace(hmap, spring, [...others.flatMap((o) => o.stations), ...rest], false);
+  const way = trace(hmap, spring, others, false, rest);
   if (way.x.length < 3) return keep > SHORTEST ? { spring: stream.spring, stations: old.slice(0, keep + 1) } : null;
   const back = way.into ? rest.indexOf(way.into) : -1;
   const wide = grown(stream.spring, (keep + way.x.length + (back < 0 ? 0 : rest.length - back)) * STEP);
@@ -243,8 +252,8 @@ export function mend(hmap: Float32Array, stream: Stream, others: Stream[], near:
   return stations.length < SHORTEST ? null : { spring: stream.spring, stations };
 }
 
-/** Where a stream takes in another, it goes on wider. Returns the same one if none comes in, and from where it changes. */
-export function swell(stream: Stream, side: Stream): { stream: Stream; from: number } | null {
+/** The station of a stream where another ends, or -1. What enters a pond leaves it where the pond does. */
+export function meets(stream: Stream, side: Stream): number {
   const end = side.stations[side.stations.length - 1];
   let from = -1;
   let least = 3;
@@ -252,6 +261,17 @@ export function swell(stream: Stream, side: Stream): { stream: Stream; from: num
     const d = Math.hypot(s.x - end.x, s.z - end.z);
     if (d < least) [least, from] = [d, i];
   });
+  if (from >= 0) return from;
+  stream.stations.forEach((s, i) => {
+    if (s.pond && Math.abs(s.level - end.level) < 0.25 && Math.hypot(s.x - end.x, s.z - end.z) < POND) from = i;
+  });
+  return from;
+}
+
+/** Where a stream takes in another, it goes on wider. Returns the same one if none comes in, and from where it changes. */
+export function swell(stream: Stream, side: Stream): { stream: Stream; from: number } | null {
+  const end = side.stations[side.stations.length - 1];
+  const from = meets(stream, side);
   if (from < 0) return null;
   const stations = stream.stations.map((s, i) => (i <= from ? s : { ...s, half: lerp(s.half, Math.min(s.half * 1.45, Math.hypot(s.half, end.half)), ramp(0, 7, i - from)) }));
   return { stream: { ...stream, stations }, from };

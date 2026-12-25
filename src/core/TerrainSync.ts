@@ -222,6 +222,12 @@ export class TerrainSync {
     this.waterDirty = true;
   }
 
+  /** Other plants grow there now, on the same ground. */
+  replant(area: DirtyBoundsXZ): void {
+    this.grassBounds.expand(area);
+    this.grassDirtyPending = true;
+  }
+
   /**
    * The world has been given other ground at once: meshes again what differs from `before`, outwards from (x, z) while
    * the scene keeps running. Returns the number of chunks that do.

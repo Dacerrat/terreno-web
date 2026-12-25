@@ -1,6 +1,6 @@
 # TerrenoWeb
 
-Editor de costas en tiempo real, en el navegador: dibuja cordilleras, cabos y calas, haz nacer ríos con sus cascadas, planta flores y brezo, y esculpe acantilados, arcos, farallones y cuevas 3D sobre un terreno volumétrico (SDF), con océano espectral FFT, nubes volumétricas 3D y cámara fotográfica. Three.js + WebGPU (TSL).
+Editor de costas en tiempo real, en el navegador: dibuja cordilleras, cabos y calas, planta flores y brezo, y esculpe acantilados, arcos, farallones y cuevas 3D sobre un terreno volumétrico (SDF), con océano espectral FFT, nubes volumétricas 3D y cámara fotográfica. Three.js + WebGPU (TSL).
 
 **▶ Pruébalo:** https://dacerrat.github.io/terreno-web/
 
@@ -12,20 +12,19 @@ Editor de costas en tiempo real, en el navegador: dibuja cordilleras, cabos y ca
 
 | | |
 |---|---|
-| ![Isla Brava: la cala y su catarata](docs/media/isla-brava.jpg) | ![La laguna colgada de Isla Brava](docs/media/laguna.jpg) |
+| ![Isla Brava: la cala](docs/media/cala.jpg) | ![El arco de Isla Brava al atardecer](docs/media/arco.jpg) |
 | ![Tormenta atlántica con rayo sobre la Playa del Silencio](docs/media/storm.jpg) | ![Vista aérea del relieve real del IGN](docs/media/aerial.jpg) |
 | ![Temporal desde el mar frente a los acantilados](docs/media/sea_gale.jpg) | ![Niebla marina matinal en el cabo](docs/media/fog.jpg) |
 
 ## Qué hace
 
 - **Terreno volumétrico (SDF) con Dual Contouring (QEF)** de 768 × 768 m mallado por chunks en tiempo real, permitiendo arcos, cuevas, voladizos y filos rocosos afilados. Incluye LUT 3D de fractura kárstica (`64³`), reutilización *in-place* de buffers GPU y actualizaciones escalonadas para mantener altos FPS al esculpir.
-- **Dos mapas**: **Isla Brava**, una isla inventada pequeña y llena de rincones (una cala con una catarata de 40 m, una laguna colgada, un arco, agujas, una ría y una barra de cantos hasta un islote), y la **Costa Asturiana**, la Playa del Silencio (Cudillero) con el relieve real del IGN. También se puede empezar en plano desde cero. En `SYS` hay un botón para ir a cada rincón.
-- **Herramientas** (`1`–`0`), con sus ajustes siempre a la vista encima de la barra:
+- **Dos mapas**: **Isla Brava**, una isla inventada pequeña y llena de rincones (una cala al pie de un acantilado de 40 m, un pico, un arco, agujas, una ría y una barra de cantos hasta un islote), y la **Costa Asturiana**, la Playa del Silencio (Cudillero) con el relieve real del IGN. También se puede empezar en plano desde cero. En `SYS` hay un botón para ir a cada rincón.
+- **Herramientas** (`1`–`9`), con sus ajustes siempre a la vista encima de la barra:
   - **Alzar**, **Excavar**, **Suavizar**, **Aplanar** y **Cuevas / 3D**, sobre cualquier superficie; `Shift` invierte.
   - **Rocas**: arco de piedra (dos clics), farallón, bufón, islote y gruta.
   - **Modelar**: erosión de agua, bancales, riscos y arrastrar.
   - **Relieves**: se dibuja una línea en el suelo y crece una **cordillera**, un **cabo** o un **valle**; con un clic, una montaña, una isla o una cala. Un motor de erosión les abre barrancos y acantilados. El último se sigue cambiando con los deslizadores, y `↻` lo rehace de otra manera.
-  - **Arroyo**: un clic es un manantial. El agua busca su camino al mar por pozas y saltos, forma cascadas y charcas, se une a otros ríos y rehace su cauce si se esculpe encima. Otro clic lo seca.
   - **Plantas**: pinta prado, flores, brezo, helechos o suelo desnudo.
   - **Deshacer y rehacer** todo, con `Ctrl+Z` y `Ctrl+Y`.
 - **Tiempo, hora, oleaje y lluvia en un panel propio**, y un **modo cine** (`H`) que oculta la interfaz y mueve la cámara con suavidad.
@@ -51,7 +50,7 @@ Editor de costas en tiempo real, en el navegador: dibuja cordilleras, cabos y ca
 | Mirar | **Clic derecho** y arrastrar |
 | Esculpir / colocar formación | **Clic izquierdo** |
 | Invertir pincel / Nivel playa (`Flatten`) | **Shift** |
-| Cambiar de herramienta | **1–9** y **0** |
+| Cambiar de herramienta | **1–9** |
 | Deshacer / rehacer | **Ctrl+Z** / **Ctrl+Y** |
 | Modo cine (oculta la interfaz) | **H**; se sale con **H** o **Esc** |
 | Radio del pincel | **`[`** y **`]`** |
@@ -76,7 +75,7 @@ Hace falta un navegador con WebGPU ([situación actual](https://web.dev/blog/web
 ### Parámetros de URL
 
 - `?map=isla-brava` o `?map=playa-silencio` abre un mapa; `?map=karst`, la isla antigua.
-- `?view=` abre directamente un rincón: `cala`, `cascada`, `laguna`, `arco`, `agujas`, `barra`, `ria` o `pico` en Isla Brava; `playa`, `peninsula`, `acantilados` o `praderas` en la Costa Asturiana (p. ej. <https://dacerrat.github.io/terreno-web/?view=laguna>).
+- `?view=` abre directamente un rincón: `cala`, `pedrero`, `arco`, `agujas`, `barra`, `ria` o `pico` en Isla Brava; `playa`, `peninsula`, `acantilados` o `praderas` en la Costa Asturiana (p. ej. <https://dacerrat.github.io/terreno-web/?view=arco>).
 - `?hora=` fija la hora solar inicial (`0–24`, p. ej. `?view=cala&hora=18.8`).
 - `?weather=` elige el clima inicial (`clear`, `fair`, `overcast`, `fog`, `gale`, `storm`) y `?storm=` ajusta la intensidad de tormenta (`0–1`).
 - `?fft=0` (olas Gerstner), `?spray=0` (sin salpicaduras), `?postfx=0` (sin postproceso) y `?cam=x,y,z,tx,ty,tz` (cámara exacta).
@@ -105,8 +104,8 @@ src/
   core/                HUD, cámara WASD/Órbita, menú LCD vintage, i18n (EN/ES), carga en paralelo, sincronía y guardado (.terreno/.glb)
   sdf/                 mundo SDF kárstico, LUT 3D de fractura, Dual Contouring QEF en varios hilos, mallas ligeras para la distancia
   terrain/             shader geológico cantábrico, texturas PBR y modo heightmap GPU
-  sculpt/              pinceles, relieves con erosión, ríos y cascadas, plantas pintadas y deshacer
-  scene/               océano espectral FFT (GPU), ríos, lluvia, rayos, salpicaduras y el paisaje de alrededor
+  sculpt/              pinceles, relieves con erosión, plantas pintadas y deshacer; también los ríos, apagados por ahora (`RIVERS` en core/features.ts)
+  scene/               océano espectral FFT (GPU), lluvia, rayos, salpicaduras y el paisaje de alrededor
   render/              PostFX fotográfico (GTAO, Bloom, Halation, Glare, AgX Punchy, nitidez, antialiasing temporal, grano) y resolución automática
   lighting/            visibilidad del cielo y sombra del sol trazadas sobre el SDF
   audio/               mezcla 3D de las grabaciones (public/sounds) según lo que hay alrededor y lo que hace el mar

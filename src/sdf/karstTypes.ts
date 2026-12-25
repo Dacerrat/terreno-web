@@ -1,5 +1,5 @@
 // Shared constants & types for the mutable 3D karst SDF world.
-import type { Stream } from '../sculpt/streams.js';
+import type { Spring, Stream } from '../sculpt/streams.js';
 
 export const SDF_HALF_XZ = 384.0; // 768 x 768 m epic Asturian karst coastline (~11.8x larger area!)
 export const SDF_WORLD_XZ = SDF_HALF_XZ * 2.0;
@@ -79,6 +79,8 @@ export interface KarstFinModifier {
   taperZ?: number;
   slantSign?: number;
   twist?: number;
+  /** Metres that its top goes up and down; needles from older scenes end in a straight edge. */
+  broken?: number;
   minX: number;
   maxX: number;
   minZ: number;
@@ -135,6 +137,8 @@ export interface KarstWorldSnapshot {
   skerries: KarstSkerryFootprint[];
   /** Running water. Absent in scenes saved before there were any. */
   streams?: Stream[];
+  /** Where rivers are born that do not run for now. */
+  springs?: Spring[];
   /** What was planted by hand (see `Paint`). */
   paint?: Float32Array;
 }

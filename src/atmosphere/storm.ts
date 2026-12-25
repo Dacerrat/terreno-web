@@ -179,7 +179,7 @@ export function soak(o: {
       const drunk = albedo.mul(mix(float(0.66), float(0.5), porous));
       const deeper = max(mix(vec3(dot(drunk, vec3(0.2126, 0.7152, 0.0722))), drunk, 1.18), vec3(0.0));
       const damp = mix(albedo, deeper, wet);
-      const smooth = mix(rough, mix(float(0.19), float(0.6), porous).add(fine.mul(0.13)), wet);
+      const smooth = mix(rough, mix(float(0.3), float(0.6), porous).add(fine.mul(0.16)), wet);
       const ring = vec2(0.0).toVar();
       if (o.near) {
         If(pool.mul(smoothstep(26.0, 14.0, camDist)).greaterThan(0.02), () => {

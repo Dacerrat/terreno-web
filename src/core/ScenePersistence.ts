@@ -16,7 +16,8 @@ import {
 } from './sceneIO.js';
 import type { AtmosphereState } from './state.js';
 import { L } from './i18n.js';
-import { type MapId, rememberMap } from './maps.js';
+import { hasLand, type MapId, rememberMap } from './maps.js';
+import { tendSprings } from '../sculpt/springs.js';
 
 /** Small transient message in the bottom-right corner, with an optional action button. */
 export function showToast(text: string, action?: { label: string; run: () => void }, ms = 6000): void {
@@ -69,11 +70,14 @@ export function importIntoWorld(world: KarstSDFWorld, scene: LoadedScene): void 
     modifiers: scene.header.modifiers,
     skerries: scene.header.skerries,
     streams: scene.header.streams,
+    springs: scene.header.springs,
   });
   if (scene.header.paint) {
     world.paint.unpack(scene.header.paint);
     world.planted();
   }
+  // On real maps that is up to `prepareGround`, which knows how the ground was before.
+  if (!hasLand(scene.header.map)) tendSprings(world, null);
   // The ground is meshed with the beds of its streams.
   world.paint.setStreams(world.streams, world.hmap);
 }

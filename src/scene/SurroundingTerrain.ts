@@ -5,6 +5,8 @@ import {
   dFdy,
   dot,
   float,
+  floor,
+  fract,
   length,
   max,
   mix,
@@ -25,13 +27,14 @@ import { SDF_HALF_XZ } from '../sdf/karstTypes.js';
 import { type RealMap, RING_CHUNKS } from '../sdf/realMap.js';
 import { RING_TILES, type RingTile } from '../sdf/ringTile.js';
 import { CHUNK_COUNT_XZ } from '../sdf/SurfaceNetsMesher.js';
-import { valueNoise2D } from '../terrain/cliffGeology.js';
+import { standingOut } from '../render/standingOut.js';
+import { hash21, valueNoise2D } from '../terrain/cliffGeology.js';
 import { fieldColour, fieldNode, meadowColour, scrubColour, wildCoverNode } from '../terrain/landCover.js';
 import { canopyAt, type CanopyView } from '../terrain/layeredRock.js';
 import { PlantedMaterial } from '../terrain/PlantedMaterial.js';
 import { StillGroup } from '../core/StillGroup.js';
 import { uWet } from '../atmosphere/storm.js';
-import { buildBeyond, buildSurf, coarser, createSurfMaterial, uFarSwell } from './farLand.js';
+import { buildBeyond, buildSurf, createSurfMaterial, uFarSwell } from './farLand.js';
 
 const CHUNK = (SDF_HALF_XZ * 2) / CHUNK_COUNT_XZ; // 48 m
 const RING_HALF = SDF_HALF_XZ + RING_CHUNKS * CHUNK;
@@ -39,6 +42,18 @@ const FAR_TILE = 48; // cells per side of one far mesh
 /** The terrain material's close-up detail has faded out by 135 m. */
 const DETAIL_ON = 132;
 const DETAIL_OFF = 145;
+/** Metres from the camera where cliffs get their finest mesh, and where they lose it again. */
+const FINE_ON = 120;
+const FINE_OFF = 260;
+
+/** A piece of the land around: its mesh, and the finer one it has while the camera is close. */
+interface Piece {
+  mesh: Mesh;
+  tile: number;
+  rocky: boolean;
+  plain: BufferGeometry;
+  fine: BufferGeometry | null;
+}
 
 /**
  * The land around the editable square of a real map. Up to ~1 km it is the same rock and meadow: cliffs come from
@@ -49,7 +64,10 @@ export class SurroundingTerrain {
   public readonly group = new StillGroup();
   private shown: RealMap | null = null;
   private rock: RockMaterials | null = null;
-  private readonly ring: Mesh[] = [];
+  private readonly ring: Piece[] = [];
+  private inDetail: ((t: number) => Promise<BufferGeometry | null>) | null = null;
+  /** One finer mesh is made at a time. */
+  private refining = false;
   /** Chunks close to the square, for the plants that grow on them. Not drawn: `ring` holds the merged meshes. */
   public readonly plantable: Mesh[] = [];
   private farMaterial: MeshStandardNodeMaterial | null = null;
@@ -59,25 +77,28 @@ export class SurroundingTerrain {
     this.group.name = 'SurroundingTerrain';
   }
 
-  /** `tileOf` makes the pieces of the land around, one after another (see `buildRingTile`). */
+  /** `tileOf` makes the pieces of the land around, one after another (see `buildRingTile`), and `inDetail` their finest mesh. */
   public async show(
     map: RealMap,
     rock: RockMaterials,
     canopy: Pick<CanopyView, 'cover' | 'sunDir'>,
     tileOf: (t: number) => Promise<RingTile | null>,
+    inDetail: (t: number) => Promise<BufferGeometry | null>,
     onProgress: (fraction: number) => Promise<void>,
   ): Promise<void> {
     if (this.shown === map) return;
     this.hide();
+    this.inDetail = inDetail;
     this.shown = map;
     this.rock = rock;
     this.farMaterial ??= createFarMaterial(canopy);
     this.buildFar(map, this.farMaterial);
     for (const [i, slice] of buildBeyond(map.far, map.extras.mainland).entries()) this.add(`Beyond_${i}`, slice, this.farMaterial);
     this.surfMaterial ??= createSurfMaterial(this.uTime);
-    for (const [i, surf] of [buildSurf(coarser(map.near, 3), SDF_HALF_XZ - 6, RING_HALF - 30), buildSurf(map.far, RING_HALF - 30)].entries()) {
-      if (!surf) continue;
-      const mesh = this.add(`Surf_${i}`, surf, this.surfMaterial);
+    // Closer than that the sea itself knows where it breaks (see `aroundSea.ts`).
+    const surf = buildSurf(map.far, RING_HALF - 30);
+    if (surf) {
+      const mesh = this.add('Surf', surf, this.surfMaterial);
       mesh.renderOrder = 3;
       mesh.layers.set(ROCK_DETAIL_LAYER);
     }
@@ -89,6 +110,7 @@ export class SurroundingTerrain {
       this.group.remove(c);
       (c as Mesh).geometry.dispose();
     }
+    for (const { mesh, plain } of this.ring) if (mesh.geometry !== plain) plain.dispose();
     this.ring.length = 0;
     for (const m of this.plantable) m.geometry.dispose();
     this.plantable.length = 0;
@@ -100,12 +122,33 @@ export class SurroundingTerrain {
   public update(camPos: Vector3, swell: number): void {
     if (!this.rock) return;
     uFarSwell.value = swell;
-    for (const mesh of this.ring) {
-      const s = mesh.geometry.boundingSphere!;
+    for (const piece of this.ring) {
+      const { mesh, plain } = piece;
+      const s = plain.boundingSphere!;
       const d = s.center.distanceTo(camPos) - s.radius;
       if (d < DETAIL_ON) mesh.material = this.rock.near;
       else if (d > DETAIL_OFF) mesh.material = this.rock.far;
+      if (!piece.rocky) continue;
+      const beside = d < FINE_OFF ? plain.boundingBox!.distanceToPoint(camPos) : Infinity;
+      if (piece.fine && beside > FINE_OFF) {
+        mesh.geometry = plain;
+        piece.fine.dispose();
+        piece.fine = null;
+      } else if (!piece.fine && beside < FINE_ON && !this.refining) void this.refine(piece);
     }
+  }
+
+  private async refine(piece: Piece): Promise<void> {
+    this.refining = true;
+    const map = this.shown;
+    const fine = (await this.inDetail?.(piece.tile)) ?? null;
+    this.refining = false;
+    if (!fine) {
+      piece.rocky = false; // Nobody here can make it.
+      return;
+    }
+    if (this.shown !== map) return;
+    piece.mesh.geometry = piece.fine = fine;
   }
 
   private add(name: string, geo: BufferGeometry, material: Material): Mesh {
@@ -138,7 +181,8 @@ export class SurroundingTerrain {
       mesh.castShadow = tile.rocky;
       // The water's mirror shows the cliffs; the hills behind them hide there.
       if (!tile.rocky) mesh.layers.set(ROCK_DETAIL_LAYER);
-      this.ring.push(mesh);
+      tile.whole.computeBoundingBox();
+      this.ring.push({ mesh, tile: t, rocky: tile.rocky, plain: tile.whole, fine: null });
     }
   }
 
@@ -224,24 +268,49 @@ function createFarMaterial(canopy: Pick<CanopyView, 'cover' | 'sunDir'>): MeshSt
   const heath = mix(scrubColour(cover, xz), meadowColour(small, mid), cover.glade);
   const trees = mix(vec3(0.03, 0.042, 0.017), vec3(0.05, 0.063, 0.024), small.mul(0.5).add(grain.mul(0.5)));
 
-  // Cliffs: the mesh is too coarse for their beds, so ribs come from the normal and from faint streaks.
-  const bedNormal = vec3(0.5888, 0.2079, 0.7815);
-  const ribs = (shift: number): Node<'float'> => {
-    const across = dot(p, bedNormal).add(small.mul(6.0)).add(shift);
-    return valueNoise2D(vec2(across.mul(0.13), p.y.mul(0.012)))
-      .mul(0.6)
-      .add(valueNoise2D(vec2(across.mul(0.37).add(7.7), p.y.mul(0.04))).mul(0.4));
+  // Cliffs: the mesh, with a point every 25 m, only knows where they are. Their gullies, beds, ledges and blocks are
+  // metres that the wall stands out or in, and their light comes from those.
+  const pixel = max(length(dFdx(p)), length(dFdy(p))).toVar();
+  /** Share of something so many metres wide that is not too small to be seen from here. */
+  const visible = (wide: number): Node<'float'> => smoothstep(wide * 0.5, wide * 0.16, pixel);
+  const facesZ = smoothstep(0.35, 0.65, normalWorld.z.abs().div(normalWorld.x.abs().add(normalWorld.z.abs()).add(0.001)));
+  /** Noise on the wall, in lumps so wide and so tall, turned by an angle: none of it may line up with the next. */
+  const onWall = (wide: number, tall: number, turn: number, shift: number, bend?: Node<'vec2'>): Node<'float'> => {
+    const [c, s] = [Math.cos(turn), Math.sin(turn)];
+    const seen = (along: Node<'float'>, more: number): Node<'float'> => {
+      const q = bend ? vec2(along, p.y).add(bend) : vec2(along, p.y);
+      return valueNoise2D(vec2(q.x.mul(c).sub(q.y.mul(s)).div(wide), q.x.mul(s).add(q.y.mul(c)).div(tall)).add(vec2(shift * more, shift)));
+    };
+    return mix(seen(p.z, 1.7), seen(p.x, 2.3), facesZ);
   };
-  const rib = ribs(0);
-  const ribSlope = ribs(2.5).sub(rib).div(2.5);
-  const ledges = smoothstep(0.5, 0.68, grain.mul(0.5).add(mid.mul(0.5)));
-  const stone = mix(vec3(0.085, 0.08, 0.07), vec3(0.17, 0.155, 0.13), smoothstep(0.3, 0.7, rib.mul(0.6).add(grain.mul(0.4))));
+  const bent = vec2(onWall(61, 47, 0.5, 3.7), onWall(47, 39, -0.8, 71.3)).sub(0.5).mul(24.0).toVar();
+  const jagged = bent.mul(0.5).add(vec2(onWall(9, 8, 0.9, 83.9), onWall(8, 9, 0.3, 91.7)).sub(0.5).mul(7.0)).toVar();
+  const gully = onWall(36, 210, 0.05, 11.3, bent).sub(0.5).abs().mul(2.0).oneMinus();
+  const cleft = onWall(14, 66, -0.12, 23.9, jagged).sub(0.5).abs().mul(2.0).oneMinus();
+  const blocks = onWall(8.5, 6.5, 0.55, 31.1, jagged);
+  const chips = onWall(3.3, 2.6, -0.4, 47.7, jagged);
+  // Beds of any thickness, each as hard as it is: they end in steps.
+  const bed = dot(p, vec3(0.5888, 0.2079, 0.7815)).add(jagged.x.mul(0.9)).div(8.5).toVar();
+  const bedAt = (i: Node<'float'>): Node<'float'> => hash21(vec2(i, 7.0));
+  const end = smoothstep(0.78, 1.0, fract(bed));
+  const hard = mix(bedAt(floor(bed)), bedAt(floor(bed).add(1.0)), end);
+  const shelf = smoothstep(0.54, 0.72, onWall(64, 17, 0.16, 59.3, jagged));
+  const outwards = gully.mul(gully).mul(-7.5).mul(visible(34))
+    .add(cleft.mul(cleft).mul(-3.0).mul(visible(13)))
+    .add(hard.mul(3.4).mul(visible(8.5)))
+    .add(shelf.mul(2.6).mul(visible(15)))
+    .add(blocks.mul(2.2).mul(visible(7.5)))
+    .add(chips.mul(0.9).mul(visible(3.1)))
+    .toVar();
+  const deep = smoothstep(0.55, 1.0, gully).mul(0.55).add(smoothstep(0.62, 1.0, cleft).mul(0.4)).oneMinus();
+  const ledges = smoothstep(0.5, 0.68, grain.mul(0.4).add(mid.mul(0.35)).add(shelf.mul(0.22)));
+  const stone = mix(vec3(0.09, 0.084, 0.073), vec3(0.185, 0.168, 0.14), hard.mul(0.55).add(blocks.mul(0.3)).add(chips.mul(0.15))).mul(deep);
   const rock = mix(stone, vec3(0.04, 0.052, 0.02), ledges.mul(0.75));
 
   const open = farmed.mul(wooded.oneMinus());
   let land = mix(mix(heath, fieldColour(field.tone, small), farmed), trees, wooded.mul(0.9));
   land = land.mul(mix(top.light, float(1.0), open.mul(0.6)));
-  const steep = smoothstep(0.23, 0.29, slope.add(rib.sub(0.5).mul(0.14)).add(grain.sub(0.5).mul(0.14)).add(mid.sub(0.5).mul(0.1)));
+  const steep = smoothstep(0.23, 0.29, slope.add(hard.sub(0.5).mul(0.14)).add(grain.sub(0.5).mul(0.14)).add(mid.sub(0.5).mul(0.1)));
   // Reefs and the foot of the cliffs: washed rock, black where the waves reach it. High up, pale limestone among thin grass.
   const washed = smoothstep(6.5, 3.0, p.y.add(grain.sub(0.5).mul(4.0)));
   const alpine = smoothstep(620.0, 1050.0, p.y.add(mid.sub(0.5).mul(420.0)).add(slope.mul(500.0)));
@@ -252,8 +321,7 @@ function createFarMaterial(canopy: Pick<CanopyView, 'cover' | 'sunDir'>): MeshSt
   // A shore of 25 m steps would be all straight lines: the sea eats into it.
   m.maskNode = p.y.greaterThan(grain.mul(1.9).add(small.mul(1.2)).sub(0.9));
   m.normalNode = transformNormalToView(normalize(
-      normalWorld
-        .sub(bedNormal.mul(ribSlope.mul(bare).mul(11.0)))
+      standingOut(normalWorld, outwards.mul(bare))
         .add(top.tilt.mul(0.5).add(canopy.sunDir.mul(0.5)).mul(bare.oneMinus()).mul(open.mul(-0.6).add(1.0))),
     ));
   m.roughnessNode = float(1.0);

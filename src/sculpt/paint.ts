@@ -10,9 +10,14 @@ const [MEADOW, FLOWERS, HEATH, FERN, BARE] = [1, 2, 3, 4, 5];
 /** Beside the streams: under the water, and on the banks it keeps green. */
 const BED = 1;
 const BANK = 2;
+/** What is left of the ledges of the rock in a bed, 0-1. */
+const WORN = 0.4;
 
 const N = SDF_HMAP_RES;
 const CELL = SDF_WORLD_XZ / (N - 1);
+/** Metres to the side of the squares that say where the water gets to, and how many there are. */
+const SOAKED = CELL / 2;
+const ACROSS = N * 2;
 
 /**
  * What one has planted, or cleared, over what grows by itself. A number for each point of the world's grid: the whole part
@@ -24,6 +29,8 @@ export class Paint {
   public readonly wet = new Uint8Array(N * N);
   /** Something is painted somewhere. */
   public any = false;
+  /** Squares of `SOAKED` metres where the water of the streams really gets to, and nothing grows. Not kept either. */
+  private soaked: Uint8Array | null = null;
   private streams = false;
 
   public refresh(): void {
@@ -84,9 +91,33 @@ export class Paint {
     return b.maxX < b.minX ? null : b;
   }
 
+  /** The water gets to other places now, one key for each square. Returns the area where that makes a difference, or null. */
+  public setSoaked(places: Int32Array[]): DirtyBoundsXZ | null {
+    const was = this.soaked;
+    if (!was && places.length === 0) return null;
+    const now = (this.soaked = new Uint8Array(ACROSS * ACROSS));
+    for (const keys of places) for (const k of keys) now[k] = 1;
+    const b: DirtyBoundsXZ = { minX: 1e9, maxX: -1e9, minZ: 1e9, maxZ: -1e9 };
+    for (let k = 0; k < now.length; k++) {
+      if (now[k] === (was ? was[k] : 0)) continue;
+      const x = -SDF_HALF_XZ + (k % ACROSS) * SOAKED;
+      const z = -SDF_HALF_XZ + Math.floor(k / ACROSS) * SOAKED;
+      b.minX = Math.min(b.minX, x);
+      b.maxX = Math.max(b.maxX, x);
+      b.minZ = Math.min(b.minZ, z);
+      b.maxZ = Math.max(b.maxZ, z);
+    }
+    return b.maxX < b.minX ? null : b;
+  }
+
   /** The kind at a point, 0 for none. Where there is little of it, it comes in tufts, so that no edge is a line. */
   public at(x: number, z: number): number {
     if (!this.any) return 0;
+    if (this.soaked) {
+      const a = Math.round((x + SDF_HALF_XZ) / SOAKED);
+      const b = Math.round((z + SDF_HALF_XZ) / SOAKED);
+      if (a >= 0 && b >= 0 && a < ACROSS && b < ACROSS && this.soaked[b * ACROSS + a] === 1) return BARE;
+    }
     const i = Math.round((x + SDF_HALF_XZ) / CELL + (valueNoiseAt(x * 0.9, z * 0.9) - 0.5) * 1.6);
     const j = Math.round((z + SDF_HALF_XZ) / CELL + (valueNoiseAt(x * 0.9 + 31, z * 0.9 + 7) - 0.5) * 1.6);
     if (i < 0 || j < 0 || i >= N || j >= N) return 0;
@@ -107,23 +138,42 @@ export class Paint {
     return i >= 0 && j >= 0 && i < N && j < N && this.wet[j * N + i] === BED;
   }
 
-  /** 0 in the bed of a stream, worn smooth by the water, and 1 away from it. */
+  /** A stream runs somewhere in this area. */
+  public hasBed(x0: number, x1: number, z0: number, z1: number): boolean {
+    if (!this.streams) return false;
+    const at = (v: number): number => Math.min(N - 1, Math.max(0, Math.round((v + SDF_HALF_XZ) / CELL)));
+    for (let j = at(z0); j <= at(z1); j++) for (let i = at(x0); i <= at(x1); i++) if (this.wet[j * N + i] === BED) return true;
+    return false;
+  }
+
+  /** How much of its ledges the rock keeps: in the bed of a stream the water has worn them down. */
   public rugged(x: number, z: number): number {
-    if (!this.streams) return 1;
+    return this.streams ? WORN + (1 - WORN) * this.dry(x, z) : 1;
+  }
+
+  /** How deep the hollows between ledges may be, metres: beside a stream they hold its water, or it would be gone. */
+  public hollows(x: number, z: number): number {
+    if (!this.streams) return Infinity;
+    const beside = this.bank(x, z);
+    return beside < 0.05 ? Infinity : 0.2 + 7 * (1 - beside) ** 2;
+  }
+
+  /** 0 in the bed of a stream and 1 away from it. */
+  private dry(x: number, z: number): number {
     const u = (x + SDF_HALF_XZ) / CELL;
     const v = (z + SDF_HALF_XZ) / CELL;
     const i = Math.floor(u);
     const j = Math.floor(v);
     if (i < 0 || j < 0 || i >= N - 1 || j >= N - 1) return 1;
     const [fu, fv, k] = [u - i, v - j, j * N + i];
-    const dry = (m: number): number => (this.wet[m] === BED ? 0 : 1);
-    return (dry(k) * (1 - fu) + dry(k + 1) * fu) * (1 - fv) + (dry(k + N) * (1 - fu) + dry(k + N + 1) * fu) * fv;
+    const of = (m: number): number => (this.wet[m] === BED ? 0 : 1);
+    return (of(k) * (1 - fu) + of(k + 1) * fu) * (1 - fv) + (of(k + N) * (1 - fu) + of(k + N + 1) * fu) * fv;
   }
 
   /** For the ground at a point, 0-255: grass, water (its bed or its bank), fern and bareness. Heath is grass and fern at once. */
   public weights(x: number, z: number, out: Uint8Array, at: number): void {
     if (this.streams) {
-      if (this.rugged(x, z) < 0.5) {
+      if (this.dry(x, z) < 0.5) {
         out[at + 1] = out[at + 3] = 255;
         return;
       }

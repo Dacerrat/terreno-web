@@ -1,4 +1,5 @@
 import { Vector3 } from 'three';
+import { RIVERS } from './features.js';
 import { L } from './i18n.js';
 
 /**
@@ -33,8 +34,12 @@ export const LANDS: Record<LandId, { name: () => string; about: () => string; pl
     about: () => L('invented', 'inventada'),
     places: [
       place('cala', () => L('The cove', 'La cala'), [-78, 52, 196], [18, 26, -40]),
-      place('cascada', () => L('The waterfall', 'La cascada'), [-46, 9, 44], [26, 26, 20]),
-      place('laguna', () => L('The tarn', 'La laguna'), [112, 78, 22], [58, 44, 2]),
+      ...(RIVERS
+        ? [
+            place('cascada', () => L('The waterfall', 'La cascada'), [-46, 9, 44], [26, 26, 20]),
+            place('laguna', () => L('The tarn', 'La laguna'), [112, 78, 22], [58, 44, 2]),
+          ]
+        : [place('pedrero', () => L('The beach', 'La playa'), [-46, 9, 44], [26, 26, 20])]),
       place('arco', () => L('The arch', 'El arco'), [-128, 24, -60], [-222, 14, -158]),
       place('agujas', () => L('The needles', 'Las agujas'), [-140, 46, 150], [-244, 10, 206]),
       place('barra', () => L('The shingle bar', 'La barra de cantos'), [330, 44, 190], [220, 12, 90]),

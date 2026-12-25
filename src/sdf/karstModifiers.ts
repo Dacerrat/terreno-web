@@ -17,6 +17,12 @@ import {
  */
 export const MESH_REACH = 9.5;
 
+/** Half of the least thickness of a needle, metres: the finest mesh has a point every 0.75 m. */
+const THINNEST = 1.6;
+
+/** Metres from the middle to the outside of the arch or needle last asked about, at the height it was asked for. */
+export let halfThickness = Infinity;
+
 /** Math.hypot is many times slower, and this runs for every voxel. */
 const length2 = (a: number, b: number): number => Math.sqrt(a * a + b * b);
 
@@ -108,6 +114,7 @@ export function archColumn(m: KarstArchModifier, x: number, z: number, out: Arch
 
 /** Distance to the arch's rock at height `y` of a column filled in by `archColumn`. */
 export function archSolidAt(m: KarstArchModifier, c: ArchColumn, x: number, y: number, z: number, reach: number): number {
+  halfThickness = Infinity;
   if (c.clear > reach) return c.clear;
   const clear = Math.min(Math.abs(y - c.midY) - c.halfH - 2.2, c.pillars) - 1.1;
   if (clear > reach) return clear;
@@ -119,15 +126,18 @@ export function archSolidAt(m: KarstArchModifier, c: ArchColumn, x: number, y: n
   const ox = Math.max(qx, 0);
   const oy = Math.max(qy, 0);
   let bridgeDist = Math.sqrt(ox * ox + oy * oy) + Math.min(Math.max(qx, qy), 0) - c.bevel + organicWarp;
+  halfThickness = Math.min(c.halfH, c.halfWidth);
 
   const flare = clamp((4.5 - y) * 0.16, 0.0, 2.8);
   const pillarR = m.bridgeRadius * 1.28 + flare;
   if (m.sy < 14.0) {
     const pA = sdCapsule(x, y, z, m.sx, -12.0, m.sz, m.sx, m.sy + 1.5, m.sz, pillarR);
+    if (pA < bridgeDist) halfThickness = pillarR;
     bridgeDist = smin(bridgeDist, pA, 2.2);
   }
   if (m.ey < 14.0) {
     const pB = sdCapsule(x, y, z, m.ex, -12.0, m.ez, m.ex, m.ey + 1.5, m.ez, pillarR);
+    if (pB < bridgeDist) halfThickness = pillarR;
     bridgeDist = smin(bridgeDist, pB, 2.2);
   }
 
@@ -183,6 +193,7 @@ export const evalArchTunnel = (m: KarstArchModifier, x: number, y: number, z: nu
  * wide leaning blade) with per-instance random seed, vertical twist, asymmetric crest slant & warp.
  */
 export function evalFinModifier(m: KarstFinModifier, x: number, y: number, z: number, reach = Infinity): number {
+  halfThickness = Infinity;
   const dx = x - m.cx;
   const dy = y - m.cy;
   const dz = z - m.cz;
@@ -231,15 +242,23 @@ export function evalFinModifier(m: KarstFinModifier, x: number, y: number, z: nu
     stepMod = 1.15 - 0.3 * hFrac;
   }
 
-  const localHx = m.hx * Math.max(0.22, (1.18 - taperX * hFrac * hFrac) * stepMod);
-  const localHz = m.hz * Math.max(0.28, (1.08 - taperZ * hFrac) * stepMod);
+  // Not so thin anywhere that the sky shows through.
+  const localHx = Math.max(THINNEST, m.hx * Math.max(0.22, (1.18 - taperX * hFrac * hFrac) * stepMod));
+  const localHz = Math.max(THINNEST, m.hz * Math.max(0.28, (1.08 - taperZ * hFrac) * stepMod));
 
-  const crestSlant =
+  let crestSlant =
     (rz / Math.max(m.hz, 1.0)) * m.hy * 0.42 * slantSign +
     (valueNoise2D(x * 0.055 + 2.7 + seed * 13.7, z * 0.055 + 5.1 + seed * 7.3) - 0.5) * 5.2;
+  if (m.broken) {
+    // What is left on top is a row of teeth, not the edge of a plank.
+    crestSlant +=
+      valueNoise2D(x * 0.19 + 8.1 + seed * 5.3, z * 0.19 + 1.7 + seed * 9.1) * m.broken +
+      valueNoise2D(x * 0.47 + 3.3 + seed * 2.9, z * 0.47 + 6.4 + seed * 4.7) * m.broken * 0.45;
+  }
   const localHy = Math.max(2.5, m.hy - crestSlant);
 
-  const bevel = Math.min(localHx, localHz) * (arch === 1 ? 0.3 : 0.22);
+  halfThickness = Math.min(localHx, localHz);
+  const bevel = halfThickness * (arch === 1 ? 0.3 : 0.22);
   const qx = Math.abs(tx) - Math.max(localHx - bevel, 0.45);
   const qy = Math.abs(ty) - Math.max(localHy - bevel, 0.45);
   const qz = Math.abs(rz) - Math.max(localHz - bevel, 0.45);
@@ -254,7 +273,8 @@ export function evalFinModifier(m: KarstFinModifier, x: number, y: number, z: nu
       z * 0.068 + 7.3 + seed * 17.1,
     ) -
       0.5) *
-    3.6;
+    // As uneven as it can be without breaking at its neck.
+    Math.min(3.6, halfThickness * 0.9);
   let blade = Math.sqrt(ox * ox + oy * oy + oz * oz) + Math.min(Math.max(qx, Math.max(qy, qz)), 0) - bevel + warp;
 
   // Archetype 2: dramatic twin needle / companion crag fused at the base!
@@ -266,7 +286,7 @@ export function evalFinModifier(m: KarstFinModifier, x: number, y: number, z: nu
       ty,
       rz,
       twinOffX,
-      -m.hy * 0.85,
+      -m.hy * 1.2,
       twinOffZ,
       twinOffX * 0.5,
       m.hy * 0.38,
@@ -277,6 +297,7 @@ export function evalFinModifier(m: KarstFinModifier, x: number, y: number, z: nu
   }
 
   const shoulder = sdCapsule(x, y, z, m.sax, m.say, m.saz, m.sbx, m.sby, m.sbz, m.sRad);
+  if (shoulder < blade) halfThickness = Math.max(halfThickness, m.sRad);
   return smin(blade, shoulder, 2.0);
 }
 
@@ -425,6 +446,7 @@ export function createSpireModifier(
     taperZ,
     slantSign,
     twist,
+    broken: Math.min(5.0, safeH * 0.16),
     minX: x - pad,
     maxX: x + pad,
     minZ: z - pad,

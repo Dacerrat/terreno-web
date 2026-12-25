@@ -1,18 +1,19 @@
-import { type Camera, ClampToEdgeWrapping, HalfFloatType, LinearFilter, Matrix4, RepeatWrapping, RenderTarget, Vector4 } from 'three';
-import { asin, atan, clamp, cos, float, floor, Fn, int, max, mix, normalize, pow, sin, texture, uniform, uniformArray, uv, vec2, vec3 } from 'three/tsl';
+import { type Camera, ClampToEdgeWrapping, HalfFloatType, LinearFilter, Matrix4, RepeatWrapping, RenderTarget, Vector3, Vector4 } from 'three';
+import { asin, atan, clamp, cos, float, floor, Fn, fract, If, int, length, max, mix, normalize, pow, sin, smoothstep, texture, uniform, uniformArray, uv, vec2, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
-import { MeshBasicNodeMaterial, QuadMesh, type WebGPURenderer } from 'three/webgpu';
+import { MeshBasicNodeMaterial, QuadMesh, type TextureNode, type WebGPURenderer } from 'three/webgpu';
+import { valueNoise2D } from '../terrain/cliffGeology.js';
 import { shared } from '../core/shared.js';
 import { LIGHT } from '../core/device.js';
 
-const WIDTH = LIGHT ? 2048 : 3072;
+const WIDTH = LIGHT ? 2048 : 4096;
 const HEIGHT = WIDTH / 4;
 /** The sky is drawn by tiles, those in view first. */
 const COLUMNS = 32;
 const ROWS = 8;
 const TILES = COLUMNS * ROWS;
 /** Frames, at 60 a second, in which all that is in view is drawn once; and when the weather has just been changed. */
-const FRAMES = 34;
+const FRAMES = LIGHT ? 34 : 46;
 const FRAMES_IN_A_HURRY = 7;
 /** Tiles out of view that are drawn in every round, the oldest first. */
 const BEHIND = 5;
@@ -23,6 +24,27 @@ const TOO_OLD = 5;
 /** Rows crowd towards the horizon, where clouds are far away and small. */
 const CROWDING = 0.7;
 const HALF_PI = Math.PI / 2;
+/** Grains per radian on the rims of the clouds, three points of the picture wide, and seconds that each pattern of them lasts. */
+const GRAIN = WIDTH / (Math.PI * 2 * 3);
+const GRAIN_LASTS = 36;
+
+/** One of the skies at a place of its picture, with a cubic B-spline between its points: four looks for sixteen of them. */
+function smoothly(sky: TextureNode, at: Node<'vec2'>): Node<'vec4'> {
+  const size = vec2(WIDTH, HEIGHT);
+  const p = at.mul(size).sub(0.5).toVar();
+  const f = fract(p).toVar();
+  const from = floor(p).toVar();
+  const g = f.oneMinus().toVar();
+  const w0 = g.mul(g).mul(g).div(6.0);
+  const w3 = f.mul(f).mul(f).div(6.0).toVar();
+  const w1 = float(4.0).sub(f.mul(f).mul(float(6.0).sub(f.mul(3.0)))).div(6.0);
+  const low = w0.add(w1).toVar();
+  const high = low.oneMinus().toVar();
+  const a = from.sub(0.5).add(w1.div(low)).div(size).toVar();
+  const b = from.add(1.5).add(w3.div(high)).div(size).toVar();
+  const look = (x: Node<'float'>, y: Node<'float'>): Node<'vec4'> => sky.sample(vec2(x, y)).level(float(0.0)) as unknown as Node<'vec4'>;
+  return look(a.x, a.y).mul(low.x).add(look(b.x, a.y).mul(high.x)).mul(low.y).add(look(a.x, b.y).mul(low.x).add(look(b.x, b.y).mul(high.x)).mul(high.y));
+}
 
 /** What a ray meets on its way out of the atmosphere: light scattered towards the eye (rgb) and what is let through (a). */
 export type CloudRay = (dir: Node<'vec3'>, time: Node<'float'>) => Node<'vec4'>;
@@ -88,6 +110,8 @@ export class CloudMap {
   private readonly uOlderAt = uniformArray(this.ages[0], 'vec4');
   private readonly uNewerAt = uniformArray(this.ages[1], 'vec4');
   private readonly uNow = shared(0);
+  /** See `sample`: number of the grain on the rims, seconds that the wind has had it, and 0-1 how much of the next there is. */
+  private readonly uGrain = shared(new Vector3());
   private readonly uBlend = shared(1);
   private readonly uTime = uniform(0);
   private readonly view = new Matrix4();
@@ -109,19 +133,35 @@ export class CloudMap {
     this.quad = new QuadMesh(this.material);
   }
 
-  /** The clouds seen along `dir`, as `CloudRay` returns them. */
+  /**
+   * The clouds seen along `dir`, as `CloudRay` returns them. A point of the picture is as wide as three or four on screen:
+   * they are joined by curves, and what is finer than that is a fraying of the rims that goes along with the wind.
+   */
   public readonly sample = Fn(([dir]: [Node<'vec3'>]) => {
     const placeOf = (d: Node<'vec3'>): Node<'vec2'> =>
       vec2(atan(d.z, d.x).div(Math.PI * 2), clamp(pow(asin(clamp(d.y, 0.0, 1.0)).div(HALF_PI), CROWDING), 0.5 / HEIGHT, 1 - 0.5 / HEIGHT));
     const here = placeOf(dir).toVar();
     const tile = int(floor(here.x.fract().mul(COLUMNS)).add(floor(here.y.mul(ROWS)).mul(COLUMNS)).clamp(0.0, TILES - 1)).toVar();
     const far = this.height.div(max(dir.y, 0.05)).toVar();
+    /** The grain of the rims, as fine across as up and down. `turn`: which grain, and seconds since it was even. */
+    const grain = (turn: Node<'vec2'>): Node<'vec2'> => {
+      const q = dir.xz.mul(far).add(this.wind.mul(turn.y)).toVar();
+      const seen = vec2(atan(q.y, q.x), atan(max(dir.y, 0.05).mul(far), length(q))).mul(GRAIN).add(turn.x.mul(7.31)).toVar();
+      const one = (size: number, shift: number): Node<'float'> => valueNoise2D(seen.mul(size).add(shift)).sub(0.5);
+      return vec2(one(1.0, 3.1).add(one(2.3, 17.7).mul(0.6)), one(1.0, 41.3).add(one(2.3, 29.9).mul(0.6)));
+    };
+    // The wind carries it along, and pulls it out of shape: every so often it gives way to another.
+    const frayed = grain(this.uGrain.xy).toVar();
+    If(this.uGrain.z.greaterThan(0.0), () => {
+      frayed.assign(mix(frayed, grain(this.uGrain.xy.add(vec2(1.0, -GRAIN_LASTS))), this.uGrain.z));
+    });
+    frayed.mulAssign(vec2(2.4 / WIDTH, 2.4 / HEIGHT).mul(smoothstep(0.06, 0.2, dir.y)));
     const look = (sky: typeof this.olderSky, times: typeof this.uOlderAt): Node<'vec4'> => {
       const drawn = (times.element(tile.shiftRight(2)) as unknown as { element: (i: Node<'int'>) => Node<'float'> }).element(tile.bitAnd(3));
       // They have moved on since they were drawn.
       const ahead = dir.xz.mul(far).add(this.wind.mul(this.uNow.sub(drawn)));
       const d = normalize(vec3(ahead.x, max(dir.y, 0.0).mul(far), ahead.y));
-      return sky.sample(placeOf(d)).level(float(0.0)) as unknown as Node<'vec4'>;
+      return smoothly(sky, placeOf(d).add(frayed));
     };
     return mix(look(this.olderSky, this.uOlderAt), look(this.newerSky, this.uNewerAt), this.uBlend);
   });
@@ -129,6 +169,9 @@ export class CloudMap {
   /** `key` changes with anything that alters the look of the sky all of a sudden, `sun` with the hour. */
   public update(renderer: WebGPURenderer, time: number, key: string, sun: number, camera: Camera | null): void {
     this.uNow.value = time;
+    const turn = Math.floor(time / GRAIN_LASTS);
+    const age = time - turn * GRAIN_LASTS;
+    this.uGrain.value.set(turn % 97, age - GRAIN_LASTS / 2, Math.max(0, (age / GRAIN_LASTS - 0.8) / 0.2));
     if (this.key === '') {
       this.key = key;
       this.drawAll(renderer, time, sun);

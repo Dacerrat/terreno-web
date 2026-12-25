@@ -196,12 +196,6 @@ export function buildSurf(g: HeightGrid, from: number, to = Infinity): BufferGeo
   return geo;
 }
 
-/** The same heights on wider steps. */
-export function coarser(g: HeightGrid, by: number): HeightGrid {
-  const [w, h] = [Math.floor((g.w - 1) / by) + 1, Math.floor((g.h - 1) / by) + 1];
-  return { ...g, w, h, cell: g.cell * by, data: Float32Array.from({ length: w * h }, (_, k) => g.data[Math.floor(k / w) * by * g.w + (k % w) * by]) };
-}
-
 /** Height of the waves on that shore. */
 export const uFarSwell = shared(1);
 

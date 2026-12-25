@@ -195,10 +195,13 @@ function estimateChunkYRange(
   return { yStart, yEnd };
 }
 
-/** Detail level a chunk settles at: cliffs of layered rock get the fine mesh their edges need. */
+/** Detail level a chunk settles at: cliffs of layered rock, and whatever is made by hand, get the fine mesh their edges need. */
 export function chunkRestLod(world: KarstSDFWorld, cx: number, cz: number): ChunkGeoLOD {
   if (!world.layeredRock) return 1;
   const span = CHUNK_CELLS_XZ * VOXEL_SIZE;
+  const [x0, z0] = [-SDF_HALF_XZ + cx * span, -SDF_HALF_XZ + cz * span];
+  if (world.hasDeltaNearBounds(x0, x0 + span, z0, z0 + span, true) || world.paint.hasBed(x0, x0 + span, z0, z0 + span)) return 0;
+  if (world.modifiers.some((m) => m.minX < x0 + span && m.maxX > x0 && m.minZ < z0 + span && m.maxZ > z0)) return 0;
   const step = 3.0;
   for (let z = 0; z < span; z += step) {
     for (let x = 0; x < span; x += step) {

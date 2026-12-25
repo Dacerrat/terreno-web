@@ -246,6 +246,77 @@ export class KarstTerrainMesh {
     return this.threads?.buildTile(world, t, params) ?? lightening.then(() => buildRingTile(world, map, t, params));
   }
 
+  /** The same piece with all its detail; null where there are no threads to see to it. */
+  public async tileInDetail(world: KarstSDFWorld, t: number, params: KarstSDFParams): Promise<BufferGeometry | null> {
+    return LIGHT ? null : ((await this.threads?.buildTile(world, t, params, true))?.whole ?? null);
+  }
+
+  /** Heights of the ground around the square, for the sea; null where there are no threads to work them out. */
+  public async shallowsAround(world: KarstSDFWorld, params: KarstSDFParams): Promise<Float32Array | null> {
+    return (await this.threads?.shallows(world, params.notchDepth)) ?? null;
+  }
+
+  /** The piece of the square a place is in. */
+  public pieceAt(x: number, z: number): number {
+    const span = CHUNK_CELLS_XZ * VOXEL_SIZE;
+    const at = (v: number): number => Math.min(CHUNK_COUNT_XZ - 1, Math.max(0, Math.floor((v + SDF_HALF_XZ) / span)));
+    return at(z) * CHUNK_COUNT_XZ + at(x);
+  }
+
+  /** Changes whenever one of these pieces is drawn with another shape. */
+  public shapeOf(pieces: Iterable<number>): string {
+    return Array.from(pieces, (slot) => this.chunkSlots[slot]?.geometry.id ?? 0).join();
+  }
+
+  /**
+   * Heights of the ground as it is drawn, at points of a grid that starts at the corner of the square, `cell` metres apart
+   * and `side` to a row. `near`: about how high it is at each, to tell the ground from what hangs over it.
+   */
+  public drawnHeights(keys: Int32Array, side: number, cell: number, near: Float32Array): Float32Array {
+    const out = new Float32Array(keys.length).fill(-Infinity);
+    const pieces = new Map<number, number[]>();
+    for (let k = 0; k < keys.length; k++) {
+      const slot = this.pieceAt(-SDF_HALF_XZ + (keys[k] % side) * cell, -SDF_HALF_XZ + Math.floor(keys[k] / side) * cell);
+      const list = pieces.get(slot);
+      if (list) list.push(k);
+      else pieces.set(slot, [k]);
+    }
+    const w = Math.ceil((CHUNK_CELLS_XZ * VOXEL_SIZE) / cell) + 2;
+    for (const [slot, list] of pieces) {
+      const g = this.chunkSlots[slot]?.geometry;
+      if (!g?.index) continue;
+      const a0 = Math.floor(((slot % CHUNK_COUNT_XZ) * CHUNK_CELLS_XZ * VOXEL_SIZE) / cell);
+      const b0 = Math.floor((Math.floor(slot / CHUNK_COUNT_XZ) * CHUNK_CELLS_XZ * VOXEL_SIZE) / cell);
+      const place = new Int32Array(w * w);
+      for (const k of list) place[(Math.floor(keys[k] / side) - b0) * w + (keys[k] % side) - a0] = k + 1;
+      const index = g.index.array;
+      const p = g.getAttribute('position').array;
+      for (let t = 0; t < index.length; t += 3) {
+        const [i, j, m] = [index[t] * 3, index[t + 1] * 3, index[t + 2] * 3];
+        const [ax, az] = [(p[i] + SDF_HALF_XZ) / cell - a0, (p[i + 2] + SDF_HALF_XZ) / cell - b0];
+        const [bx, bz] = [(p[j] + SDF_HALF_XZ) / cell - a0, (p[j + 2] + SDF_HALF_XZ) / cell - b0];
+        const [cx, cz] = [(p[m] + SDF_HALF_XZ) / cell - a0, (p[m + 2] + SDF_HALF_XZ) / cell - b0];
+        const area = (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
+        if (area < 1e-6) continue; // It looks down, or stands upright.
+        const [x0, x1] = [Math.max(0, Math.ceil(Math.min(ax, bx, cx))), Math.min(w - 1, Math.floor(Math.max(ax, bx, cx)))];
+        const [z0, z1] = [Math.max(0, Math.ceil(Math.min(az, bz, cz))), Math.min(w - 1, Math.floor(Math.max(az, bz, cz)))];
+        for (let z = z0; z <= z1; z++) {
+          for (let x = x0; x <= x1; x++) {
+            const k = place[z * w + x] - 1;
+            if (k < 0) continue;
+            const u = ((bz - z) * (cx - x) - (bx - x) * (cz - z)) / area;
+            const v = ((cz - z) * (ax - x) - (cx - x) * (az - z)) / area;
+            if (u < -1e-3 || v < -1e-3 || u + v > 1.001) continue;
+            const y = p[i + 1] * u + p[j + 1] * v + p[m + 1] * (1 - u - v);
+            if (y > out[k] && y < near[k] + 1.6) out[k] = y;
+          }
+        }
+      }
+    }
+    for (let k = 0; k < out.length; k++) if (out[k] === -Infinity) out[k] = near[k];
+    return out;
+  }
+
   /** Takes over threads that are at work on the ground already, and what they have done. */
   public adopt(early: EarlyGround): void {
     this.farm?.dispose();
@@ -605,7 +676,7 @@ export class KarstTerrainMesh {
     const wGrass = mix(surface.wGrass, float(1.0), planted).mul(paint.w.oneMinus());
     const room = planted.oneMinus();
     // Real maps know where the shore is loose beach; elsewhere low ground is bare rock.
-    const wSand = (layered ? surface.wSand.mul(smoothstep(0.3, 0.6, strata.w.add(rockHeight.sub(0.5).mul(0.3)))) : surface.wSand).mul(room).mul(bed.oneMinus()).add(bed.mul(smoothstep(0.62, 0.8, smoothNormal.y)));
+    const wSand = (layered ? surface.wSand.mul(smoothstep(0.3, 0.6, strata.w.add(rockHeight.sub(0.5).mul(0.3)))) : surface.wSand).mul(room).mul(bed.oneMinus()).add(bed.mul(smoothstep(0.84, 0.94, smoothNormal.y.add(rockHeight.sub(0.5).mul(0.1)))));
     const wRimDirt = surface.wRimDirt.mul(room).mul(bed.oneMinus());
     const wCliff = layered ? max(float(1.0).sub(wGrass).sub(wRimDirt).sub(wSand), 0.0) : max(surface.wCliff.mul(room).add(surface.wGrass.mul(paint.w)), bed).mul(max(bed.oneMinus(), wSand.oneMinus()));
     const rock = layered
@@ -730,7 +801,9 @@ export class KarstTerrainMesh {
     const worldNormal = normalize(shaped);
 
     material.colorNode = soaked.albedo;
-    material.roughnessNode = soaked.rough;
+    // Rock shines where water runs off it, not at the bottom of the sea: that glint would light up through the waves.
+    const above = smoothstep(-0.6, -0.12, wPos.y);
+    material.roughnessNode = mix(float(1.0), soaked.rough, above);
     material.aoNode = tidal.ao.mul(skyVis);
     material.normalNode = transformNormalToView(worldNormal);
 
@@ -753,7 +826,7 @@ export class KarstTerrainMesh {
     const landReflection = highDetail ? landInReflectionVertex(positionWorld) : float(0.0);
     const wetSandSky = float(1.0).sub(landReflection.mul(tidal.wetMirrorMask).mul(0.9));
     const shine = layered ? max(wGrass.mul(-0.82).add(1.0), soaked.pool) : null;
-    const mirror = max(tidal.wetMirrorMask, soaked.pool);
+    const mirror = max(tidal.wetMirrorMask, soaked.pool).mul(above);
     if (material instanceof PlantedMaterial) material.shineNode = shine;
     if (highDetail && material instanceof MeshPhysicalNodeMaterial) {
       const toCamNorm = normalize(cameraPosition.sub(wPos));
@@ -769,17 +842,17 @@ export class KarstTerrainMesh {
         lagardeSpecOcc,
         float(1.0),
         mirror.mul(0.92),
-      ).mul(shine ? wetSandSky.mul(shine) : wetSandSky);
+      ).mul(shine ? wetSandSky.mul(shine) : wetSandSky).mul(above);
       material.clearcoatNode = clamp(
         mirror
           .mul(wetSandSky)
-          .add(soaked.film.mul(wCliff).mul(0.42).mul(lagardeSpecOcc))
+          .add(soaked.film.mul(wCliff).mul(0.3).mul(lagardeSpecOcc))
           // On a beach the cliffs start metres above the water: no film of it there to mirror the sun.
           .add(tidal.tidalWetRock.mul(layered ? smoothstep(2.6, 1.2, wPos.y).mul(0.55) : 0.55).mul(lagardeSpecOcc)),
         0.0,
         1.0,
-      );
-      material.clearcoatRoughnessNode = mix(mix(float(0.03), float(0.11), tidal.wetDryProgress), float(0.24), soaked.film.mul(mirror.oneMinus()));
+      ).mul(above);
+      material.clearcoatRoughnessNode = mix(mix(float(0.03), float(0.11), tidal.wetDryProgress), float(0.38), soaked.film.mul(mirror.oneMinus()));
     }
 
     // 3D Projected Subtle Brush Ring (whisper-soft on hover, crisp when clicking/sculpting)
@@ -823,7 +896,7 @@ export class KarstTerrainMesh {
     });
     // Only the live water sheet gets the extra sky mirror; damp sand just darkens.
     // Plus warm light bounced off sunlit rock and sand into the places the sky can't reach.
-    material.emissiveNode = cursorAndWetMirrorFn(positionWorld, worldNormal, max(tidal.swashSmoothMask, soaked.pool)).add(
+    material.emissiveNode = cursorAndWetMirrorFn(positionWorld, worldNormal, max(tidal.swashSmoothMask, soaked.pool).mul(above)).add(
       tidal.albedo.mul(uBounceLight).mul(float(1.0).sub(skyVis)),
     );
 

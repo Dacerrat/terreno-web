@@ -34,6 +34,7 @@ import { keepingDepth } from './core/depthSoFar.js';
 import { allowPieces } from './core/pieces.js';
 import { baking } from './core/baked.js';
 import { BuildAside } from './core/BuildAside.js';
+import { RIVERS } from './core/features.js';
 import { Hud, hideOverlaysForBenchmark, setGpuStatus, showError } from './core/hud.js';
 import { L } from './core/i18n.js';
 import { createAssetLoadingManager, hideLoading, loadingSteps, nextPaint, setLoading, showLoading } from './core/loadingScreen.js';
@@ -298,6 +299,7 @@ async function bootstrap(): Promise<void> {
     world: karstWorld,
     terrain: karstTerrain,
     surroundings,
+    sea: horizonWater,
     plants: proceduralGrass,
     rocks: cliffRocks,
     stones: beachStones,
@@ -368,7 +370,7 @@ async function bootstrap(): Promise<void> {
     karstTerrain.update(renderer, camera);
     karstTerrain.standIn(renderer);
     sunLighting.updateCascades(camera);
-    horizonWater.update(renderer, 0, state.windSpeed, seaSettings(state), sunLighting.sunLight);
+    horizonWater.update(renderer, 0, state.windSpeed, seaSettings(state), sunLighting.sunLight, camera);
     haze.setApart(state.postfx.enabled);
     postFX.render(state.postfx, uniforms.uSunDir.value);
   };
@@ -432,13 +434,18 @@ async function bootstrap(): Promise<void> {
   scene.add(seaSpray.sprite);
 
   // ---- Interaction ----
-  const streamWater = new StreamWater({ uniforms, windDir: horizonWater.uWindDir, skyShader, foam: horizonWater.foamTex, spray: seaSpray.pictures, skyLight: skyIBL.skyLight() });
-  streamWater.setLights([sunLighting.sunLight, sunLighting.hemiLight]);
-  scene.add(streamWater.group);
-  const waterways = new Waterways(karstWorld, sync, streamWater, (stones) => beachStones.setStreamStones(stones), () => state.terrain.sdfNotchDepth);
-  waterways.retrace();
   const history = new History(karstWorld);
-  history.alongWith = (area) => waterways.reopen(area);
+  let streamWater: StreamWater | null = null;
+  let waterways: Waterways | null = null;
+  if (RIVERS) {
+    streamWater = new StreamWater({ uniforms, windDir: horizonWater.uWindDir, skyShader, foam: horizonWater.foamTex, spray: seaSpray.pictures, skyLight: skyIBL.skyLight() });
+    streamWater.setLights([sunLighting.sunLight, sunLighting.hemiLight]);
+    scene.add(streamWater.group);
+    const ways = new Waterways(karstWorld, karstTerrain, sync, streamWater, (stones) => beachStones.setStreamStones(stones), () => state.terrain.sdfNotchDepth);
+    ways.retrace();
+    history.alongWith = (area) => ways.reopen(area);
+    waterways = ways;
+  }
   const landscaper = new Landscaper(karstWorld, sync, history);
   const ghost = new PathGhost();
   scene.add(ghost.mesh);
@@ -557,7 +564,7 @@ async function bootstrap(): Promise<void> {
         showLoading(label);
         await nextPaint();
         const map = await maps.open(id, loadingSteps(label, 0.05, 0.35), fill);
-        waterways.retrace();
+        waterways?.retrace();
         const [{ view }] = placesOf(id);
         const saved = scene_?.header.camera;
         if (saved || changed) lookFrom(saved ? new Vector3().fromArray(saved.pos) : view.pos, saved ? new Vector3().fromArray(saved.target) : view.target);
@@ -565,7 +572,7 @@ async function bootstrap(): Promise<void> {
         if (map) credit = creditOf(map);
       } else {
         await maps.open(id, undefined, fill);
-        waterways.retrace();
+        waterways?.retrace();
         if (karstWorld.paint.data.some((v) => v !== 0)) await proceduralGrass.loadScrub();
         sync.rebuildKarstAndSyncWater();
       }
@@ -591,6 +598,7 @@ async function bootstrap(): Promise<void> {
     interaction.rayPickDirty = true;
     if (land) {
       await firstPictures();
+      await waterways?.settled();
       hideLoading();
       if (credit) showToast(credit, undefined, 9000);
     }
@@ -626,7 +634,7 @@ async function bootstrap(): Promise<void> {
   /** The ground is another one in an area, or all over the map. */
   const groundChanged = (b: DirtyBoundsXZ): void => {
     intertidalSkerries.syncFromFootprints(karstWorld.skerries);
-    const moved = waterways.retrace();
+    const moved = waterways?.retrace();
     if (moved) sync.markRegionDirty(moved);
     sync.markRegionDirty(b, Math.min(b.maxX, Math.max(b.minX, camera.position.x)), Math.min(b.maxZ, Math.max(b.minZ, camera.position.z)));
     interaction.rayPickDirty = true;
@@ -645,7 +653,7 @@ async function bootstrap(): Promise<void> {
   const replaceGround = async (fill: () => void | Promise<void>): Promise<boolean> => {
     const before = karstWorld.copyGround();
     await fill();
-    const moved = waterways.retrace();
+    const moved = waterways?.retrace();
     if (moved) sync.markRegionDirty(moved);
     const changed = sync.syncReplacedGround(before, camera.position.x, camera.position.z);
     history.seal();
@@ -993,7 +1001,7 @@ async function bootstrap(): Promise<void> {
     updateStorm(rainFor(state.storm), elapsedSeconds, dtSec, isBenchmarkMode);
     skyShader.updateClouds(renderer, elapsedSeconds, weatherKey(state), camera);
     const sea = seaSettings(state);
-    horizonWater.update(renderer, elapsedSeconds, state.windSpeed, sea, sunLighting.sunLight);
+    horizonWater.update(renderer, elapsedSeconds, state.windSpeed, sea, sunLighting.sunLight, camera);
     const thinPx = Math.tan((camera.fov * Math.PI) / 360) / Math.max(1, renderer.domElement.height);
     if (boltCoords && boltCoords.length >= 2 && boltCoords.every(Number.isFinite)) {
       if (!boltFrozen) {
@@ -1029,8 +1037,8 @@ async function bootstrap(): Promise<void> {
       interaction.resetSculptAccumulator();
     }
 
-    streamWater.update(sunLighting.sunLight, sunLighting.hemiLight);
-    waterways.update(!interaction.isSculpting && !karstTerrain.hasPendingChunks());
+    streamWater?.update(sunLighting.sunLight, sunLighting.hemiLight);
+    waterways?.update(!interaction.isSculpting && !karstTerrain.hasPendingChunks() && !karstTerrain.isSettling());
     rain.update(camera, passes, horizonWater.uWindDir.value, state.windSpeed, uniforms.uSunDir.value.y, state.cloudCoverage, renderer.domElement.height);
     seaSpray.sprite.visible = state.water.spray;
     seaSpray.update(sunLighting.sunLight, sunLighting.hemiLight, sea.waveHeight, now, horizonWater.coastalWaves.coast);

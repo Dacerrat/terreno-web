@@ -1,11 +1,12 @@
-import { Box3, BufferAttribute, BufferGeometry, type Camera, Frustum, type Material, Matrix4, Mesh, Sphere, Vector3 } from 'three';
+import { Box3, BufferAttribute, BufferGeometry, type Camera, Frustum, type Material, Matrix4, Mesh, Sphere, Vector2, Vector3 } from 'three';
+import { uniform } from 'three/tsl';
 import type { PiecedMesh } from '../core/pieces.js';
 import { TERRAIN_GRID, TERRAIN_HALF_WORLD, TERRAIN_WORLD_SIZE } from '../terrain/TerrainGPU.js';
 
 /** Cells along each side of the sea, and of a stretch of it that is drawn or left out as a whole. */
 const CELLS = 400;
 const STRETCH = 20;
-/** Share of the cells that lies around the map, evenly, up to so many metres from its middle... */
+/** Share of the cells that lies around the camera, evenly, up to so many metres from the middle of the mesh... */
 const CORE = 0.72;
 const CORE_HALF = 460;
 /** ...and where the last ones end, spreading out: by then the haze has swallowed the sea, even from high up. */
@@ -13,6 +14,8 @@ const FAR_HALF = 27000;
 /** Metres that the waves carry the water from where it lies flat, at the most. */
 const SIDEWAYS = 8;
 const [DOWN, UP] = [8, 16];
+/** The mesh goes along with the camera in steps of a whole stretch: close by, its points stay where they are in the world. */
+const STEP = (CORE_HALF * 2 * STRETCH) / (CELLS * CORE);
 /** Ground higher than this, metres, has no water over it (see `waterOpacityFn` in HorizonWater). */
 const DRY = 1.3;
 
@@ -58,10 +61,13 @@ export class SeaMesh {
   public readonly mesh: PiecedMesh;
   private readonly boxes: Box3[] = [];
   private readonly wet: boolean[] = [];
+  private heights: Float32Array | null = null;
+  /** Where the middle of the mesh is in the world (x, z). */
+  public readonly uMiddle = uniform(new Vector2());
   private readonly frustum = new Frustum();
   private readonly toClip = new Matrix4();
 
-  constructor(material: Material) {
+  constructor() {
     const n = CELLS / STRETCH;
     for (let k = 0; k < n * n; k++) {
       const [x, z] = [(k % n) * STRETCH, Math.floor(k / n) * STRETCH];
@@ -74,13 +80,25 @@ export class SeaMesh {
       this.wet.push(true);
     }
     const list = { count: 0, first: new Uint32Array(n * n), size: new Uint32Array(n * n), base: new Uint32Array(n * n) };
-    this.mesh = Object.assign(new Mesh(seaGeometry(), material), { pieces: list });
+    this.mesh = Object.assign(new Mesh<BufferGeometry, Material>(seaGeometry()), { pieces: list });
     this.mesh.frustumCulled = false;
     this.mesh.onBeforeRender = (_renderer, _scene, camera) => this.gather(camera);
   }
 
+  /** Goes where the camera is. */
+  public follow({ x, z }: Vector3): void {
+    const middle = this.uMiddle.value;
+    const [mx, mz] = [Math.round(x / STEP) * STEP, Math.round(z / STEP) * STEP];
+    if (mx === middle.x && mz === middle.y) return;
+    const by = new Vector3(mx - middle.x, 0, mz - middle.y);
+    for (const box of this.boxes) box.translate(by);
+    middle.set(mx, mz);
+    this.setGround(this.heights);
+  }
+
   /** Heights of the ground under the sea (`TERRAIN_GRID` on each side), or null if nobody knows them. */
   public setGround(heights: Float32Array | null): void {
+    this.heights = heights;
     const step = TERRAIN_WORLD_SIZE / (TERRAIN_GRID - 1);
     const cell = (v: number): number => Math.min(TERRAIN_GRID - 1, Math.max(0, (v + TERRAIN_HALF_WORLD) / step));
     this.boxes.forEach(({ min, max }, k) => {

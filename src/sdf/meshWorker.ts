@@ -6,6 +6,7 @@ import type { KarstSDFParams } from './karstTypes.js';
 import { landOf, type RealMap } from './realMap.js';
 import { lightened, lightening, lighterLists } from './lighten.js';
 import { buildRingTile } from './ringTile.js';
+import { AROUND_FROM, AROUND_N, aroundAt } from './shallows.js';
 import { buildSurfaceNetsChunk, type ChunkGeoLOD } from './SurfaceNetsMesher.js';
 
 export interface MeshJob {
@@ -23,9 +24,18 @@ export interface TileJob {
   id: number;
   tile: number;
   params: KarstSDFParams;
+  fine: boolean;
 }
 
-export type MeshRequest = { map: RealMap | null } | { patch: WorldPatch } | { job: MeshJob } | { around: TileJob };
+/** Some rows of the ground around the square as the sea has to know it: see `aroundSea.ts`. */
+export interface ShallowsJob {
+  id: number;
+  row: number;
+  rows: number;
+  notchDepth: number;
+}
+
+export type MeshRequest = { map: RealMap | null } | { patch: WorldPatch } | { job: MeshJob } | { around: TileJob } | { shallows: ShallowsJob };
 
 export interface PackedMesh {
   attributes: { name: string; array: Float32Array | Uint8Array; itemSize: number; normalized: boolean }[];
@@ -42,6 +52,7 @@ export interface MeshReply {
   /** Null when no surface crosses the chunk. */
   mesh?: PackedMesh | null;
   tile?: { whole: PackedMesh; rocky: boolean; near: { name: string; mesh: PackedMesh }[] } | null;
+  heights?: Float32Array;
 }
 
 const world = new KarstSDFWorld(true);
@@ -64,10 +75,16 @@ function answer(data: MeshRequest): void {
     world.applyPatch(data.patch);
     return;
   }
+  if ('shallows' in data) {
+    const { id, row, rows, notchDepth } = data.shallows;
+    const heights = shallows(row, rows, notchDepth);
+    scope.postMessage({ id, heights }, [heights.buffer as ArrayBuffer]);
+    return;
+  }
   const { id, params } = 'job' in data ? data.job : data.around;
   try {
     if ('around' in data) {
-      const tile = map && buildRingTile(world, map, data.around.tile, params);
+      const tile = map && buildRingTile(world, map, data.around.tile, params, data.around.fine);
       const out = tile && { whole: pack(tile.whole), rocky: tile.rocky, near: tile.near.map(({ name, geometry }) => ({ name, mesh: pack(geometry) })) };
       scope.postMessage({ id, tile: out }, out ? [out.whole, ...out.near.map((n) => n.mesh)].flatMap(buffers) : []);
       return;
@@ -82,6 +99,15 @@ function answer(data: MeshRequest): void {
   } catch (err) {
     scope.postMessage({ id, error: err instanceof Error ? err.message : String(err) }, []);
   }
+}
+
+function shallows(row: number, rows: number, notchDepth: number): Float32Array {
+  const out = new Float32Array(rows * AROUND_N);
+  for (let k = 0; k < out.length; k++) {
+    const [x, z] = [aroundAt(k % AROUND_N), aroundAt(row + Math.floor(k / AROUND_N))];
+    if (Math.max(Math.abs(x), Math.abs(z)) >= AROUND_FROM) out[k] = world.evalSmoothWaterlineHeight(x, z, notchDepth);
+  }
+  return out;
 }
 
 function pack(g: BufferGeometry): PackedMesh {

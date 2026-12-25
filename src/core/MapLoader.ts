@@ -1,11 +1,13 @@
 import type { BeachStones } from '../rocks/BeachStones.js';
 import type { CliffRocksGPU } from '../rocks/CliffRocksGPU.js';
+import type { HorizonWater } from '../scene/HorizonWater.js';
 import type { SurroundingTerrain } from '../scene/SurroundingTerrain.js';
 import type { KarstSDFParams, KarstSDFWorld } from '../sdf/KarstSDF.js';
 import type { KarstTerrainMesh } from '../sdf/KarstTerrainMesh.js';
 import { landOf, loadRealMap, type RealMap, realMapHeights } from '../sdf/realMap.js';
 import type { ProceduralGrass } from '../vegetation/ProceduralGrass.js';
 import { lerp, ramp, wobble } from '../sculpt/geology.js';
+import { tendSprings } from '../sculpt/springs.js';
 import { dressMap } from '../sdf/dressMap.js';
 import { SDF_HALF_XZ, SDF_HMAP_RES, SDF_WORLD_XZ } from '../sdf/karstTypes.js';
 import { hasLand, type MapId } from './maps.js';
@@ -25,6 +27,7 @@ interface MapSystems {
   world: KarstSDFWorld;
   terrain: KarstTerrainMesh;
   surroundings: SurroundingTerrain;
+  sea: HorizonWater;
   plants: ProceduralGrass;
   rocks: CliffRocksGPU;
   stones: BeachStones;
@@ -40,13 +43,16 @@ const silent: Progress = async () => {};
 function lay(world: KarstSDFWorld, map: RealMap): void {
   world.initRealMap(realMapHeights(map));
   dressMap(world, map.extras);
+  tendSprings(world, null);
 }
 
 /** The ground of a map, and nothing of what it takes to draw it. See `MapLoader.open`. */
 export async function prepareGround(world: KarstSDFWorld, id: MapId, fillHeights?: () => void): Promise<RealMap | null> {
   const map = hasLand(id) ? await loadRealMap(id) : null;
-  if (fillHeights) fillHeights();
-  else if (map) lay(world, map);
+  if (fillHeights) {
+    fillHeights();
+    tendSprings(world, map && realMapHeights(map));
+  } else if (map) lay(world, map);
   else world.initCalaKarstPreset();
   world.mapId = id;
   world.land = map && landOf(map);
@@ -65,7 +71,7 @@ export class MapLoader {
    * scene. `prepared`: from `prepareGround`, if that has been done. The caller rebuilds the square's meshes.
    */
   async open(id: MapId, onProgress = silent, fillHeights?: () => void, prepared?: Promise<RealMap | null>): Promise<RealMap | null> {
-    const { world, terrain, surroundings, plants, rocks, stones, getParams, onRock } = this.sys;
+    const { world, terrain, surroundings, sea, plants, rocks, stones, getParams, onRock } = this.sys;
     const map = await (prepared ?? prepareGround(world, id, fillHeights));
     terrain.setMap(map);
     if (map) await terrain.loadTurf();
@@ -74,8 +80,12 @@ export class MapLoader {
     stones.setWorld(map && world);
     onRock();
     // After the heights: its cliffs overlap the edge of the square.
-    if (map) await surroundings.show(map, terrain.getLayeredMaterials(), terrain.canopy(), (t) => terrain.tileAround(world, map, t, getParams()), onProgress);
+    if (map) await surroundings.show(map, terrain.getLayeredMaterials(), terrain.canopy(), (t) => terrain.tileAround(world, map, t, getParams()), (t) => terrain.tileInDetail(world, t, getParams()), onProgress);
     else surroundings.hide();
+    // Reefs and beaches of the land around: the sea has to know them too.
+    const { land } = world;
+    sea.setAround(null);
+    if (map) void terrain.shallowsAround(world, getParams()).then((heights) => land === world.land && sea.setAround(heights));
     if (map) await plants.loadScrub();
     plants.setRealGround(world.land, surroundings.plantable);
     return map;

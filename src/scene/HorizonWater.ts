@@ -4,6 +4,7 @@ import {
   cameraFar,
   cameraNear,
   cameraPosition,
+  cameraProjectionMatrix,
   cameraViewMatrix,
   clamp,
   cos,
@@ -19,6 +20,7 @@ import {
   length,
   lights,
   linearDepth,
+  log2,
   max,
   min,
   mix,
@@ -33,6 +35,7 @@ import {
   smoothstep,
   sqrt,
   texture,
+  textureSize,
   transformNormalToView,
   uniform,
   varying,
@@ -42,14 +45,16 @@ import {
   viewportSharedTexture,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
-import { MeshStandardNodeMaterial, type WebGPURenderer } from 'three/webgpu';
+import { MeshStandardNodeMaterial, type TextureNode, type WebGPURenderer } from 'three/webgpu';
 import { depthSoFar } from '../core/depthSoFar.js';
 import type { AtmosphereUniforms } from '../atmosphere/atmosphereParams.js';
 import { rainRings, rainSplashes, uRain } from '../atmosphere/storm.js';
 import type { SkyShaderNodes } from '../atmosphere/skyShader.js';
 import type { WaterSettingsState } from '../core/state.js';
 import { hash21, valueNoise2D } from '../terrain/cliffGeology.js';
+import { AROUND_HALF } from '../sdf/shallows.js';
 import { TERRAIN_HALF_WORLD, type TerrainGPU } from '../terrain/TerrainGPU.js';
+import { groundAround, setAround, uAround } from './aroundSea.js';
 import { breakerNoise, CoastalWaves, coastalClock, coastalWaveFoam, coastalWaveSurface, sampleCoastalField } from './CoastalWaves.js';
 import { createCellularFoamTexture } from './foamTexture.js';
 import { FFT_CASCADE_LENGTHS, SpectralOceanFFT } from './SpectralOceanFFT.js';
@@ -57,6 +62,12 @@ import { FFT_CASCADE_LENGTHS, SpectralOceanFFT } from './SpectralOceanFFT.js';
 import { SeaMesh } from './seaMesh.js';
 import { seaSkyVisibilityAt, seaSunVisibilityAt } from '../lighting/skyVisibility.js';
 import { picture, pictureWhere } from '../render/finer.js';
+import { glintsLikeWater } from '../render/waterGlint.js';
+
+/** What the types of three.js do not know about a matrix. */
+interface Rows {
+  element(column: number): { element(row: number): Node<'float'> };
+}
 
 /** Size of the mirrored picture beside the one on screen. */
 const MIRROR = 0.35;
@@ -94,7 +105,7 @@ export class HorizonWater {
 
   public readonly foamTex;
   private readonly planarReflection: ReturnType<typeof reflector>;
-  private readonly sea: SeaMesh;
+  private readonly sea = new SeaMesh();
   /** See `SkyEnvironmentIBL.skyLight`. To be set before the first picture. */
   public skyLight: (() => Node<'vec3'>) | null = null;
 
@@ -120,26 +131,47 @@ export class HorizonWater {
       depthWrite: false,
     });
     material.metalnessNode = float(0.0);
+    glintsLikeWater(material);
 
     const waveTime = uniforms.uTime.mul(float(0.62).add(uniforms.uWindSpeed.mul(0.58)));
     const invL0 = 1.0 / FFT_CASCADE_LENGTHS[0];
     const invL1 = 1.0 / FFT_CASCADE_LENGTHS[1];
     const invL2 = 1.0 / FFT_CASCADE_LENGTHS[2];
 
+    // How far the ground under the sea is known: finely in the square and close to it, and up to a kilometre around it.
+    const shareOf = (edge: Node<'float'>, from: number, to: number): Node<'float'> => smoothstep(from, to, edge);
+    const aroundShare = (edge: Node<'float'>): Node<'float'> => shareOf(edge, AROUND_HALF - 20.0, AROUND_HALF - 90.0).mul(uAround);
+
     // --- 1. VERTEX STAGE: Switchable Paso 2 (128x128 3-Cascade JONSWAP FFT) vs Paso 1 (4-Wave Gerstner) ---
-    const evaluateVertexWaves = Fn(([basePos]: [Node<'vec3'>]) => {
-      const xz = basePos.xz;
-      const edgeDist = max(abs(xz.x), abs(xz.y));
-      const insideDomain = smoothstep(TERRAIN_HALF_WORLD - 4.0, TERRAIN_HALF_WORLD - 42.0, edgeDist);
-      const depthV = float(22.0).toVar();
-      If(insideDomain.greaterThan(0.001), () => {
-        const hV = terrainGPU.sampleHeightAtWorldXZ(xz);
-        depthV.assign(mix(float(22.0), max(0.0, hV.negate()), insideDomain));
+    /** x = height of the ground (-22 where nobody knows it), y = 0-1: known. */
+    const groundV = Fn(([xz]: [Node<'vec2'>]) => {
+      const edge = max(abs(xz.x), abs(xz.y));
+      const near = shareOf(edge, TERRAIN_HALF_WORLD - 4.0, TERRAIN_HALF_WORLD - 42.0);
+      const wide = aroundShare(edge);
+      const h = float(-22.0).toVar();
+      If(near.lessThan(0.999).and(wide.greaterThan(0.001)), () => {
+        h.assign(mix(float(-22.0), groundAround(xz).x, wide));
       });
+      If(near.greaterThan(0.001), () => {
+        h.assign(mix(h, terrainGPU.sampleHeightAtWorldXZ(xz), near));
+      });
+      return vec2(h, max(near, wide));
+    });
+    const worldXZ = positionLocal.xz.add(this.sea.uMiddle);
+    /** 1 close to the camera, 0 where the mesh is too coarse for a wave. */
+    const denseMesh = (xz: Node<'vec2'>): Node<'float'> => {
+      const away = xz.sub(cameraPosition.xz).abs();
+      return smoothstep(420.0, 240.0, max(away.x, away.y));
+    };
+
+    const evaluateVertexWaves = Fn(([xz]: [Node<'vec2'>]) => {
+      const ground = groundV(xz).toVar();
+      const insideDomain = ground.y;
+      const depthV = max(0.0, ground.x.negate()).toVar();
 
       const coast = sampleCoastalField(xz);
       const shallowDamp = smoothstep(0.18, 1.9, depthV);
-      const horizonDamp = smoothstep(440.0, 250.0, edgeDist);
+      const horizonDamp = denseMesh(xz);
       // Long waves don't reach the water behind a headland; short local chop mostly does.
       const shelterV = mix(float(1.0), coast.y, insideDomain);
       const ampScale = shallowDamp.mul(horizonDamp).mul(mix(float(0.42), float(1.0), shelterV));
@@ -198,24 +230,15 @@ export class HorizonWater {
         .mul(0.6)
         .add(valueNoise2D(xz.mul(0.27)).mul(0.4));
       const heap = swell.w.mul(lumps).mul(0.45).mul(smoothstep(0.3, 1.2, depthV));
-      const swellY = swell.x.add(heap).mul(insideDomain);
+      const swellY = swell.x.add(heap).mul(insideDomain).mul(smoothstep(0.0, 0.25, horizonDamp));
 
       const safeY = clamp(finalDisp.y, -0.8, 0.9).add(swellY);
-      return vec4(basePos.x.add(finalDisp.x), basePos.y.add(safeY), basePos.z.add(finalDisp.z), safeY);
+      return vec4(xz.x.add(finalDisp.x), safeY, xz.y.add(finalDisp.z), safeY);
     });
 
-    const evaluateGerstnerNormal = Fn(([basePos]: [Node<'vec3'>]) => {
-      const xz = basePos.xz;
-      const edgeDist = max(abs(xz.x), abs(xz.y));
-      const insideDomain = smoothstep(TERRAIN_HALF_WORLD - 4.0, TERRAIN_HALF_WORLD - 42.0, edgeDist);
-      const depthV = float(22.0).toVar();
-      If(insideDomain.greaterThan(0.001), () => {
-        const hV = terrainGPU.sampleHeightAtWorldXZ(xz);
-        depthV.assign(mix(float(22.0), max(0.0, hV.negate()), insideDomain));
-      });
-      const ampScale = smoothstep(0.18, 1.9, depthV)
-        .mul(smoothstep(440.0, 250.0, edgeDist))
-        .mul(this.uWaveHeight);
+    const evaluateGerstnerNormal = Fn(([xz]: [Node<'vec2'>]) => {
+      const depthV = max(0.0, groundV(xz).x.negate());
+      const ampScale = smoothstep(0.18, 1.9, depthV).mul(denseMesh(xz)).mul(this.uWaveHeight);
 
       const slopeX = float(0.0).toVar();
       const slopeZ = float(0.0).toVar();
@@ -249,8 +272,7 @@ export class HorizonWater {
 
     // Compute outward shore normal + shoreline steepness ONCE in vertex shader (~32k verts -> 60x faster!)
     // Returns vec4(shoreOutX, shoreOutZ, steepRockShore01, how close rock above water is 0-1)
-    const evaluateVertexShoreField = Fn(([basePos]: [Node<'vec3'>]) => {
-      const xz = basePos.xz;
+    const evaluateVertexShoreField = Fn(([xz]: [Node<'vec2'>]) => {
       const edgeDist = max(abs(xz.x), abs(xz.y));
       const insideDomain = smoothstep(TERRAIN_HALF_WORLD - 4.0, TERRAIN_HALF_WORLD - 42.0, edgeDist);
       const outVal = vec4(0.0, 1.0, 0.0, 0.0).toVar();
@@ -278,36 +300,44 @@ export class HorizonWater {
       return outVal;
     });
 
-    const wavePos4 = evaluateVertexWaves(positionLocal);
+    const wavePos4 = evaluateVertexWaves(worldXZ);
     material.positionNode = wavePos4.xyz;
     const vWaveCrest = varying(wavePos4.w, 'vWaterCrest');
-    const vGerstnerNormal = varying(evaluateGerstnerNormal(positionLocal), 'vWaterGerstnerN');
-    const vShoreField = varying(evaluateVertexShoreField(positionLocal), 'vWaterShoreField');
+    const vGerstnerNormal = varying(evaluateGerstnerNormal(worldXZ), 'vWaterGerstnerN');
+    const vShoreField = varying(evaluateVertexShoreField(worldXZ), 'vWaterShoreField');
 
     // --- 2. FRAGMENT STAGE: Single Depth Lookup (ZERO extra gradient StorageBuffer reads per pixel!) ---
-    const computeDepthAndDomain = Fn(([wPos]: [Node<'vec3'>]) => {
-      const edgeDist = max(abs(wPos.x), abs(wPos.z));
-      const insideDomain = smoothstep(TERRAIN_HALF_WORLD - 12.0, TERRAIN_HALF_WORLD - 120.0, edgeDist);
-      const depthVal = float(22.0).toVar();
-      const terrainHVal = float(-22.0).toVar();
-
-      If(insideDomain.greaterThan(0.001), () => {
-        const terrainH = terrainGPU.sampleHeightAtWorldXZ(wPos.xz);
-        terrainHVal.assign(mix(float(-22.0), terrainH, insideDomain));
-        const rawDepth = max(0.0, terrainH.negate());
-        depthVal.assign(mix(float(22.0), rawDepth, insideDomain));
+    const edge = max(abs(positionWorld.x), abs(positionWorld.z));
+    const nearShare = shareOf(edge, TERRAIN_HALF_WORLD - 12.0, TERRAIN_HALF_WORLD - 120.0).toVar();
+    const wideShare = aroundShare(edge).toVar();
+    const wideGround = Fn(() => {
+      const g = vec4(-22.0, 0.0, 0.0, -22.0).toVar();
+      If(nearShare.lessThan(0.999).and(wideShare.greaterThan(0.001)), () => {
+        g.assign(groundAround(positionWorld.xz));
       });
-
-      return vec3(depthVal, insideDomain, terrainHVal);
-    });
-
-    const coastalField = computeDepthAndDomain(positionWorld);
-    const terrainDepthApprox = coastalField.x;
-    const insideDomainMask = coastalField.y;
-    const terrainHApprox = coastalField.z;
+      return g;
+    })().toVar() as unknown as Node<'vec4'>;
+    const nearGround = Fn(() => {
+      const h = float(-22.0).toVar();
+      If(nearShare.greaterThan(0.001), () => {
+        h.assign(terrainGPU.sampleHeightAtWorldXZ(positionWorld.xz));
+      });
+      return h;
+    })();
+    const terrainHApprox = mix(mix(float(-22.0), wideGround.x, wideShare), nearGround, nearShare).toVar();
+    const terrainDepthApprox = max(0.0, terrainHApprox.negate());
+    const insideDomainMask = max(nearShare, wideShare);
+    // Out there the points of the mesh are too far apart to look for walls: each pixel sees to it (see `evaluateVertexShoreField`).
+    const wideWall = smoothstep(0.42, 0.95, wideGround.w.sub(wideGround.x).div(2.6));
+    const wideShore = vec4(
+      wideGround.yz.negate(),
+      max(smoothstep(0.42, 0.95, length(wideGround.yz)), wideWall),
+      wideWall.mul(smoothstep(-0.8, 0.8, wideGround.w)),
+    ).mul(wideShare);
+    const shoreField = mix(wideShore, vShoreField, nearShare).toVar() as unknown as Node<'vec4'>;
     // Safe normalize: on perfectly flat seabed the gradient is (0,0) and normalize() would return NaN (black water).
-    const shoreOutDir = vShoreField.xy.div(max(length(vShoreField.xy), 1e-4));
-    const steepShoreRock = clamp(vShoreField.z, 0.0, 1.0);
+    const shoreOutDir = shoreField.xy.div(max(length(shoreField.xy), 1e-4));
+    const steepShoreRock = clamp(shoreField.z, 0.0, 1.0);
 
     // The same swell the vertices ride, per pixel: slope for the normal, breaking for the foam.
     const shoreTime = uniforms.uTime.mul(float(0.52).add(uniforms.uWindSpeed.mul(0.42)));
@@ -506,7 +536,7 @@ export class HorizonWater {
         const reach = mix(float(0.5), float(2.6), surge.mul(exposure)).mul(mix(float(0.6), float(1.25), patchy));
         const wall = max(
           smoothstep(reach, reach.mul(0.15), optDepth).mul(steepShoreRock),
-          smoothstep(mix(float(0.95), float(0.25), surge.mul(exposure).mul(patchy.add(0.4))), 1.0, vShoreField.w).mul(0.85),
+          smoothstep(mix(float(0.95), float(0.25), surge.mul(exposure).mul(patchy.add(0.4))), 1.0, shoreField.w).mul(0.85),
         )
           .mul(mix(float(0.2), float(0.95), surge))
           .mul(mix(float(0.25), float(1.0), exposure))
@@ -629,7 +659,16 @@ export class HorizonWater {
     const foldUV = (uv: Node<'vec2'>): Node<'vec2'> => vec2(1.0, 1.0).sub(vec2(1.0, 1.0).sub(uv.abs()).abs());
     const perturbedReflUV = foldUV(tiltedReflUV);
     planarReflection.uvNode = perturbedReflUV;
-    planarReflection.levelNode = clamp(sqrt(slopeVariance.add(0.002)).mul(9.0), 0.5, 2.2);
+    // Seen from above, each ripple sends the eye to another piece of sky: a cloud becomes a pale stretch of sea, not a
+    // picture of itself. Even a dead calm is that rippled. At low angles all of that spread goes up and down (`smear`).
+    const facingWater = clamp(viewDirW.y.negate(), 0.0, 1.0);
+    /** As a share of the height of the mirrored picture. */
+    const scatter = sqrt(slopeVariance.add(0.0045)).mul(facingWater).mul((cameraProjectionMatrix as unknown as Rows).element(1).element(1));
+    const scatterPx = scatter.mul(float((textureSize(planarReflection as unknown as TextureNode) as unknown as Node<'uvec2'>).y));
+    planarReflection.levelNode = max(
+      clamp(sqrt(slopeVariance.add(0.002)).mul(9.0), 0.5, 2.2),
+      log2(max(scatterPx, 1.0)).mul(smoothstep(0.05, 0.22, facingWater)),
+    );
 
     // --- 7. WATER BODY. What isn't reflected enters the water: some is absorbed (red first), some scattered back
     // green-blue, and in the shallows some returns from the seabed.
@@ -703,7 +742,7 @@ export class HorizonWater {
         const planarValid = smoothstep(2600.0, 700.0, camDistFrag).mul(this.uPlanarReflEnabled);
         // Cap the reflected sun disc: the lit specular already draws the glitter, and it knows about shadows.
         // Waves too small to see smear the image, mostly up and down: three taps along that smear.
-        const smear = vec2(0.0, clamp(sigma.mul(0.42), 0.015, 0.11));
+        const smear = vec2(0.0, max(clamp(sigma.mul(0.42), 0.015, 0.11), min(scatter.mul(1.5), 0.2)));
         const tap = (uv: Node<'vec2'>) =>
           min((planarReflection.sample(foldUV(uv)) as unknown as Node<'vec4'>).xyz, vec3(3.5));
         const planarCapped = min(planarReflection.xyz, vec3(3.5))
@@ -761,8 +800,8 @@ export class HorizonWater {
     const waterCloudShadowFn = Fn(([shadow]: [Node<'vec3'>]) => shadow.mul(cloudShadowWater));
     material.receivedShadowNode = waterCloudShadowFn as unknown as typeof material.receivedShadowNode;
 
-    this.sea = new SeaMesh(material);
     this.mesh = this.sea.mesh;
+    this.mesh.material = material;
     this.mesh.name = 'HorizonWater';
     this.mesh.position.y = 0;
     this.mesh.add(planarReflection.target);
@@ -775,6 +814,12 @@ export class HorizonWater {
   public setGround(heights: Float32Array | null): void {
     this.sea.setGround(heights);
     if (heights) this.coastalWaves.setHeights(heights);
+  }
+
+  /** The ground around the square (see `shallows.ts`), or null where there is none. */
+  public setAround(heights: Float32Array | null): void {
+    setAround(heights);
+    this.coastalWaves.setAround(heights);
   }
 
   /** Pixels the scene is drawn with for each one on screen, side by side. */
@@ -801,7 +846,9 @@ export class HorizonWater {
     windSpeedNorm: number,
     waterSettings: WaterSettingsState,
     sun: DirectionalLight,
+    camera: Camera,
   ): void {
+    this.sea.follow(camera.position);
     this.uSunIrradiance.value.copy(sun.color).multiplyScalar(sun.intensity);
     this.coastalWaves.update(waterSettings.windAngleDeg, performance.now());
     this.uUseFFT.value = waterSettings.fftEnabled ? 1.0 : 0.0;

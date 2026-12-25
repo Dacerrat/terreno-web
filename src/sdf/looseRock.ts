@@ -91,13 +91,13 @@ export class SolidPieces {
   }
 }
 
-/** Cells of 1.5 m to look beyond the chunk, and the widest crumb. Any chunk that owns a bit of one sees it whole. */
-const AROUND = 8;
-const WIDEST = 7;
+/** Widest crumb, metres, and how far over and under it is looked for what holds it. */
+const WIDEST = 10.5;
+const OVER = 18;
 
 /**
- * Takes the crumbs out of a chunk's grid. What reaches its sides may be held further on: neighbours have to agree on
- * it, so that is settled on a wider grid of 1.5 m that all of them share. `quick` leaves those in.
+ * Takes the crumbs out of a chunk's grid. What reaches its sides may be held further on, and the neighbours have to agree
+ * on it: there the same field is looked at all around the piece. `quick` leaves those in.
  */
 export function dropCrumbs(
   world: KarstSDFWorld,
@@ -109,36 +109,40 @@ export function dropCrumbs(
   quick: boolean,
 ): void {
   const own = new SolidPieces(grid, size.x, size.y, size.z);
-  const grounded = new Set<number>();
-  const hanging = new Set<number>();
-  own.each((_x, _z, run, piece) => (own.lo[run] === 0 ? grounded : hanging).add(piece));
-  for (const piece of grounded) hanging.delete(piece);
-  if (hanging.size === 0) return;
-
-  const fine = voxelSize < 1.0;
-  const k = fine ? 2 : 1;
-  let gone = own.loose(WIDEST * k);
-  if (!quick) {
-    const x0 = Math.floor(start.x / k) - AROUND;
-    const z0 = Math.floor(start.z / k) - AROUND;
-    const y0 = start.y / k;
-    const nx = Math.floor((start.x + size.x - 1) / k) + AROUND - x0 + 1;
-    const nz = Math.floor((start.z + size.z - 1) / k) + AROUND - z0 + 1;
-    const ny = Math.floor((size.y - 1) / k) + 1;
-    const wide = new Float32Array(nx * ny * nz);
-    world.fillLattice(wide, x0, z0, nx, ny, nz, params, y0);
-    const around = new SolidPieces(wide, nx, ny, nz);
-    const loose = around.loose(WIDEST);
-    const held = new Set<number>();
-    own.each((x, z, run, piece) => {
-      if (!hanging.has(piece) || held.has(piece) || (start.x + x) % k !== 0 || (start.z + z) % k !== 0) return;
-      for (let y = own.lo[run] + (own.lo[run] % k); y <= own.hi[run]; y += k) {
-        const there = around.at((start.x + x) / k - x0, y / k, (start.z + z) / k - z0);
-        if (there >= 0 && !loose.has(there)) held.add(piece);
-      }
-    });
-    gone = new Set([...hanging].filter((piece) => !held.has(piece)));
+  interface Hanging {
+    /** Where it is, both ends included, and one of its samples. */
+    box: [x0: number, x1: number, y0: number, y1: number, z0: number, z1: number];
+    at: [x: number, y: number, z: number];
   }
+  const grounded = new Set<number>();
+  const hanging = new Map<number, Hanging>();
+  own.each((x, z, run, piece) => {
+    const [lo, hi] = [own.lo[run], own.hi[run]];
+    if (lo === 0) grounded.add(piece);
+    const h = hanging.get(piece);
+    if (!h) hanging.set(piece, { box: [x, x, lo, hi, z, z], at: [x, lo, z] });
+    else h.box = [Math.min(h.box[0], x), Math.max(h.box[1], x), Math.min(h.box[2], lo), Math.max(h.box[3], hi), Math.min(h.box[4], z), Math.max(h.box[5], z)];
+  });
+  const widest = Math.round(WIDEST / voxelSize);
+  const over = Math.round(OVER / voxelSize);
+  const gone = new Set<number>();
+  for (const [piece, { box, at }] of hanging) {
+    const [x0, x1, y0, y1, z0, z1] = box;
+    if (grounded.has(piece) || x1 - x0 > widest || z1 - z0 > widest) continue;
+    if (x0 > 0 && z0 > 0 && x1 < size.x - 1 && z1 < size.z - 1) {
+      gone.add(piece);
+      continue;
+    }
+    if (quick) continue;
+    const [ax, az] = [start.x + x1 - widest - 1, start.z + z1 - widest - 1];
+    const ay = Math.max(0, start.y + y0 - over) & ~1;
+    const n = { x: start.x + x0 + widest + 2 - ax, y: start.y + y1 + over - ay, z: start.z + z0 + widest + 2 - az };
+    const block = new Float32Array(n.x * n.y * n.z);
+    world.fillLattice(block, ax, az, n.x, n.y, n.z, params, ay, voxelSize);
+    const around = new SolidPieces(block, n.x, n.y, n.z);
+    if (around.loose(widest).has(around.at(start.x + at[0] - ax, start.y + at[1] - ay, start.z + at[2] - az))) gone.add(piece);
+  }
+  if (gone.size === 0) return;
   own.each((x, z, run, piece) => {
     if (!gone.has(piece)) return;
     const o = (z * size.x + x) * size.y;

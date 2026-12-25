@@ -1,6 +1,7 @@
 import { BufferAttribute, BufferGeometry, DoubleSide, DynamicDrawUsage, Mesh } from 'three';
 import { mrt, vec4 } from 'three/tsl';
 import { MeshBasicNodeMaterial } from 'three/webgpu';
+import { ROCK_DETAIL_LAYER } from '../rocks/CliffRocksGPU.js';
 
 const MOST = 400;
 
@@ -29,6 +30,8 @@ export class PathGhost {
     this.mesh.renderOrder = 30;
     this.mesh.frustumCulled = false;
     this.mesh.visible = false;
+    // The sea does not mirror it: that picture has no normals to leave as they are, and would be spoilt.
+    this.mesh.layers.set(ROCK_DETAIL_LAYER);
   }
 
   public hide(): void {

@@ -2,6 +2,7 @@ import { Euler, MOUSE, PerspectiveCamera, TOUCH, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { AtmosphereState, BrushTool,} from './state.js';
 import { getQuality, isHandheld, type Quality, setQuality } from './device.js';
+import { RIVERS } from './features.js';
 import { getControlsHint, getLang, getTouchHint, L, onLangChange, setLang, type Lang } from './i18n.js';
 import { type CameraView, type LandId, LANDS, type MapId, nameOf, placesOf } from './maps.js';
 import { type Brush, TouchControls } from './touchControls.js';
@@ -116,7 +117,10 @@ type MenuItem =
       run: () => void;
     };
 
-const TOOL_ORDER: BrushTool[] = ['strata', 'carve', 'smooth', 'flatten', 'overhang', 'formation', 'shape', 'landform', 'water', 'plants'];
+const TOOLS: BrushTool[] = ['strata', 'carve', 'smooth', 'flatten', 'overhang', 'formation', 'shape', 'landform', 'water', 'plants'];
+/** In the order of the keys that pick them: 1 to 9, and 0 for the tenth. */
+const TOOL_ORDER = TOOLS.filter((tool) => RIVERS || tool !== 'water');
+const keyOf = (tool: BrushTool): number => (TOOL_ORDER.indexOf(tool) + 1) % 10;
 
 const TAB_ORDER: TabId[] = ['terrain', 'map', 'atmo', 'water', 'sound', 'optics', 'system'];
 
@@ -379,6 +383,7 @@ export function createSceneControls(
   syncFromCamera();
 
   // ---- DOM Elements ----
+  if (!RIVERS) document.querySelector('#tool-hotbar [data-tool="water"]')?.remove();
   const toolButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>('#tool-hotbar .tool-btn'),
   );
@@ -458,8 +463,8 @@ export function createSceneControls(
       formation: [L('Rocks ▸', 'Rocas ▸'), L('Arches, stacks, sea caves… (6)', 'Arcos, farallones, grutas… (6)')],
       shape: [L('Shape ▸', 'Modelar ▸'), L('Erosion, terraces, crags and drag (7)', 'Erosión, bancales, riscos y arrastrar (7)')],
       landform: [L('Landforms ▸', 'Relieves ▸'), L('Draw ranges, headlands, coves, islands and valleys (8)', 'Dibuja cordilleras, cabos, calas, islas y valles (8)')],
-      water: [L('Stream', 'Arroyo'), L('A spring whose water finds its way to the sea (9)', 'Un manantial cuya agua busca su camino al mar (9)')],
-      plants: [L('Plants ▸', 'Plantas ▸'), L('Paint flowers, meadows, heather and ferns (0)', 'Pinta flores, prados, brezo y helechos (0)')],
+      water: [L('Stream', 'Arroyo'), L(`A spring whose water finds its way to the sea (${keyOf('water')})`, `Un manantial cuya agua busca su camino al mar (${keyOf('water')})`)],
+      plants: [L('Plants ▸', 'Plantas ▸'), L(`Paint flowers, meadows, heather and ferns (${keyOf('plants')})`, `Pinta flores, prados, brezo y helechos (${keyOf('plants')})`)],
     };
     for (const btn of toolButtons) {
       const tool = btn.dataset.tool as BrushTool | undefined;
@@ -1704,7 +1709,7 @@ export function createSceneControls(
       toolIdx = (Number(e.key) + 9) % 10;
     }
 
-    if (toolIdx >= 0) {
+    if (toolIdx >= 0 && toolIdx < TOOL_ORDER.length) {
       e.preventDefault();
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();

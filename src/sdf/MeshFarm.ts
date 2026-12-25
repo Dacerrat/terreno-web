@@ -5,6 +5,7 @@ import type { KarstSDFParams } from './karstTypes.js';
 import type { MeshReply, MeshRequest, PackedMesh } from './meshWorker.js';
 import type { RealMap } from './realMap.js';
 import type { RingTile } from './ringTile.js';
+import { AROUND_N } from './shallows.js';
 import type { ChunkGeoLOD } from './SurfaceNetsMesher.js';
 
 interface Waiting {
@@ -67,9 +68,25 @@ export class MeshFarm {
   }
 
   /** The same for `buildRingTile`. */
-  public async buildTile(world: KarstSDFWorld, tile: number, params: KarstSDFParams): Promise<RingTile | null> {
-    const { tile: t } = await this.ask(world, (id) => ({ around: { id, tile, params } }));
+  public async buildTile(world: KarstSDFWorld, tile: number, params: KarstSDFParams, fine = false): Promise<RingTile | null> {
+    const { tile: t } = await this.ask(world, (id) => ({ around: { id, tile, params, fine } }));
     return t ? { whole: toGeometry(t.whole), rocky: t.rocky, near: t.near.map(({ name, mesh }) => ({ name, geometry: toGeometry(mesh) })) } : null;
+  }
+
+  /** Heights of the ground around the square, for the sea. */
+  public async shallows(world: KarstSDFWorld, notchDepth: number): Promise<Float32Array> {
+    const out = new Float32Array(AROUND_N * AROUND_N);
+    const rows = Math.ceil(AROUND_N / (this.threads * 4));
+    const parts: Promise<void>[] = [];
+    for (let row = 0; row < AROUND_N; row += rows) {
+      parts.push(
+        this.ask(world, (id) => ({ shallows: { id, row, rows: Math.min(rows, AROUND_N - row), notchDepth } })).then(({ heights }) => {
+          if (heights) out.set(heights, row * AROUND_N);
+        }),
+      );
+    }
+    await Promise.all(parts);
+    return out;
   }
 
   private ask(world: KarstSDFWorld, request: (id: number) => MeshRequest): Promise<MeshReply> {

@@ -1,4 +1,3 @@
-import { carve, newStream } from '../sculpt/streams.js';
 import type { PlantKind } from '../core/state.js';
 import { createArchModifierFromEndpoints, createSpireModifier } from './karstModifiers.js';
 import type { KarstSDFWorld } from './KarstSDF.js';
@@ -27,11 +26,6 @@ export function dressMap(world: KarstSDFWorld, extras: MapExtras): void {
   for (const p of extras.pillars ?? []) world.modifiers.push(createSpireModifier(...p));
   for (const c of extras.caves ?? []) world.placeGrottoFormation(...c);
   for (const [kind, x, z, radius, much] of extras.plants ?? []) world.paint.dab(kind, x, z, radius, much);
-  for (const [x, z, width] of extras.springs ?? []) {
-    const stream = newStream(world.hmap, { x, z, width }, world.streams);
-    if (!stream) continue;
-    carve(world.hmap, stream.stations);
-    world.streams.push(stream);
-  }
+  world.springs = (extras.springs ?? []).map(([x, z, width]) => ({ x, z, width }));
   world.revision++;
 }

@@ -10,7 +10,8 @@ import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { KarstModifier, KarstSkerryFootprint, KarstSDFWorld } from '../sdf/KarstSDF.js';
 import type { MapId } from './maps.js';
-import type { Stream } from '../sculpt/streams.js';
+import type { Spring, Stream } from '../sculpt/streams.js';
+import { RIVERS } from './features.js';
 import { lensFor } from '../atmosphere/atmosphereParams.js';
 import { hourForElevation, solarAnglesForHour } from '../atmosphere/solarPosition.js';
 import { type AtmosphereState, applyWeather, type WeatherName } from './state.js';
@@ -63,6 +64,8 @@ interface SceneHeader {
   skerries: KarstSkerryFootprint[];
   /** Absent in scenes saved before there were streams. */
   streams?: Stream[];
+  /** Where its rivers are born, while rivers are turned off. */
+  springs?: Spring[];
   /** Plants set by hand, as `Paint` packs them. */
   paint?: string;
   settings: PersistedSettings;
@@ -128,6 +131,7 @@ export function applySettings(state: AtmosphereState, s: PersistedSettings): voi
   applyWeather(state, named ?? (preset === 'Nublado Costero' ? 'overcast' : 'fair'));
   Object.assign(state, top);
   Object.assign(state.terrain, terrain, { terrainMode: 'sdf' });
+  if (!RIVERS && state.terrain.tool === 'water') state.terrain.tool = 'strata';
   // On phones they are a matter of speed, which is not for the scene to decide: older ones were saved there without.
   Object.assign(state.water, water, LIGHT ? { planarReflections: state.water.planarReflections } : null);
   Object.assign(state.vegetation, vegetation);
@@ -157,6 +161,7 @@ export async function serializeScene(
     modifiers: snap.modifiers,
     skerries: snap.skerries,
     streams: snap.streams,
+    springs: snap.springs,
     paint: world.paint.pack(),
     settings: pickSettings(state),
     camera: camera ? { pos: camera.pos.toArray(), target: camera.target.toArray() } : undefined,

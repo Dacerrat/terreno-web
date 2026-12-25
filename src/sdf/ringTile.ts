@@ -22,8 +22,11 @@ export interface RingTile {
   near: { name: string; geometry: BufferGeometry }[];
 }
 
-/** One of the pieces of the land around the square, up to a kilometre: cliffs come from the square's own mesher. */
-export function buildRingTile(world: KarstSDFWorld, map: RealMap, t: number, params: KarstSDFParams): RingTile | null {
+/**
+ * One of the pieces of the land around the square, up to a kilometre: cliffs come from the square's own mesher. `fine`: as
+ * detailed as those of the square, for when one flies over there.
+ */
+export function buildRingTile(world: KarstSDFWorld, map: RealMap, t: number, params: KarstSDFParams, fine = false): RingTile | null {
   const parts: BufferGeometry[] = [];
   const near: RingTile['near'] = [];
   const inSquare = (c: number): boolean => c >= 0 && c < CHUNK_COUNT_XZ;
@@ -34,16 +37,16 @@ export function buildRingTile(world: KarstSDFWorld, map: RealMap, t: number, par
     const cz = Math.floor(t / PER_SIDE) * TILE + Math.floor(k / TILE) - RING_CHUNKS;
     if (inSquare(cx) && inSquare(cz)) continue;
     const cliffs = hasRelief(map, cx, cz);
-    const part = cliffs ? buildSurfaceNetsChunk(world, cx, cz, params) : plainChunk(world.land!, cx, cz);
+    const part = cliffs ? buildSurfaceNetsChunk(world, cx, cz, params, false, fine ? 0 : 1) : plainChunk(world.land!, cx, cz);
     rocky ||= cliffs;
     if (!part) continue;
     parts.push(part);
     if (Math.min(cx, cz) >= -belt && Math.max(cx, cz) < CHUNK_COUNT_XZ + belt) near.push({ name: `Around_${cx}_${cz}`, geometry: part });
   }
-  return parts.length > 0 ? { whole: lightened(mergeGeometries(parts), 0.15, 0.25), rocky, near } : null;
+  return parts.length > 0 ? { whole: fine ? lightened(mergeGeometries(parts), 0.05, 0.2) : lightened(mergeGeometries(parts), 0.15, 0.25), rocky, near } : null;
 }
 
-/** Ground without cliffs: a grid with the vertex data the terrain's rock material reads. Null in open sea. */
+/** Ground without cliffs: a grid with the vertex data the terrain's rock material reads. Null in deep water. */
 function plainChunk(land: RealLand, cx: number, cz: number): BufferGeometry | null {
   const side = CELLS + 1;
   const count = side * side;
@@ -72,7 +75,8 @@ function plainChunk(land: RealLand, cx: number, cz: number): BufferGeometry | nu
     bedCoords(x, h, z, bed);
     strata.set([bed.q, bed.u, bed.v, groundMask(land, x, h, z)], k * 4);
   }
-  if (top < -4) return null;
+  // Deeper than this nobody sees the bottom.
+  if (top < -9.5) return null;
   const idx = new Uint32Array(CELLS * CELLS * 6);
   for (let c = 0; c < CELLS * CELLS; c++) {
     const a = Math.floor(c / CELLS) * side + (c % CELLS);

@@ -33,7 +33,9 @@ import {
   vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
-import { TERRAIN_GRID, TERRAIN_HALF_WORLD, TERRAIN_WORLD_SIZE } from '../terrain/TerrainGPU.js';
+import { AROUND_CELL, AROUND_FROM, AROUND_HALF, AROUND_N } from '../sdf/shallows.js';
+import { TERRAIN_GRID, TERRAIN_HALF_WORLD } from '../terrain/TerrainGPU.js';
+import { uAround } from './aroundSea.js';
 
 /**
  * Swell that knows the coastline.
@@ -49,7 +51,6 @@ import { TERRAIN_GRID, TERRAIN_HALF_WORLD, TERRAIN_WORLD_SIZE } from '../terrain
  */
 
 const N = 256;
-const CELL = TERRAIN_WORLD_SIZE / (N - 1);
 const G = 9.81;
 export const SWELL_PERIOD = 7.5; // s
 const OMEGA = (Math.PI * 2) / SWELL_PERIOD;
@@ -64,9 +65,26 @@ function phaseSpeed(depth: number): number {
 }
 const DEEP_SPEED = phaseSpeed(DEEP_M);
 
+/** A square of sea in N x N cells. */
+interface Stretch {
+  /** Metres from its middle to its sides. */
+  half: number;
+  cell: number;
+  /** Where it is in the maps, from the left, in cells. */
+  column: number;
+  depth: Float32Array;
+  time: Float32Array;
+  energy: Float32Array;
+}
+const stretch = (half: number, column: number): Stretch => {
+  const values = (): Float32Array => new Float32Array(N * N);
+  return { half, cell: (half * 2) / (N - 1), column, depth: values(), time: values(), energy: values() };
+};
+
+/** Two maps side by side: the sea of the square, and a wider and coarser one around it. */
 function makeMap(format: PixelFormat, channels: number): DataTexture {
-  const data = new Uint16Array(N * N * channels);
-  const t = new DataTexture(data, N, N, format, HalfFloatType);
+  const data = new Uint16Array(N * 2 * N * channels);
+  const t = new DataTexture(data, N * 2, N, format, HalfFloatType);
   t.minFilter = LinearFilter;
   t.magFilter = LinearFilter;
   t.wrapS = ClampToEdgeWrapping;
@@ -81,8 +99,14 @@ const landHeight = makeMap(RedFormat, 1);
 /** Swell direction the current field was solved for. */
 const uSwellDir = shared(new Vector2(1, 0));
 
-const mapUV = (xz: Node<'vec2'>): Node<'vec2'> =>
-  clamp(xz.add(TERRAIN_HALF_WORLD).div(TERRAIN_WORLD_SIZE).mul((N - 1) / N).add(0.5 / N), 0.0, 1.0);
+const mapUV = (xz: Node<'vec2'>): Node<'vec2'> => {
+  const within = (half: number, column: number): Node<'vec2'> => {
+    const q = clamp(xz.add(half).div(half * 2), 0.0, 1.0).mul((N - 1) / N).add(0.5 / N);
+    return vec2(q.x.add(column).div(2.0), q.y);
+  };
+  const outside = max(xz.x.abs(), xz.y.abs()).greaterThan(TERRAIN_HALF_WORLD).and(uAround.greaterThan(0.5));
+  return outside.select(within(AROUND_HALF, 1), within(TERRAIN_HALF_WORLD, 0));
+};
 
 /** r = arrival time minus that of an undisturbed plane wave (s), g = energy 0-1, ba = grad T (s/m). */
 export function sampleCoastalField(xz: Node<'vec2'>): Node<'vec4'> {
@@ -263,15 +287,30 @@ export function landInReflectionVertex(posW: Node<'vec3'>): Node<'float'> {
   return varying(march(posW, cameraPosition), 'vLandReflection') as unknown as Node<'float'>;
 }
 
+/** Value of a map at a point of the world, between its cells. */
+function read({ half, cell }: Stretch, values: Float32Array, x: number, z: number): number {
+  const u = Math.min(N - 1.001, Math.max(0, (x + half) / cell));
+  const v = Math.min(N - 1.001, Math.max(0, (z + half) / cell));
+  const [i, j] = [Math.floor(u), Math.floor(v)];
+  const [fx, fz] = [u - i, v - j];
+  const n = j * N + i;
+  return (values[n] * (1 - fx) + values[n + 1] * fx) * (1 - fz) + (values[n + N] * (1 - fx) + values[n + N + 1] * fx) * fz;
+}
+
+/** Cells over which the map of the square turns into the wider one. */
+const SEAM = 10;
+
 /** Solves the arrival-time and energy fields for the current seabed. */
 export class CoastalWaves {
   private heights: Float32Array | null = null;
+  private around: Float32Array | null = null;
   private angleDeg = Number.NaN;
   private dirty = false;
   private dirtySince = 0;
-  private readonly depth = new Float32Array(N * N);
-  private readonly time = new Float32Array(N * N);
-  private readonly energy = new Float32Array(N * N);
+  private readonly square = stretch(TERRAIN_HALF_WORLD, 0);
+  private readonly wide = stretch(AROUND_HALF, 1);
+  /** Direction that the wider map was solved for; NaN while it has to be done again. */
+  private wideAngle = Number.NaN;
   private job: Generator<void, void> | null = null;
   /** Null until the first solve is done. */
   public coast: CoastField | null = null;
@@ -281,6 +320,15 @@ export class CoastalWaves {
   /** New waterline heightmap (TERRAIN_GRID², metres). The solve waits for `update`. */
   setHeights(heights: Float32Array): void {
     this.heights = heights;
+    this.dirty = true;
+    this.dirtySince = performance.now();
+  }
+
+  /** The ground around the square (see `shallows.ts`), or null where there is none. */
+  setAround(heights: Float32Array | null): void {
+    if (heights === this.around) return;
+    this.around = heights;
+    this.wideAngle = Number.NaN;
     this.dirty = true;
     this.dirtySince = performance.now();
   }
@@ -313,27 +361,52 @@ export class CoastalWaves {
   }
 
   private *solve(heights: Float32Array): Generator<void, void> {
+    const { square, wide, around } = this;
+    const ratio = (TERRAIN_GRID - 1) / (N - 1);
+    const inSquare = (x: number, z: number): number => {
+      const at = (v: number): number => Math.min(TERRAIN_GRID - 1, Math.max(0, Math.round(((v + square.half) / square.cell) * ratio)));
+      return heights[at(z) * TERRAIN_GRID + at(x)];
+    };
+    if (around && this.wideAngle !== this.angleDeg) {
+      const at = (v: number): number => Math.min(AROUND_N - 1, Math.max(0, Math.round((v + AROUND_HALF) / AROUND_CELL)));
+      yield* this.solveStretch(wide, null, (x, z) => (Math.max(Math.abs(x), Math.abs(z)) < AROUND_FROM + AROUND_CELL ? inSquare(x, z) : around[at(z) * AROUND_N + at(x)]));
+      this.wideAngle = this.angleDeg;
+    }
+    const arrival = yield* this.solveStretch(square, around && wide, inSquare);
+    landHeight.needsUpdate = true;
+    field.needsUpdate = true;
+    const rad = (this.angleDeg * Math.PI) / 180;
+    uSwellDir.value.set(Math.cos(rad), Math.sin(rad));
+    this.coast = {
+      n: N,
+      cell: square.cell,
+      start: -square.half,
+      depth: square.depth.slice(),
+      energy: square.energy.slice(),
+      arrival,
+      version: (this.coast?.version ?? 0) + 1,
+    };
+  }
+
+  /** Solves one map, with what comes in from the wider one if it lies in it. Returns `CoastField.arrival`. */
+  private *solveStretch(s: Stretch, from: Stretch | null, height: (x: number, z: number) => number): Generator<void, Float32Array> {
     const rad = (this.angleDeg * Math.PI) / 180;
     const dx = Math.cos(rad);
     const dz = Math.sin(rad);
-    const { depth, time, energy } = this;
+    const { depth, time, energy, cell, half } = s;
+    const at = (i: number): number => i * cell - half;
 
     const land = landHeight.image.data as unknown as Uint16Array;
-    const ratio = (TERRAIN_GRID - 1) / (N - 1);
     for (let j = 0; j < N; j++) {
       for (let i = 0; i < N; i++) {
-        const hx = Math.min(TERRAIN_GRID - 1, Math.round(i * ratio));
-        const hz = Math.min(TERRAIN_GRID - 1, Math.round(j * ratio));
-        const h = heights[hz * TERRAIN_GRID + hx];
+        const h = height(at(i), at(j));
         depth[j * N + i] = Math.min(DEEP_M, -h);
-        land[j * N + i] = DataUtils.toHalfFloat(h);
+        land[j * N * 2 + s.column * N + i] = DataUtils.toHalfFloat(h);
       }
     }
 
-    landHeight.needsUpdate = true;
     // 1. Arrival time over water. Swell enters through the sides facing it.
-    const plane = (i: number, j: number) =>
-      ((i * CELL - TERRAIN_HALF_WORLD) * dx + (j * CELL - TERRAIN_HALF_WORLD) * dz) / DEEP_SPEED;
+    const plane = (i: number, j: number) => (at(i) * dx + at(j) * dz) / DEEP_SPEED;
     const wet = (n: number) => depth[n] > 0.1;
     const slow = new Float32Array(N * N);
     const fixed = new Uint8Array(N * N);
@@ -341,26 +414,27 @@ export class CoastalWaves {
     for (let j = 0; j < N; j++) {
       for (let i = 0; i < N; i++) {
         const n = j * N + i;
-        slow[n] = wet(n) ? CELL / phaseSpeed(depth[n]) : 0;
-        const inflow =
-          (i === 0 && dx > 0) || (i === N - 1 && dx < 0) || (j === 0 && dz > 0) || (j === N - 1 && dz < 0);
-        if (inflow && wet(n)) {
-          time[n] = plane(i, j) + 1000;
-          fixed[n] = 1;
-        }
+        slow[n] = wet(n) ? cell / phaseSpeed(depth[n]) : 0;
+        if (!wet(n)) continue;
+        const inflow = (i === 0 && dx > 0) || (i === N - 1 && dx < 0) || (j === 0 && dz > 0) || (j === N - 1 && dz < 0);
+        const rim = i === 0 || j === 0 || i === N - 1 || j === N - 1;
+        if (from ? !rim : !inflow) continue;
+        time[n] = from ? read(from, from.time, at(i), at(j)) : plane(i, j) + 1000;
+        fixed[n] = 1;
       }
     }
     yield;
-    yield* this.sweep(slow, fixed, 2);
+    yield* this.sweep(time, slow, fixed, 2);
 
     // 2. Land takes the clock of its nearest shore: the whole beach face runs up with the wave that hit it.
-    this.nearestShore(time);
+    this.nearestShore(s, time);
     yield;
 
     // 3. Energy: march with the swell from three nearby directions (a real sea is never one direction only).
     //    Land blocks it; the upwind average lets some leak sideways into the shadow, like diffraction.
     energy.fill(0);
     const pass = new Float32Array(N * N);
+    const outside = (i: number, j: number): number => (from ? read(from, from.energy, at(i), at(j)) : 1);
     for (const off of [-0.45, 0, 0.45]) {
       const ex = Math.cos(rad + off);
       const ez = Math.sin(rad + off);
@@ -376,31 +450,39 @@ export class CoastalWaves {
             pass[n] = 0;
             continue;
           }
-          const a = pi < 0 || pi >= N ? 1 : pass[j * N + pi];
-          const b = pj < 0 || pj >= N ? 1 : pass[pj * N + i];
+          const a = pi < 0 || pi >= N ? outside(i, j) : pass[j * N + pi];
+          const b = pj < 0 || pj >= N ? outside(i, j) : pass[pj * N + i];
           // Open water slowly refills from the sides.
-          pass[n] = Math.min(1, (a * wx + b * (1 - wx)) * 1.0 + 0.004);
+          pass[n] = Math.min(1, (a * wx + b * (1 - wx)) * 1.0 + 0.0011 * cell);
         }
       }
       for (let n = 0; n < N * N; n++) energy[n] += pass[n] / 3;
       yield;
     }
-    this.blurWet(energy);
+    this.blurWet(depth, energy);
     yield;
-    this.nearestShore(energy);
+    this.nearestShore(s, energy);
     yield;
 
     // 4. Pack.
     const arrival = new Float32Array(N * N);
     const out = field.image.data as unknown as Uint16Array;
-    const at = (i: number, j: number) => time[Math.max(0, Math.min(N - 1, j)) * N + Math.max(0, Math.min(N - 1, i))];
+    const near = (i: number, j: number) => time[Math.max(0, Math.min(N - 1, j)) * N + Math.max(0, Math.min(N - 1, i))];
     for (let j = 0; j < N; j++) {
       for (let i = 0; i < N; i++) {
         const n = j * N + i;
+        if (from) {
+          // Its last cells agree with the wider map, or a line would show where one ends and the other begins.
+          const k = Math.min(i, j, N - 1 - i, N - 1 - j) / SEAM;
+          if (k < 1) {
+            time[n] += (read(from, from.time, at(i), at(j)) - time[n]) * (1 - k);
+            energy[n] += (read(from, from.energy, at(i), at(j)) - energy[n]) * (1 - k);
+          }
+        }
         const c = time[n] < FAR ? time[n] : plane(i, j) + 1000;
         const pick = (v: number) => (v < FAR ? v : c);
-        let gx = (pick(at(i + 1, j)) - pick(at(i - 1, j))) / (2 * CELL);
-        let gz = (pick(at(i, j + 1)) - pick(at(i, j - 1))) / (2 * CELL);
+        let gx = (pick(near(i + 1, j)) - pick(near(i - 1, j))) / (2 * cell);
+        let gz = (pick(near(i, j + 1)) - pick(near(i, j - 1))) / (2 * cell);
         const len = Math.hypot(gx, gz);
         const cap = 1 / phaseSpeed(Math.max(depth[n], 0.35));
         if (len > cap) {
@@ -408,30 +490,20 @@ export class CoastalWaves {
           gz *= cap / len;
         }
         const residual = Math.max(-400, Math.min(400, c - 1000 - plane(i, j)));
-        const [x, z] = [i * CELL - TERRAIN_HALF_WORLD, j * CELL - TERRAIN_HALF_WORLD];
-        arrival[n] = residual + plane(i, j) + wanderAt(x, z);
-        out[n * 4] = DataUtils.toHalfFloat(residual);
-        out[n * 4 + 1] = DataUtils.toHalfFloat(energy[n]);
-        out[n * 4 + 2] = DataUtils.toHalfFloat(gx);
-        out[n * 4 + 3] = DataUtils.toHalfFloat(gz);
+        arrival[n] = residual + plane(i, j) + wanderAt(at(i), at(j));
+        const o = (j * N * 2 + s.column * N + i) * 4;
+        out[o] = DataUtils.toHalfFloat(residual);
+        out[o + 1] = DataUtils.toHalfFloat(energy[n]);
+        out[o + 2] = DataUtils.toHalfFloat(gx);
+        out[o + 3] = DataUtils.toHalfFloat(gz);
       }
+      if (j % 32 === 31) yield;
     }
-    field.needsUpdate = true;
-    uSwellDir.value.set(dx, dz);
-    this.coast = {
-      n: N,
-      cell: CELL,
-      start: -TERRAIN_HALF_WORLD,
-      depth: depth.slice(),
-      energy: energy.slice(),
-      arrival,
-      version: (this.coast?.version ?? 0) + 1,
-    };
+    return arrival;
   }
 
   /** Fast sweeping (Zhao 2005) of the eikonal equation; cells with `slow` 0 are walls. */
-  private *sweep(slow: Float32Array, fixed: Uint8Array, rounds: number): Generator<void, void> {
-    const t = this.time;
+  private *sweep(t: Float32Array, slow: Float32Array, fixed: Uint8Array, rounds: number): Generator<void, void> {
     for (let r = 0; r < rounds * 4; r++) {
       const fx = r % 4 === 0 || r % 4 === 3;
       const fz = r % 4 < 2;
@@ -455,17 +527,17 @@ export class CoastalWaves {
   }
 
   /** One 3x3 box blur over water only. */
-  private blurWet(a: Float32Array): void {
+  private blurWet(depth: Float32Array, a: Float32Array): void {
     const src = a.slice();
     for (let j = 1; j < N - 1; j++) {
       for (let i = 1; i < N - 1; i++) {
         const n = j * N + i;
-        if (this.depth[n] <= 0.1) continue;
+        if (depth[n] <= 0.1) continue;
         let sum = 0;
         let w = 0;
         for (let m = n - N; m <= n + N; m += N) {
           for (let k = m - 1; k <= m + 1; k++) {
-            if (this.depth[k] > 0.1) {
+            if (depth[k] > 0.1) {
               sum += src[k];
               w++;
             }
@@ -477,9 +549,9 @@ export class CoastalWaves {
   }
 
   /** Copies to every land cell the value of the closest water cell (two chamfer passes). */
-  private nearestShore(a: Float32Array): void {
+  private nearestShore({ depth, time }: Stretch, a: Float32Array): void {
     const dist = new Float32Array(N * N);
-    for (let n = 0; n < N * N; n++) dist[n] = this.depth[n] > 0.1 && this.time[n] < FAR ? 0 : FAR;
+    for (let n = 0; n < N * N; n++) dist[n] = depth[n] > 0.1 && time[n] < FAR ? 0 : FAR;
     for (const s of [1, -1]) {
       for (let k = 0; k < N * N; k++) {
         const n = s > 0 ? k : N * N - 1 - k;
