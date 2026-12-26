@@ -29,6 +29,17 @@ const place = (id: string, name: () => string, at: [number, number, number], to:
 
 /** The first place of each is where one arrives. */
 export const LANDS: Record<LandId, { name: () => string; about: () => string; places: Place[] }> = {
+  'playa-silencio': {
+    name: () => L('Asturian Coast', 'Costa Asturiana'),
+    about: () => L('real', 'real'),
+    places: [
+      // From the path above the beach, looking north at the headland.
+      place('playa', () => 'Playa del Silencio', [42, 82, 262], [6, 24, -40]),
+      place('peninsula', () => L('The headland', 'La península'), [-150, 60, -40], [20, 24, -210]),
+      place('acantilados', () => L('The cliffs', 'Los acantilados'), [-60, 70, 260], [-330, 30, 330]),
+      place('praderas', () => L('The meadows', 'Las praderas'), [260, 150, 180], [900, 70, 900]),
+    ],
+  },
   'isla-brava': {
     name: () => L('Wild Island', 'Isla Brava'),
     about: () => L('invented', 'inventada'),
@@ -45,17 +56,6 @@ export const LANDS: Record<LandId, { name: () => string; about: () => string; pl
       place('barra', () => L('The shingle bar', 'La barra de cantos'), [330, 44, 190], [220, 12, 90]),
       place('ria', () => L('The inlet', 'La ría'), [36, 34, 292], [66, 10, 170]),
       place('pico', () => L('The peak', 'El pico'), [172, 128, -148], [20, 34, 30]),
-    ],
-  },
-  'playa-silencio': {
-    name: () => L('Asturian Coast', 'Costa Asturiana'),
-    about: () => L('real', 'real'),
-    places: [
-      // From the path above the beach, looking north at the headland.
-      place('playa', () => 'Playa del Silencio', [42, 82, 262], [6, 24, -40]),
-      place('peninsula', () => L('The headland', 'La península'), [-150, 60, -40], [20, 24, -210]),
-      place('acantilados', () => L('The cliffs', 'Los acantilados'), [-60, 70, 260], [-330, 30, 330]),
-      place('praderas', () => L('The meadows', 'Las praderas'), [260, 150, 180], [900, 70, 900]),
     ],
   },
 };
@@ -77,15 +77,17 @@ export function mapWith(placeId: string): MapId | null {
   return (['isla-brava', 'playa-silencio', 'karst'] as const).find((m) => placesOf(m).some((p) => p.id === placeId)) ?? null;
 }
 
+/** The one that opens on a first visit. The chart that shows meanwhile has to know as well: see `firstChart`. */
+const MAIN_MAP: LandId = 'playa-silencio';
 const LAST_MAP_KEY = 'galerna.map';
 
 /** Map to reopen on the next visit. */
 export function lastMap(): MapId {
   try {
     const id = window.localStorage.getItem(LAST_MAP_KEY);
-    return hasLand(id) ? id : 'isla-brava';
+    return hasLand(id) ? id : MAIN_MAP;
   } catch {
-    return 'isla-brava';
+    return MAIN_MAP;
   }
 }
 

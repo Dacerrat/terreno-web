@@ -17,6 +17,7 @@ function firstChart(): ChartId {
   const params = new URLSearchParams(location.search);
   const map = params.get('map');
   if (isChart(map)) return map;
+  if (map === 'karst') return 'isla-brava';
   if (['playa', 'peninsula', 'acantilados', 'praderas'].includes(params.get('view') ?? '')) return 'playa-silencio';
   if (params.get('view')) return 'isla-brava';
   try {
@@ -25,7 +26,7 @@ function firstChart(): ChartId {
   } catch {
     // No memory of other visits.
   }
-  return 'isla-brava';
+  return 'playa-silencio';
 }
 
 const spanish = (): boolean => {

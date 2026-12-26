@@ -52,7 +52,7 @@ Todo está medido: `scripts/gpu-bench.mjs` dice cuántos milisegundos cuesta cad
 - **Crear relieves** de un trazo: cordilleras, cabos, calas, islas y valles que un motor de erosión desgasta solo.
 - **Colocar** arcos, farallones y grutas, y **pintar** prado, flores, brezo o helechos.
 - **Cambiar el tiempo y la hora**: del día despejado a la tormenta con rayos, y de la calma al temporal.
-- **Explorar dos mapas**: Isla Brava, inventada, y la Costa Asturiana, la Playa del Silencio con su relieve real.
+- **Explorar dos mapas**: la Costa Asturiana, la Playa del Silencio con su relieve real, e Isla Brava, inventada.
 - **Guardar** la escena, o exportarla a `.glb`.
 
 ## Por dentro
