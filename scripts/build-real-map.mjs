@@ -1,4 +1,4 @@
-// Turns the public elevation model of Spain (IGN, PNOA-LiDAR, CC BY 4.0 scne.es) into a TerrenoWeb map.
+// Turns the public elevation model of Spain (IGN, PNOA-LiDAR, CC BY 4.0 scne.es) into a Galerna map.
 //   node scripts/build-real-map.mjs <name> <lat> <lon> [eastOffset] [northOffset] [--cache <dir>]
 // e.g. node scripts/build-real-map.mjs playa-silencio 43.5672 -6.2962 50 80
 // Writes public/maps/<name>.bin: a 5 m grid around the 768 m editable world plus a 25 m grid of the region.

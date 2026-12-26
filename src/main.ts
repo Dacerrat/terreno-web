@@ -406,7 +406,7 @@ async function bootstrap(): Promise<void> {
       const map = await maps.open(startMap, aroundDone, undefined, ground ?? undefined);
       if (map) startCredit = creditOf(map);
     } catch (err) {
-      console.warn('[TerrenoWeb] No se pudo cargar el mapa; se abre la isla.', err);
+      console.warn('[Galerna] No se pudo cargar el mapa; se abre la isla.', err);
       await maps.open('karst');
     }
     await sync.rebuildKarstInSteps(loadingSteps(meshingLabel, 0.86, 0.92), isBenchmarkMode ? undefined : inSight());
@@ -588,7 +588,7 @@ async function bootstrap(): Promise<void> {
       history.forget();
       rememberMap(id);
     } catch (err) {
-      console.warn('[TerrenoWeb] No se pudo abrir el mapa:', err);
+      console.warn('[Galerna] No se pudo abrir el mapa:', err);
       credit = '';
       showToast(L('Could not open that map.', 'No se pudo abrir ese mapa.'));
     }

@@ -436,7 +436,7 @@ export function createSceneControls(
   const syncStaticLabels = (): void => {
     const lang = getLang();
     document.documentElement.lang = lang;
-    document.title = L('TerrenoWeb — WebGPU Coastal Sculptor', 'TerrenoWeb — Editor Costero WebGPU');
+    document.title = L('Galerna — WebGPU Coastal Sculptor', 'Galerna — Editor Costero WebGPU');
 
     for (const btn of langButtons) {
       btn.classList.toggle('active', btn.dataset.lang === lang);

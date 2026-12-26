@@ -77,7 +77,7 @@ export function mapWith(placeId: string): MapId | null {
   return (['isla-brava', 'playa-silencio', 'karst'] as const).find((m) => placesOf(m).some((p) => p.id === placeId)) ?? null;
 }
 
-const LAST_MAP_KEY = 'terrenoweb.map';
+const LAST_MAP_KEY = 'galerna.map';
 
 /** Map to reopen on the next visit. */
 export function lastMap(): MapId {

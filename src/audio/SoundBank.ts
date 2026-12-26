@@ -45,7 +45,7 @@ export class SoundBank {
     this.index = this.fetched('index.json')
       .then((r) => r.json() as Promise<Index>)
       .catch((e: unknown) => {
-        console.warn('[TerrenoWeb] No se pudieron cargar los sonidos:', e);
+        console.warn('[Galerna] No se pudieron cargar los sonidos:', e);
         return null;
       });
     this.want(ALWAYS);
@@ -88,7 +88,7 @@ export class SoundBank {
         const buffer = await new OfflineAudioContext(1, 1, LIGHT ? 32000 : RATE).decodeAudioData(await file.arrayBuffer());
         this.kits.set(name, index[name].takes.map((t) => ({ buffer, at: t.at / RATE, for: t.for / RATE, gain: t.gain, lead: t.lead ?? 0 })));
       } catch (e) {
-        console.warn(`[TerrenoWeb] Falta el sonido ${name}:`, e);
+        console.warn(`[Galerna] Falta el sonido ${name}:`, e);
       }
     }
     this.busy--;

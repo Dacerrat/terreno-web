@@ -1,6 +1,6 @@
 export type Lang = 'en' | 'es';
 
-const STORAGE_KEY = 'terrenoweb.lang';
+const STORAGE_KEY = 'galerna.lang';
 
 function loadInitialLang(): Lang {
   try {

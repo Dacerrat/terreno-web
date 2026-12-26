@@ -33,7 +33,7 @@ if (!edgePath) {
 }
 
 const debugPort = 9333 + Math.floor(Math.random() * 500);
-const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'terrenoweb-bench-'));
+const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'galerna-bench-'));
 // Extra query string (e.g. "hora=19.5") from the BENCH_QUERY env var.
 const extraQuery = process.env.BENCH_QUERY ? `&${process.env.BENCH_QUERY}` : "";
 const targetUrl = `http://localhost:${port}/?benchmark=${benchMode}${extraQuery}`;

@@ -1328,7 +1328,7 @@ export class KarstTerrainMesh {
 
   /** From here on the main thread makes the detailed meshes, starting with the ones that were still waiting. */
   private dropThreads(err: unknown): void {
-    if (this.farm) console.warn('[TerrenoWeb] Falló un hilo de mallado; sigue el principal.', err);
+    if (this.farm) console.warn('[Galerna] Falló un hilo de mallado; sigue el principal.', err);
     this.farm = null;
     const chunkSpan = CHUNK_CELLS_XZ * VOXEL_SIZE;
     for (const slot of this.finalQueue.splice(0)) {

@@ -16,7 +16,7 @@ const [width, height] = (process.argv[4] || '2560x1440').split('x').map(Number);
 const edge = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles].filter(Boolean)
   .map((p) => path.join(p, 'Microsoft/Edge/Application/msedge.exe')).find((p) => fs.existsSync(p));
 const dbg = 9900 + Math.floor(Math.random() * 90);
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'terrenoweb-gpubench-'));
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'galerna-gpubench-'));
 const child = spawn(edge, ['--headless=new', `--remote-debugging-port=${dbg}`, `--user-data-dir=${profile}`,
   '--enable-unsafe-webgpu', '--enable-webgpu-developer-features', '--ignore-gpu-blocklist', '--force-high-performance-gpu',
   '--disable-backgrounding-occluded-windows',

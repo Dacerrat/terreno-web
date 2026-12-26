@@ -162,7 +162,7 @@ export class Waterways {
     if (!this.stale) return;
     this.stale = false;
     this.running = this.flow()
-      .catch((err) => console.warn('[TerrenoWeb] El agua no corre:', err))
+      .catch((err) => console.warn('[Galerna] El agua no corre:', err))
       .then(() => {
         this.running = null;
         this.ranAt = performance.now();

@@ -22,8 +22,8 @@ if (!edgePath) throw new Error('Microsoft Edge not found on this machine.');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const debugPort = 9333 + Math.floor(Math.random() * 500);
-const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'terrenoweb-demo-'));
-const framesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'terrenoweb-frames-'));
+const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'galerna-demo-'));
+const framesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'galerna-frames-'));
 
 const child = spawn(
   edgePath,

@@ -185,16 +185,16 @@ export async function deserializeScene(blob: Blob): Promise<LoadedScene> {
   try {
     buf = await gunzip(blob);
   } catch {
-    throw new Error('El archivo no es una escena de TerrenoWeb válida.');
+    throw new Error('El archivo no es una escena de Galerna válida.');
   }
   const bytes = new Uint8Array(buf);
   if (bytes.length < 8 || new TextDecoder().decode(bytes.subarray(0, 4)) !== MAGIC) {
-    throw new Error('El archivo no es una escena de TerrenoWeb válida.');
+    throw new Error('El archivo no es una escena de Galerna válida.');
   }
   const jsonLen = new DataView(buf).getUint32(4, true);
   const header = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + jsonLen))) as SceneHeader;
   if (header.version > FILE_VERSION) {
-    throw new Error('La escena se guardó con una versión más nueva de TerrenoWeb.');
+    throw new Error('La escena se guardó con una versión más nueva de Galerna.');
   }
   const offset = 8 + Math.ceil(jsonLen / 4) * 4;
   const expected = offset + (header.hmapLength + header.deltaLength) * 4;
@@ -208,7 +208,7 @@ export async function deserializeScene(blob: Blob): Promise<LoadedScene> {
 
 // ---------------------------------------------------------------- autosave (IndexedDB)
 
-const DB_NAME = 'terrenoweb';
+const DB_NAME = 'galerna';
 const STORE = 'scenes';
 const AUTOSAVE_KEY = 'autosave';
 
@@ -299,7 +299,7 @@ export async function exportTerrainGLB(chunks: Mesh[]): Promise<Blob> {
     merged,
     new MeshStandardMaterial({ color: 0x9a958a, roughness: 0.92, side: DoubleSide }),
   );
-  out.name = 'TerrenoWeb_terrain';
+  out.name = 'Galerna_terrain';
   const result = await new GLTFExporter().parseAsync(out, { binary: true });
   merged.dispose();
   return new Blob([result as ArrayBuffer], { type: 'model/gltf-binary' });

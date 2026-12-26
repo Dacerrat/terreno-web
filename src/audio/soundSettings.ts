@@ -9,7 +9,7 @@ export interface SoundSettings {
   storm: number;
 }
 
-const KEY = 'terrenoweb.sound';
+const KEY = 'galerna.sound';
 const FACTORY: SoundSettings = { on: true, volume: 0.7, sea: 1, wind: 1, animals: 1, storm: 1 };
 
 export function loadSoundSettings(): SoundSettings {

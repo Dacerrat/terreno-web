@@ -50,7 +50,7 @@ export class MeshFarm {
         Array.from({ length: count }, () => new Worker(new URL('./meshWorker.ts', import.meta.url), { type: 'module' })),
       );
     } catch (err) {
-      console.warn('[TerrenoWeb] Sin hilos para mallar el terreno; se usa el principal.', err);
+      console.warn('[Galerna] Sin hilos para mallar el terreno; se usa el principal.', err);
       return null;
     }
   }

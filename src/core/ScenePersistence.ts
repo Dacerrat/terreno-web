@@ -58,7 +58,7 @@ export async function loadAutosave(map: MapId): Promise<LoadedScene | null> {
     const blob = await autosaveStore.load(map);
     return blob ? await deserializeScene(blob) : null;
   } catch (err) {
-    console.warn('[TerrenoWeb] Autoguardado ignorado:', err);
+    console.warn('[Galerna] Autoguardado ignorado:', err);
     return null;
   }
 }
@@ -163,7 +163,7 @@ export class ScenePersistence {
       rememberMap(map);
       this.savedKey = key;
     } catch (err) {
-      console.warn('[TerrenoWeb] No se pudo autoguardar:', err);
+      console.warn('[Galerna] No se pudo autoguardar:', err);
     } finally {
       this.saving = false;
     }

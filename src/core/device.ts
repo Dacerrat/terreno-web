@@ -4,7 +4,7 @@
  */
 export type Quality = 'auto' | 'full' | 'light';
 
-const KEY = 'terrenoweb.quality';
+const KEY = 'galerna.quality';
 /** Worker threads load this file too, and have no window. */
 const page = typeof window === 'undefined' ? null : window;
 
