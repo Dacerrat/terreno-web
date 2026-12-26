@@ -37,6 +37,7 @@ import { BuildAside } from './core/BuildAside.js';
 import { RIVERS } from './core/features.js';
 import { Hud, hideOverlaysForBenchmark, setGpuStatus, showError } from './core/hud.js';
 import { L } from './core/i18n.js';
+import { chartReady } from './chart/chart.js';
 import { createAssetLoadingManager, hideLoading, loadingSteps, nextPaint, setLoading, showLoading } from './core/loadingScreen.js';
 import { loadSoundSettings, saveSoundSettings } from './audio/soundSettings.js';
 import { SoundScape } from './audio/SoundScape.js';
@@ -121,7 +122,7 @@ async function bootstrap(): Promise<void> {
   if (hasLand(startMap)) for (const early of [loadRealMap(startMap), loadTurf(), scrubPictures()]) early.catch(() => {});
 
   // It takes its time as well: it is waited for further down.
-  const asked = navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  const asked = chartReady.then(() => navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }));
   asked.catch(() => {});
 
   const state = createInitialState();
@@ -326,9 +327,17 @@ async function bootstrap(): Promise<void> {
 
   // Initial sync + bake real PMREM IBL from physical sky + 3D volumetric clouds ONCE at startup!
   syncAtmosphereUniforms(uniforms, state, isBenchmarkMode ? 4.2 : 0.0);
-  skyShader.updateClouds(renderer, uniforms.uTime.value, weatherKey(state), null);
-  sunLighting.update(state, scene);
-  skyIBL.bakeNow(scene);
+  const paintSky = (): void => {
+    skyShader.updateClouds(renderer, uniforms.uTime.value, weatherKey(state), null);
+    sunLighting.update(state, scene);
+    skyIBL.bakeNow(scene);
+  };
+  await aside.prepare(() => {
+    paintSky();
+    if (state.water.fftEnabled) horizonWater.spectralFFT.rehearse(renderer);
+  });
+  skyShader.startOver();
+  paintSky();
   horizonWater.skyLight = () => skyIBL.skyLight();
 
   const sync = new TerrainSync(state, {
@@ -561,7 +570,7 @@ async function bootstrap(): Promise<void> {
       state.terrain.terrainMode = 'sdf';
       if (land) {
         const label = L(`Building ${nameOf(id)}…`, `Construyendo ${nameOf(id)}…`);
-        showLoading(label);
+        showLoading(label, id);
         await nextPaint();
         const map = await maps.open(id, loadingSteps(label, 0.05, 0.35), fill);
         waterways?.retrace();

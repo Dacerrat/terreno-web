@@ -39,6 +39,11 @@ export class CloudShade {
     this.map.sample(at.sub(this.uCentre).div(SPAN).add(0.5)).level(float(0.0)).xyz,
   );
 
+  /** What is there is of no use: the next `update` draws it all again. */
+  public startOver(): void {
+    this.key = '';
+  }
+
   /** `x`, `z`: where the middle of the world is among the clouds, km. `key` changes with the weather. */
   public update(renderer: WebGPURenderer, x: number, z: number, key: string): void {
     const centre = this.uCentre.value;

@@ -1,4 +1,5 @@
 import { LoadingManager } from 'three';
+import { arrive, openChart, sail } from '../chart/chart.js';
 import { L } from './i18n.js';
 
 const el = () => document.getElementById('loading');
@@ -10,19 +11,22 @@ export function setLoading(label: string, fraction?: number): void {
   if (labelEl) labelEl.textContent = label;
   if (fill && fraction !== undefined) {
     const pct = Math.round(Math.min(Math.max(fraction, 0), 1) * 100);
-    fill.style.width = `${pct}%`;
+    fill.style.transform = `translateX(${pct - 101}%)`;
     el()?.setAttribute('aria-valuenow', String(pct));
+    sail(fraction);
   }
 }
 
 export function hideLoading(): void {
   const e = el();
-  if (!e) return;
+  if (!e || e.classList.contains('done')) return;
   e.classList.add('done');
+  arrive();
 }
 
-/** Brings the loader back for a long step after start-up (opening another map). */
-export function showLoading(label: string): void {
+/** Brings the loader back for a long step after start-up: opening `map`. */
+export function showLoading(label: string, map: string): void {
+  openChart(map);
   el()?.classList.remove('done');
   setLoading(label, 0);
 }

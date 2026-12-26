@@ -425,6 +425,11 @@ export class SpectralOceanFFT {
     this.kAttr.needsUpdate = true;
   }
 
+  /** Runs each step once, for `BuildAside.prepare`: the sea itself is left as it was. */
+  public rehearse(renderer: WebGPURenderer): void {
+    for (const step of [...this.timeSpecByCascade, ...this.horizStages, ...this.vertStages, ...this.packCascades]) renderer.compute(step);
+  }
+
   public update(
     renderer: WebGPURenderer,
     timeSec: number,

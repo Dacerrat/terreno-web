@@ -166,6 +166,11 @@ export class CloudMap {
     return mix(look(this.olderSky, this.uOlderAt), look(this.newerSky, this.uNewerAt), this.uBlend);
   });
 
+  /** What is there is of no use: the next `update` draws it all again. */
+  public startOver(): void {
+    this.key = '';
+  }
+
   /** `key` changes with anything that alters the look of the sky all of a sudden, `sun` with the hour. */
   public update(renderer: WebGPURenderer, time: number, key: string, sun: number, camera: Camera | null): void {
     this.uNow.value = time;

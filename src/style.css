@@ -960,16 +960,16 @@ body {
   background: rgba(255, 255, 255, 0.18);
 }
 
+/* An old sea chart (src/chart), with its title on a slip of paper and the bar as its scale of miles. */
 #loading {
   position: fixed;
   inset: 0;
   z-index: 50;
-  display: grid;
-  place-items: center;
-  background: radial-gradient(circle at 50% 40%, #1d3147 0%, #0b131d 70%);
-  color: #e8eef5;
-  font: 14px/1.4 system-ui, sans-serif;
-  transition: opacity 0.5s ease;
+  overflow: hidden;
+  background: #e6d3a8 radial-gradient(ellipse at center, transparent 45%, rgba(112, 70, 24, 0.42) 100%);
+  color: #3a2614;
+  font: 15px/1.4 'Palatino Linotype', Palatino, 'Book Antiqua', 'Hoefler Text', Georgia, serif;
+  transition: opacity 0.75s ease 0.3s;
 }
 
 #loading.done {
@@ -977,37 +977,92 @@ body {
   pointer-events: none;
 }
 
+.loading-chart {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transition: transform 1.05s cubic-bezier(0.5, 0, 0.8, 0.5);
+}
+
+/* Down to the coast. */
+#loading.done .loading-chart {
+  transform: scale(1.55);
+}
+
 .loading-card {
-  width: min(360px, calc(100vw - 48px));
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  position: absolute;
+  left: max(52px, env(safe-area-inset-left));
+  bottom: max(50px, env(safe-area-inset-bottom));
+  width: min(350px, calc(100vw - 64px));
+  box-sizing: border-box;
+  padding: 20px 26px 17px;
+  text-align: center;
+  background: #f1e3c0;
+  border: 1.5px solid #3a2614;
+  outline: 1px solid #3a2614;
+  outline-offset: -7px;
+  box-shadow: 3px 4px 0 rgba(58, 38, 20, 0.34);
+  transform: rotate(-0.7deg);
+  transition: opacity 0.3s ease;
+}
+
+#loading.done .loading-card {
+  opacity: 0;
 }
 
 .loading-title {
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
+  margin: 0 0 12px;
+  font-size: 40px;
+  line-height: 1.12;
+  font-variant: small-caps;
+  letter-spacing: 0.07em;
+}
+
+#loading-map {
+  font-style: italic;
+  font-size: 15px;
+  color: #6b4a28;
 }
 
 #loading-label {
-  color: #a9b8c8;
+  margin-top: 9px;
   min-height: 1.4em;
+  font-size: 13.5px;
+  font-style: italic;
+  color: #5a3d20;
 }
 
 .loading-bar {
-  height: 6px;
-  border-radius: 3px;
-  background: rgba(255, 255, 255, 0.1);
+  height: 8px;
+  border: 1.5px solid #3a2614;
+  background: repeating-linear-gradient(90deg, rgba(58, 38, 20, 0.2) 0 10%, transparent 10% 20%);
   overflow: hidden;
 }
 
 #loading-fill {
-  width: 0%;
+  width: 100%;
   height: 100%;
-  border-radius: 3px;
-  background: linear-gradient(90deg, #38bdf8, #a7f3d0);
-  transition: width 0.2s ease;
+  box-sizing: border-box;
+  background: #9c3521;
+  border-right: 1.5px solid #3a2614;
+  /* Slid, not stretched: that goes on by itself while the page is busy. */
+  transform: translateX(-101%);
+  transition: transform 0.6s ease-out;
+}
+
+@media (max-width: 620px) {
+  .loading-card {
+    left: 50%;
+    bottom: max(30px, env(safe-area-inset-bottom));
+    padding: 15px 20px 13px;
+    transform: translateX(-50%) rotate(-0.7deg);
+  }
+
+  .loading-title {
+    margin-bottom: 9px;
+    font-size: 32px;
+  }
 }
 
 .error-card .error-sub {

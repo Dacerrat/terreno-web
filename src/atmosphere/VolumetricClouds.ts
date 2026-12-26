@@ -62,6 +62,7 @@ export interface VolumetricCloudsNodes {
   computeCloudShadow: (worldPos: Node<'vec3'>) => Node<'float'>;
   /** Once per frame, for `computeCloudShadow`. `key` changes with the weather. */
   updateShade: (renderer: WebGPURenderer, key: string) => void;
+  shadeAgain: () => void;
   /** Takes note of the sun for the sky about to be drawn. */
   beginSky: () => void;
 }
@@ -371,5 +372,5 @@ export function createVolumetricClouds(
 
   const height = base.add(depth.mul(mix(float(0.28), float(0.1), overcast)));
 
-  return { textures, wind, height, overcast, beginSky, computeClouds, computeFastCloudReflection, computeCloudShadow, updateShade };
+  return { textures, wind, height, overcast, beginSky, computeClouds, computeFastCloudReflection, computeCloudShadow, updateShade, shadeAgain: () => shade.startOver() };
 }

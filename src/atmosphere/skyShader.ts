@@ -56,6 +56,8 @@ export interface SkyShaderNodes {
    * looks at it, or null to have all of it ready.
    */
   updateClouds: (renderer: WebGPURenderer, time: number, key: string, camera: Camera | null) => void;
+  /** The next `updateClouds` draws the whole sky again. */
+  startOver: () => void;
   computeAtmosphereScattering: (rayDir: Node<'vec3'>) => Node<'vec3'>;
   computeSkyRadiance: (
     rayDir: Node<'vec3'>,
@@ -569,6 +571,11 @@ export function createSkyShader(uniforms: AtmosphereUniforms): SkyShaderNodes {
       clearSky.update(renderer);
       cloudMap.update(renderer, time, key, uSunDir.value.y, camera);
       clouds.updateShade(renderer, key);
+    },
+    startOver: () => {
+      clearSky.startOver();
+      cloudMap.startOver();
+      clouds.shadeAgain();
     },
     computeAtmosphereScattering,
     computeSkyRadiance,

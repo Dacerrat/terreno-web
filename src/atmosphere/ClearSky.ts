@@ -53,6 +53,11 @@ export class ClearSky {
     return (texture(this.target.texture, at).level(float(0.0)) as unknown as Node<'vec4'>).rgb;
   });
 
+  /** What is there is of no use: the next `update` draws it all again. */
+  public startOver(): void {
+    this.key = '';
+  }
+
   /** Before whatever asks for it. Next to nothing while the sun stands still. */
   public update(renderer: WebGPURenderer): void {
     const key = this.keyOf();
