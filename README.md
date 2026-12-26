@@ -8,6 +8,10 @@ Editor de costas en tiempo real, en el navegador: dibuja cordilleras, cabos y ca
 
 > Necesita un navegador con WebGPU: Chrome o Edge recientes (o Firefox/Safari con WebGPU activado) y aceleración por hardware.
 
+[![Vuelo de dron sobre la Costa Asturiana: climas, horas y terreno creado en directo](docs/media/vuelo.webp)](https://dacerrat.github.io/terreno-web/media/vuelo.mp4)
+
+**🎬 [Ver el vídeo con sonido](https://dacerrat.github.io/terreno-web/media/vuelo.mp4)** (41 s) · [Descargarlo en 4K a 60 FPS](https://github.com/Dacerrat/terreno-web/releases/tag/video-costa-asturiana). Todo lo que se ve sale del propio editor. Relieve: MDT, PNOA-LiDAR © Instituto Geográfico Nacional de España (CC BY 4.0 [scne.es](https://www.scne.es)).
+
 ![Esculpiendo farallones, arcos y acantilados en tiempo real sobre la Playa del Silencio](docs/media/demo.webp)
 
 | | |
