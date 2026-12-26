@@ -1,0 +1,77 @@
+# Sounds
+
+Cut with `scripts/build-sounds.py` from these field recordings, all in the public domain (CC0), found on Freesound
+through [FSD50K](https://zenodo.org/records/4060432) (Fonseca et al., 2022). Thank you to everyone who recorded them.
+
+- [th_loud](https://freesound.org/s/2689/) by Pingel
+- [wind1](https://freesound.org/s/29530/) by eliasheuninck
+- [Gull](https://freesound.org/s/73497/) by nigelcoop
+- [Seagull trill and whine](https://freesound.org/s/75195/) by nigelcoop
+- [Sea-waves gargle gully](https://freesound.org/s/77466/) by ra_gun
+- [Sea-waves medium 01](https://freesound.org/s/77467/) by ra_gun
+- [Wind-sea 03](https://freesound.org/s/82270/) by ra_gun
+- [wind_howling_01](https://freesound.org/s/113173/) by Fasolt
+- [wind_howling_04](https://freesound.org/s/113176/) by Fasolt
+- [CricketFallEveningNov2011](https://freesound.org/s/134772/) by kvgarlic
+- [wave](https://freesound.org/s/154881/) by pawsound
+- [stormy weather 120612](https://freesound.org/s/161000/) by Mafon2
+- [rolling stones](https://freesound.org/s/164764/) by rucisko
+- [110713_01 seagulls (3)](https://freesound.org/s/174885/) by toiletrolltube
+- [110713_01 seagulls (8)](https://freesound.org/s/174888/) by toiletrolltube
+- [110717_02 (4) seagull](https://freesound.org/s/174899/) by toiletrolltube
+- [110728_01 (3) seagull](https://freesound.org/s/174902/) by toiletrolltube
+- [Thunder at Azaruja, 1st Aug 2003](https://freesound.org/s/178632/) by obhas
+- [Soft Wind Blowing](https://freesound.org/s/180328/) by Aeonemi
+- [Lightning direct hit](https://freesound.org/s/186907/) by Rowy101
+- [6th May 2013 distant thunder](https://freesound.org/s/187772/) by csengeri
+- [thunder](https://freesound.org/s/191992/) by pyer75
+- [thunder-crack](https://freesound.org/s/200990/) by rayjensen
+- [SPLASH](https://freesound.org/s/212143/) by qubodup, blaukreuz
+- [Furious sea-waves hit coast's rocks](https://freesound.org/s/222468/) by theodoros_mix
+- [Ocean waves Kauai](https://freesound.org/s/222638/) by tec studios
+- [Thunder distant](https://freesound.org/s/236996/) by supercell10
+- [Thunder Powerful](https://freesound.org/s/242013/) by Samulis
+- [Thunder Long 1](https://freesound.org/s/242015/) by Samulis
+- [water splash](https://freesound.org/s/243519/) by audiosmedia
+- [peal of thunder close](https://freesound.org/s/243778/) by bastipictures
+- [The Sea 01](https://freesound.org/s/245683/) by TicAshfield
+- [Dripping Water](https://freesound.org/s/249806/) by spookymodem
+- [Thunder 1](https://freesound.org/s/253953/) by Yoyodaman234
+- [cricket](https://freesound.org/s/263865/) by ceich93
+- [Rain-Atmo](https://freesound.org/s/265627/) by director89
+- [Cricket](https://freesound.org/s/268866/) by cydon
+- [sea waves beach Poland Sopot](https://freesound.org/s/276535/) by blukotek
+- [Sea waves in a cave](https://freesound.org/s/279047/) by Eelke
+- [tropical rain 2](https://freesound.org/s/319403/) by Tito Lahaye
+- [Heavy rain](https://freesound.org/s/320063/) by macdaddyno1
+- [Waves Medium Strength, St. Ives 03](https://freesound.org/s/321737/) by Skjor1
+- [rainfall](https://freesound.org/s/323427/) by Sevin7
+- [Rain in Discovery Park](https://freesound.org/s/328995/) by davenatale
+- [GullsChatter](https://freesound.org/s/331685/) by LouisDirector
+- [Cley beach waves](https://freesound.org/s/333923/) by norfolksoundman9
+- [Sound Of Strong Wind](https://freesound.org/s/344887/) by thearxx08
+- [Distant Thunder Clap Gentle](https://freesound.org/s/347562/) by mikala_oidua
+- [thunder boom](https://freesound.org/s/347855/) by cognito perceptu
+- [Water Waves](https://freesound.org/s/364694/) by alegemaate
+- [Water Splashes](https://freesound.org/s/364701/) by alegemaate
+- [Gentle Waves - Quiet Beach 2](https://freesound.org/s/376796/) by amholma
+- [Crashing Waves into Rocks 1](https://freesound.org/s/376799/) by amholma
+- [Rain In An English Garden](https://freesound.org/s/379340/) by Leafs67
+- [surge breakers, starke Brandung 1](https://freesound.org/s/380646/) by TommyNF
+- [wind in bushes edited](https://freesound.org/s/380941/) by mricken1
+- [Shaking Shrub](https://freesound.org/s/381192/) by bfederi1
+- [Heavy rain close up](https://freesound.org/s/382582/) by macdaddyno1
+- [Waves and Rocks](https://freesound.org/s/391974/) by brentsimpson
+- [Beach medium waves splash, Estoril](https://freesound.org/s/392647/) by corkob
+- [thunder boomer raw](https://freesound.org/s/394959/) by parabolix
+- [Thunder Clap And Rumble](https://freesound.org/s/397952/) by Kinoton
+- [Splash into water](https://freesound.org/s/399577/) by WolffVisuals
+- [The Black Sea - waves' rustle](https://freesound.org/s/400660/) by tomattka
+- [Ocean Crete](https://freesound.org/s/404684/) by johnderekbishop
+- [Wind crossing reeds 2](https://freesound.org/s/411846/) by SamuelGremaud
+- [Distant Thunder isolated](https://freesound.org/s/414064/) by dr19
+- [2016-12-23 Colombia rainstorm](https://freesound.org/s/418165/) by toiledejouy84
+- [Sea Fonte da Telha](https://freesound.org/s/424736/) by Joaofmms
+- [sea 03](https://freesound.org/s/425072/) by hmilleo
+- [sea 02](https://freesound.org/s/425073/) by hmilleo
+- [sea 01](https://freesound.org/s/425074/) by hmilleo
